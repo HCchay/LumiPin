@@ -1,0 +1,1554 @@
+# -*- coding: utf-8 -*-
+"""
+PixPin 悬浮动作栏、二级调色板与全量 2x Retina 矢量图标引擎
+对应逆向出的核心动态库：
+- PixActionsBar.dll (ActionsBar, ActionsGapLine, MoveControl)
+- PixColorPalette.dll (PixColorPalette, initLinearDisplay, getMainColor)
+- PixPinIcon.dll (全矢量抗锯齿图标渲染，全面替代裸 Emoji，杜绝基线错位与文字重叠)
+"""
+
+import math
+from typing import Dict, List, Optional
+from PyQt5.QtCore import QPoint, QPointF, QRectF, Qt, pyqtSignal
+from PyQt5.QtGui import (
+    QBrush,
+    QColor,
+    QConicalGradient,
+    QFontMetrics,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPolygonF,
+)
+from PyQt5.QtWidgets import (
+    QColorDialog,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QMenu,
+    QPushButton,
+    QToolButton,
+    QWidget,
+)
+
+from ui_theme import (
+    ACCENT,
+    DARK_BORDER,
+    DARK_HOVER,
+    DARK_SURFACE,
+    DARK_TEXT,
+    FS,
+    HUD_ACCENT,
+    HUD_DANGER,
+    HUD_ICON,
+    ICON_COLOR,
+    S,
+    SF,
+    TEXT_MAIN,
+    Theme,
+    get_adaptive_tooltip_qss,
+    is_dark_mode,
+    make_font,
+    paint_hud_card,
+)
+
+
+def paint_vector_icon(p: QPainter, icon_name: str, color_hex: str = ICON_COLOR, rect: Optional[QRectF] = None) -> None:
+    """
+    100% 纯矢量图标直接绘制函数：
+    在目标 QPainter 的浮点矩形 rect 内直接基于 22×22 逻辑矢量坐标系绘制，
+    彻底消除 QPixmap 离屏光栅化与 Qt.FastTransformation 缩放导致的锯齿与像素重采样失真。
+    """
+    if rect is None:
+        rect = QRectF(0.0, 0.0, 22.0, 22.0)
+    else:
+        rect = QRectF(rect)
+
+    p.save()
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setRenderHint(QPainter.TextAntialiasing, True)
+    p.translate(rect.x(), rect.y())
+    scale_f = min(rect.width(), rect.height()) / 22.0
+    p.scale(rect.width() / 22.0, rect.height() / 22.0)
+
+    c = QColor(color_hex)
+    # 根据实际渲染尺寸自适应微调线宽，防止小尺寸（如 14~16px）下密集笔画粘连发糊
+    base_w = 1.8 if scale_f >= 0.82 else 1.95
+    pen = QPen(c, base_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+
+    if icon_name == "more":
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        for x in (5.0, 11.0, 17.0):
+            p.drawEllipse(QPointF(x, 11.0), 1.45, 1.45)
+    elif icon_name == "rect":
+        p.drawRoundedRect(QRectF(3.5, 4.5, 15.0, 13.0), 2.4, 2.4)
+    elif icon_name == "ellipse":
+        p.drawEllipse(QRectF(3.0, 4.5, 16.0, 13.0))
+    elif icon_name == "highlight":
+        # 荧光区域高亮特效：清晰圆角外框 + 内部高对比柔光色带 + 右上角星芒高光点
+        hl = QColor(color_hex)
+        hl.setAlpha(88)
+        fill_path = QPainterPath()
+        fill_path.addRoundedRect(QRectF(5.2, 7.2, 11.6, 7.6), 1.6, 1.6)
+        p.fillPath(fill_path, hl)
+        p.setPen(QPen(c, base_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QRectF(3.2, 4.8, 15.6, 12.4), 2.6, 2.6)
+    elif icon_name == "pencil":
+        path = QPainterPath()
+        path.moveTo(4.0, 16.5)
+        path.cubicTo(7.0, 7.5, 12.5, 16.5, 18.0, 5.0)
+        p.drawPath(path)
+    elif icon_name == "marker":
+        # 荧光记号笔特效：几何斜切马克笔头 + 底部清晰荧光横线（消除旋转填充重叠发糊）
+        body = QPainterPath()
+        body.moveTo(13.8, 3.6)
+        body.lineTo(17.8, 7.6)
+        body.lineTo(10.2, 15.2)
+        body.lineTo(5.6, 15.2)
+        body.lineTo(5.6, 10.6)
+        body.closeSubpath()
+        p.drawPath(body)
+        p.drawLine(QPointF(11.4, 6.0), QPointF(15.4, 10.0))
+        hl_bar = QColor(color_hex)
+        hl_bar.setAlpha(180)
+        p.setPen(QPen(hl_bar, 2.2, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(4.5, 18.4), QPointF(17.5, 18.4))
+    elif icon_name == "arrow":
+        path = QPainterPath()
+        path.moveTo(4.5, 17.5)
+        path.lineTo(17.5, 4.5)
+        path.moveTo(10.5, 4.5)
+        path.lineTo(17.5, 4.5)
+        path.lineTo(17.5, 11.5)
+        p.drawPath(path)
+    elif icon_name == "line":
+        p.drawLine(QPointF(4.5, 17.5), QPointF(17.5, 4.5))
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        p.drawEllipse(QPointF(4.5, 17.5), 1.6, 1.6)
+        p.drawEllipse(QPointF(17.5, 4.5), 1.6, 1.6)
+    elif icon_name == "magnifier":
+        p.drawEllipse(QRectF(3.5, 3.5, 11.2, 11.2))
+        p.setPen(QPen(c, base_w + 0.3, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(13.2, 13.2), QPointF(18.5, 18.5))
+        p.setPen(QPen(c, 1.55, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(9.1, 6.8), QPointF(9.1, 11.4))
+        p.drawLine(QPointF(6.8, 9.1), QPointF(11.4, 9.1))
+    elif icon_name == "text":
+        p.setPen(QPen(c, 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawLine(QPointF(5.0, 5.0), QPointF(17.0, 5.0))
+        p.drawLine(QPointF(5.0, 5.0), QPointF(5.0, 7.2))
+        p.drawLine(QPointF(17.0, 5.0), QPointF(17.0, 7.2))
+        p.drawLine(QPointF(11.0, 5.0), QPointF(11.0, 17.5))
+        p.drawLine(QPointF(8.2, 17.5), QPointF(13.8, 17.5))
+    elif icon_name == "watermark":
+        # 全图防伪水印特效：采用清晰实线圆角印章框 + 对角防伪矢量斜杠（彻底消除旋转虚线发糊）
+        p.setPen(QPen(c, base_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawRoundedRect(QRectF(3.2, 5.0, 15.6, 12.0), 2.4, 2.4)
+        p.drawLine(QPointF(6.5, 13.8), QPointF(15.5, 8.2))
+        p.setPen(QPen(c, 1.45, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(6.5, 9.0), QPointF(10.2, 9.0))
+        p.drawLine(QPointF(11.8, 13.0), QPointF(15.5, 13.0))
+    elif icon_name == "serial":
+        p.setBrush(QBrush(c))
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(QRectF(3.5, 3.5, 15.0, 15.0))
+        num_c = QColor("#1c1c1e") if c.lightness() > 165 else QColor("#ffffff")
+        p.setPen(QPen(num_c, 1.95, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawLine(QPointF(9.5, 8.2), QPointF(11.2, 6.8))
+        p.drawLine(QPointF(11.2, 6.8), QPointF(11.2, 15.2))
+        p.drawLine(QPointF(9.2, 15.2), QPointF(13.2, 15.2))
+    elif icon_name in ("mosaic_brush", "pixelate"):
+        # 像素马赛克特效：清晰圆角外框 + 2×2 对角高对比棋盘格（消除 0.2px 亚像素缝隙粘连发糊）
+        p.setPen(QPen(c, 1.65, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        outer = QRectF(3.5, 3.5, 15.0, 15.0)
+        p.drawRoundedRect(outer, 2.6, 2.6)
+        p.setPen(Qt.NoPen)
+        c_strong = QColor(color_hex)
+        c_soft = QColor(color_hex)
+        c_soft.setAlpha(72)
+        p.setBrush(c_strong)
+        p.drawRoundedRect(QRectF(5.5, 5.5, 5.2, 5.2), 1.0, 1.0)
+        p.drawRoundedRect(QRectF(11.3, 11.3, 5.2, 5.2), 1.0, 1.0)
+        p.setBrush(c_soft)
+        p.drawRoundedRect(QRectF(11.3, 5.5, 5.2, 5.2), 1.0, 1.0)
+        p.drawRoundedRect(QRectF(5.5, 11.3, 5.2, 5.2), 1.0, 1.0)
+    elif icon_name == "blur":
+        # 高斯模糊特效：清晰水滴/柔焦多层矢量同心圆环
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(c, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        path = QPainterPath()
+        path.moveTo(11.0, 3.5)
+        path.cubicTo(15.5, 8.8, 17.0, 11.5, 17.0, 14.0)
+        path.cubicTo(17.0, 17.2, 14.3, 19.0, 11.0, 19.0)
+        path.cubicTo(7.7, 19.0, 5.0, 17.2, 5.0, 14.0)
+        path.cubicTo(5.0, 11.5, 6.5, 8.8, 11.0, 3.5)
+        p.drawPath(path)
+        c_inner = QColor(color_hex)
+        c_inner.setAlpha(135)
+        p.setPen(QPen(c_inner, 1.5, Qt.SolidLine, Qt.RoundCap))
+        p.drawArc(QRectF(8.0, 11.2, 6.0, 5.2), -20 * 16, -140 * 16)
+    elif icon_name in ("smart_erase", "ai", "sparkle"):
+        # AI 引擎 / 智能擦除星芒特效：100% 纯矢量四芒星 + 伴星路径
+        star = QPainterPath()
+        star.moveTo(10.5, 2.8)
+        star.quadTo(10.5, 9.2, 17.0, 9.2)
+        star.quadTo(10.5, 9.2, 10.5, 15.6)
+        star.quadTo(10.5, 9.2, 4.0, 9.2)
+        star.quadTo(10.5, 9.2, 10.5, 2.8)
+        star.closeSubpath()
+        p.setPen(QPen(c, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        fill_c = QColor(color_hex)
+        fill_c.setAlpha(65)
+        p.setBrush(fill_c)
+        p.drawPath(star)
+        # 右下角小伴星
+        p.setPen(QPen(c, 1.55, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(16.8, 14.2), QPointF(16.8, 19.0))
+        p.drawLine(QPointF(14.4, 16.6), QPointF(19.2, 16.6))
+    elif icon_name == "eraser":
+        body = QPainterPath()
+        body.moveTo(12.6, 4.0)
+        body.lineTo(18.0, 9.4)
+        body.lineTo(10.4, 17.0)
+        body.lineTo(5.0, 17.0)
+        body.lineTo(3.8, 15.8)
+        body.lineTo(3.8, 12.8)
+        body.closeSubpath()
+        p.drawPath(body)
+        p.drawLine(QPointF(8.2, 8.4), QPointF(13.6, 13.8))
+        p.drawLine(QPointF(10.4, 17.0), QPointF(18.2, 17.0))
+    elif icon_name == "undo":
+        path = QPainterPath()
+        path.moveTo(8.5, 6.5)
+        path.lineTo(4.0, 10.5)
+        path.lineTo(8.5, 14.5)
+        p.drawPath(path)
+        arc = QPainterPath()
+        arc.moveTo(4.5, 10.5)
+        arc.cubicTo(14.0, 10.5, 18.0, 11.8, 17.0, 17.0)
+        p.drawPath(arc)
+    elif icon_name == "redo":
+        path = QPainterPath()
+        path.moveTo(13.5, 6.5)
+        path.lineTo(18.0, 10.5)
+        path.lineTo(13.5, 14.5)
+        p.drawPath(path)
+        arc = QPainterPath()
+        arc.moveTo(17.5, 10.5)
+        arc.cubicTo(8.0, 10.5, 4.0, 11.8, 5.0, 17.0)
+        p.drawPath(arc)
+    elif icon_name in ("long_shot", "longshot"):
+        p.drawRoundedRect(QRectF(5.0, 2.5, 12.0, 17.0), 2.2, 2.2)
+        p.drawLine(QPointF(11.0, 6.0), QPointF(11.0, 15.2))
+        p.drawLine(QPointF(8.5, 12.8), QPointF(11.0, 15.2))
+        p.drawLine(QPointF(13.5, 12.8), QPointF(11.0, 15.2))
+    elif icon_name == "ocr":
+        # 四角扫描取景框 + 内部对齐扫描横线（纯矢量连续路径）
+        brackets = QPainterPath()
+        for x1, y1, x2, y2, x3, y3 in (
+            (3.5, 7.2, 3.5, 3.5, 7.2, 3.5),
+            (14.8, 3.5, 18.5, 3.5, 18.5, 7.2),
+            (3.5, 14.8, 3.5, 18.5, 7.2, 18.5),
+            (14.8, 18.5, 18.5, 18.5, 18.5, 14.8),
+        ):
+            brackets.moveTo(x1, y1)
+            brackets.lineTo(x2, y2)
+            brackets.lineTo(x3, y3)
+        p.drawPath(brackets)
+        p.drawLine(QPointF(7.2, 8.2), QPointF(14.8, 8.2))
+        p.drawLine(QPointF(7.2, 11.2), QPointF(13.0, 11.2))
+        p.drawLine(QPointF(7.2, 14.2), QPointF(14.8, 14.2))
+    elif icon_name == "pin":
+        pin_c = QColor(color_hex)
+        p.setPen(QPen(pin_c, 1.85, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawLine(QPointF(7.0, 4.0), QPointF(15.0, 4.0))
+        p.drawLine(QPointF(8.5, 4.0), QPointF(8.0, 10.5))
+        p.drawLine(QPointF(13.5, 4.0), QPointF(14.0, 10.5))
+        p.drawLine(QPointF(5.5, 11.0), QPointF(16.5, 11.0))
+        p.drawLine(QPointF(11.0, 11.0), QPointF(11.0, 18.5))
+    elif icon_name == "save":
+        p.drawRoundedRect(QRectF(4.0, 4.0, 14.0, 14.0), 2.2, 2.2)
+        p.drawRoundedRect(QRectF(7.0, 4.0, 7.0, 4.8), 0.8, 0.8)
+        p.drawRoundedRect(QRectF(6.5, 11.8, 9.0, 6.2), 1.0, 1.0)
+    elif icon_name == "copy" or icon_name == "check":
+        p.setPen(QPen(QColor(color_hex), 2.1, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        path = QPainterPath()
+        path.moveTo(4.5, 11.5)
+        path.lineTo(9.5, 16.5)
+        path.lineTo(18.0, 6.0)
+        p.drawPath(path)
+    elif icon_name == "close":
+        close_c = QColor(color_hex)
+        p.setPen(QPen(close_c, 2.0, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(5.8, 5.8), QPointF(16.2, 16.2))
+        p.drawLine(QPointF(16.2, 5.8), QPointF(5.8, 16.2))
+    elif icon_name == "capture":
+        p.drawRoundedRect(QRectF(4.5, 4.5, 13.0, 13.0), 2.2, 2.2)
+        p.drawLine(QPointF(2.2, 4.5), QPointF(6.0, 4.5))
+        p.drawLine(QPointF(4.5, 2.2), QPointF(4.5, 6.0))
+        p.drawLine(QPointF(16.0, 17.5), QPointF(19.8, 17.5))
+        p.drawLine(QPointF(17.5, 16.0), QPointF(17.5, 19.8))
+    elif icon_name == "paste_pin":
+        p.drawRoundedRect(QRectF(4.5, 5.0, 13.0, 14.0), 2.2, 2.2)
+        p.drawRoundedRect(QRectF(8.0, 3.0, 6.0, 3.2), 1.2, 1.2)
+        p.drawLine(QPointF(8.0, 10.5), QPointF(14.0, 10.5))
+        p.drawLine(QPointF(8.0, 14.0), QPointF(12.0, 14.0))
+    elif icon_name == "history":
+        p.drawEllipse(QRectF(3.5, 3.5, 15.0, 15.0))
+        path = QPainterPath()
+        path.moveTo(11.0, 7.0)
+        path.lineTo(11.0, 11.2)
+        path.lineTo(14.2, 13.0)
+        p.drawPath(path)
+    elif icon_name == "settings":
+        p.drawEllipse(QRectF(7.8, 7.8, 6.4, 6.4))
+        for angle_deg in range(0, 360, 45):
+            rad = math.radians(angle_deg)
+            x1 = 11.0 + math.cos(rad) * 5.2
+            y1 = 11.0 + math.sin(rad) * 5.2
+            x2 = 11.0 + math.cos(rad) * 7.8
+            y2 = 11.0 + math.sin(rad) * 7.8
+            p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+    elif icon_name == "chevron_left":
+        p.setPen(QPen(c, 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        path = QPainterPath()
+        path.moveTo(13.5, 5.5)
+        path.lineTo(8.0, 11.0)
+        path.lineTo(13.5, 16.5)
+        p.drawPath(path)
+    elif icon_name == "chevron_right":
+        p.setPen(QPen(c, 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        path = QPainterPath()
+        path.moveTo(8.5, 5.5)
+        path.lineTo(14.0, 11.0)
+        path.lineTo(8.5, 16.5)
+        p.drawPath(path)
+    elif icon_name == "chevron_down":
+        p.setPen(QPen(c, 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        path = QPainterPath()
+        path.moveTo(6.0, 8.5)
+        path.lineTo(11.0, 13.5)
+        path.lineTo(16.0, 8.5)
+        p.drawPath(path)
+    elif icon_name == "keyboard":
+        p.drawRoundedRect(QRectF(2.5, 5.5, 17.0, 11.0), 2.0, 2.0)
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        for kx in (6.0, 9.3, 12.6, 16.0):
+            p.drawEllipse(QPointF(kx, 9.0), 0.9, 0.9)
+        p.setPen(QPen(c, 1.5, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(7.0, 13.2), QPointF(15.0, 13.2))
+    elif icon_name == "palette":
+        p.drawEllipse(QRectF(3.2, 3.2, 15.6, 15.6))
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        for pt in (QPointF(8.0, 8.5), QPointF(11.5, 7.2), QPointF(14.5, 9.8), QPointF(8.5, 13.2)):
+            p.drawEllipse(pt, 1.3, 1.3)
+    elif icon_name == "info":
+        p.drawEllipse(QRectF(3.5, 3.5, 15.0, 15.0))
+        p.drawLine(QPointF(11.0, 10.2), QPointF(11.0, 15.0))
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        p.drawEllipse(QPointF(11.0, 7.2), 1.0, 1.0)
+    elif icon_name == "translate":
+        # 双语互译图标：精简笔画密度，左上角「T」字卡 + 右下角「A」字卡，小尺寸下依然锐利分明
+        p.setPen(QPen(c, 1.65, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawRoundedRect(QRectF(2.6, 2.8, 10.0, 9.6), 2.2, 2.2)
+        p.drawLine(QPointF(5.2, 5.6), QPointF(10.0, 5.6))
+        p.drawLine(QPointF(7.6, 5.6), QPointF(7.6, 10.0))
+        p.drawRoundedRect(QRectF(9.4, 9.6, 10.0, 9.6), 2.2, 2.2)
+        a_path = QPainterPath()
+        a_path.moveTo(12.2, 16.8)
+        a_path.lineTo(14.4, 11.8)
+        a_path.lineTo(16.6, 16.8)
+        p.drawPath(a_path)
+        p.drawLine(QPointF(12.9, 15.2), QPointF(15.9, 15.2))
+    elif icon_name == "table":
+        p.setPen(QPen(c, 1.65, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawRoundedRect(QRectF(3.2, 4.0, 15.6, 14.0), 2.2, 2.2)
+        p.drawLine(QPointF(3.2, 8.8), QPointF(18.8, 8.8))
+        p.drawLine(QPointF(3.2, 13.5), QPointF(18.8, 13.5))
+        p.drawLine(QPointF(9.2, 4.0), QPointF(9.2, 18.0))
+    elif icon_name == "latex":
+        path = QPainterPath()
+        path.moveTo(16.8, 5.0)
+        path.lineTo(5.8, 5.0)
+        path.lineTo(11.6, 11.0)
+        path.lineTo(5.8, 17.0)
+        path.lineTo(16.8, 17.0)
+        p.drawPath(path)
+    elif icon_name == "barcode":
+        p.setPen(QPen(c, 1.75, Qt.SolidLine, Qt.RoundCap))
+        for bx in (4.5, 8.0, 11.2, 14.5, 17.5):
+            p.drawLine(QPointF(bx, 5.2), QPointF(bx, 16.8))
+        p.setPen(QPen(QColor("#ff453a"), 1.65, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(2.5, 11.0), QPointF(19.5, 11.0))
+    elif icon_name == "record":
+        p.drawRoundedRect(QRectF(2.8, 5.5, 12.2, 11.0), 2.2, 2.2)
+        poly = QPolygonF([QPointF(15.0, 9.2), QPointF(19.2, 6.8), QPointF(19.2, 15.2), QPointF(15.0, 12.8)])
+        p.drawPolygon(poly)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#ff453a"))
+        p.drawEllipse(QPointF(8.9, 11.0), 2.4, 2.4)
+    elif icon_name == "play":
+        path = QPainterPath()
+        path.moveTo(6.8, 4.8)
+        path.lineTo(17.6, 11.0)
+        path.lineTo(6.8, 17.2)
+        path.closeSubpath()
+        p.setPen(QPen(c, 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(c)
+        p.drawPath(path)
+    elif icon_name == "pause":
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        p.drawRoundedRect(QRectF(5.6, 4.8, 3.6, 12.4), 1.2, 1.2)
+        p.drawRoundedRect(QRectF(12.8, 4.8, 3.6, 12.4), 1.2, 1.2)
+    elif icon_name == "record_dot":
+        ring_c = QColor(color_hex)
+        ring_c.setAlpha(90)
+        p.setPen(QPen(ring_c, 1.5))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(QPointF(11.0, 11.0), 7.2, 7.2)
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        p.drawEllipse(QPointF(11.0, 11.0), 4.6, 4.6)
+    elif icon_name == "stop_square":
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        p.drawRoundedRect(QRectF(5.5, 5.5, 11.0, 11.0), 2.4, 2.4)
+    elif icon_name == "video":
+        p.drawRoundedRect(QRectF(2.8, 5.5, 12.0, 11.0), 2.2, 2.2)
+        poly = QPolygonF([QPointF(14.8, 9.2), QPointF(19.2, 6.8), QPointF(19.2, 15.2), QPointF(14.8, 12.8)])
+        p.drawPolygon(poly)
+    elif icon_name == "gif":
+        p.drawRoundedRect(QRectF(2.5, 4.8, 17.0, 12.4), 2.4, 2.4)
+        p.setPen(QPen(c, 1.55, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        # G
+        g_path = QPainterPath()
+        g_path.moveTo(8.6, 8.8)
+        g_path.cubicTo(5.2, 8.5, 5.2, 13.8, 8.6, 13.4)
+        g_path.lineTo(8.6, 11.3)
+        g_path.lineTo(7.3, 11.3)
+        p.drawPath(g_path)
+        # I
+        p.drawLine(QPointF(11.2, 8.8), QPointF(11.2, 13.4))
+        # F
+        f_path = QPainterPath()
+        f_path.moveTo(16.4, 8.8)
+        f_path.lineTo(13.8, 8.8)
+        f_path.lineTo(13.8, 13.4)
+        f_path.moveTo(13.8, 11.1)
+        f_path.lineTo(15.8, 11.1)
+        p.drawPath(f_path)
+
+    p.restore()
+
+
+class ActionsGapLine(QFrame):
+    """对应 PixActionsBar.dll!ActionsGapLine 垂直分割线（深浅双色自适应半透细线）"""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFixedSize(S(9), S(20))
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        line_c = QColor(255, 255, 255, 34) if is_dark_mode() else QColor(0, 0, 0, 28)
+        p.setPen(QPen(line_c, max(1.0, SF(1.0))))
+        cx = self.width() * 0.5
+        p.drawLine(QPointF(cx, SF(2.5)), QPointF(cx, self.height() - SF(2.5)))
+
+
+class MoveGripHandle(QWidget):
+    """对应 PixActionsBar.dll!MoveControl 工具栏左侧可拖拽 6 点握把（深浅双色自适应）"""
+
+    dragged = pyqtSignal(QPoint)
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFixedSize(S(14), S(28))
+        self.setCursor(Qt.SizeAllCursor)
+        self.setToolTip("按住可自由拖动工具栏位置")
+        self._drag_last_global: Optional[QPoint] = None
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 72) if is_dark_mode() else QColor(0, 0, 0, 62))
+        cx = self.width() * 0.5
+        cy = self.height() * 0.5
+        r = SF(1.2)
+        for dy in (-SF(5.0), 0.0, SF(5.0)):
+            for dx in (-SF(2.2), SF(2.2)):
+                p.drawEllipse(QPointF(cx + dx, cy + dy), r, r)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.LeftButton:
+            self._drag_last_global = event.globalPos()
+            event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_last_global is not None and (event.buttons() & Qt.LeftButton):
+            delta = event.globalPos() - self._drag_last_global
+            self._drag_last_global = event.globalPos()
+            self.dragged.emit(delta)
+            event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._drag_last_global = None
+
+
+class PixToolButton(QToolButton):
+    """
+    Apple Sonoma 深浅双色自适应矢量工具按钮：
+    支持纯图标按钮与带文案的胶囊按钮（variant: "default" | "primary" | "pill" | "danger"）。
+    遵循嵌套圆角契约 (外容器 R=S(12), Padding=S(5), 内部按钮 R=S(7))。
+    """
+
+    def __init__(
+        self,
+        icon_name: str,
+        tip: str,
+        checkable: bool = False,
+        parent: Optional[QWidget] = None,
+        label_text: str = "",
+        variant: str = "default",
+    ):
+        super().__init__(parent)
+        self.icon_name = icon_name
+        self.label_text = label_text
+        self.variant = variant
+        self._hovered = False
+        self.setCheckable(checkable)
+        self.setToolTip(tip)
+        self.setCursor(Qt.PointingHandCursor)
+        self._label_font = make_font(12, bold=(variant == "primary"))
+
+        h = S(32)
+        icon_px = S(18) if label_text else S(20)
+        self._icon_px = icon_px
+        if label_text:
+            fm = QFontMetrics(self._label_font)
+            w = icon_px + S(6) + fm.horizontalAdvance(label_text) + S(20)
+            self.setFixedSize(max(S(64), w), h)
+        else:
+            self.setFixedSize(S(33), h)
+
+        base_col = "#ffffff" if variant == "primary" else HUD_ICON
+        self._normal_col = base_col
+        self._active_col = "#ffffff" if variant == "primary" else HUD_ACCENT
+        self._danger_col = HUD_DANGER
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        dark = is_dark_mode()
+        accent_hex = HUD_ACCENT if dark else ACCENT
+        pad = SF(1.5)
+        rc = QRectF(self.rect()).adjusted(pad, pad, -pad, -pad)
+        rad = SF(7.0)
+        if not self.isEnabled():
+            p.setOpacity(0.35)
+
+        btn_path = QPainterPath()
+        btn_path.addRoundedRect(rc, rad, rad)
+
+        if self.variant == "primary":
+            bg = QColor("#2094ff" if dark else "#1A86FF") if self._hovered else QColor(accent_hex)
+            p.fillPath(btn_path, bg)
+        elif self.variant == "pill":
+            if dark:
+                bg = QColor(DARK_HOVER) if self._hovered else QColor(DARK_SURFACE)
+                rim_c = QColor(255, 255, 255, 28)
+            else:
+                bg = QColor("#E2E2E8") if self._hovered else QColor("#ECECF1")
+                rim_c = QColor(0, 0, 0, 22)
+            p.fillPath(btn_path, bg)
+            rim = QPainterPath()
+            rim.setFillRule(Qt.OddEvenFill)
+            rim.addRoundedRect(rc.adjusted(0.6, 0.6, -0.6, -0.6), max(1.0, rad - 0.6), max(1.0, rad - 0.6))
+            rim.addRoundedRect(rc.adjusted(1.5, 1.5, -1.5, -1.5), max(1.0, rad - 1.5), max(1.0, rad - 1.5))
+            p.fillPath(rim, rim_c)
+        elif self.variant == "danger":
+            if self._hovered:
+                p.fillPath(btn_path, QColor(255, 69, 58, 52 if dark else 34))
+        else:
+            if self.isChecked():
+                p.fillPath(btn_path, QColor(10, 132, 255, 58) if dark else QColor(0, 122, 255, 34))
+                rim = QPainterPath()
+                rim.setFillRule(Qt.OddEvenFill)
+                rim.addRoundedRect(rc.adjusted(0.6, 0.6, -0.6, -0.6), max(1.0, rad - 0.6), max(1.0, rad - 0.6))
+                rim.addRoundedRect(rc.adjusted(1.7, 1.7, -1.7, -1.7), max(1.0, rad - 1.7), max(1.0, rad - 1.7))
+                p.fillPath(rim, QColor(accent_hex))
+            elif self._hovered:
+                p.fillPath(btn_path, QColor(DARK_HOVER) if dark else QColor(0, 0, 0, 18))
+
+        normal_ic = "#ffffff" if self.variant == "primary" else (HUD_ICON if dark else ICON_COLOR)
+        hover_ic = "#ffffff" if dark else "#1D1D1F"
+        if self.variant == "danger" and self._hovered:
+            icon_col = self._danger_col
+        elif self.isChecked() and self.icon_name not in ("serial", "highlight", "pin", "copy", "close"):
+            icon_col = "#ffffff" if self.variant == "primary" else accent_hex
+        elif self._hovered and self.variant != "primary":
+            icon_col = hover_ic
+        else:
+            icon_col = normal_ic
+
+        isz = float(self._icon_px)
+        if self.label_text:
+            p.setFont(self._label_font)
+            fm = QFontMetrics(self._label_font)
+            tw = float(fm.horizontalAdvance(self.label_text))
+            gap = float(S(5))
+            total_w = isz + gap + tw
+            start_x = (self.width() - total_w) * 0.5
+            iy = (self.height() - isz) * 0.5
+            paint_vector_icon(p, self.icon_name, icon_col, QRectF(start_x, iy, isz, isz))
+            lbl_col = "#ffffff" if self.variant == "primary" else (DARK_TEXT if dark else TEXT_MAIN)
+            p.setPen(QColor(lbl_col))
+            text_rc = QRectF(start_x + isz + gap, 0.0, tw + S(4), float(self.height()))
+            p.drawText(text_rc, Qt.AlignLeft | Qt.AlignVCenter, self.label_text)
+        else:
+            ix = (self.width() - isz) * 0.5
+            iy = (self.height() - isz) * 0.5
+            paint_vector_icon(p, self.icon_name, icon_col, QRectF(ix, iy, isz, isz))
+
+        if self.hasFocus():
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(accent_hex), SF(1.4)))
+            p.drawRoundedRect(rc, rad, rad)
+
+
+class ColorSwatchButton(QPushButton):
+    """抗锯齿圆角高光色卡按钮（深浅双色自适应二级调色面板，100% 奇偶环填充消除描边毛刺）"""
+
+    def __init__(self, hex_code: str, is_rainbow: bool = False, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.hex_code = hex_code
+        self.is_rainbow = is_rainbow
+        self.is_selected = False
+        self._hovered = False
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedSize(S(24), S(24))
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        dark = is_dark_mode()
+        center = QPointF(self.width() * 0.5, self.height() * 0.5)
+        r = min(self.width(), self.height()) * 0.5 - SF(3.2)
+
+        if self.is_selected:
+            sel_ring = QColor("#ffffff") if dark else QColor(ACCENT)
+            outer_rc = QRectF(SF(1.0), SF(1.0), self.width() - SF(2.0), self.height() - SF(2.0))
+            ring_path = QPainterPath()
+            ring_path.setFillRule(Qt.OddEvenFill)
+            ring_path.addRoundedRect(outer_rc, SF(6.0), SF(6.0))
+            in_rc = outer_rc.adjusted(SF(1.7), SF(1.7), -SF(1.7), -SF(1.7))
+            ring_path.addRoundedRect(in_rc, max(1.0, SF(6.0) - SF(1.7)), max(1.0, SF(6.0) - SF(1.7)))
+            p.fillPath(ring_path, sel_ring)
+        elif self._hovered:
+            hov_ring = QColor(255, 255, 255, 130) if dark else QColor(0, 0, 0, 95)
+            outer_rc = QRectF(SF(1.6), SF(1.6), self.width() - SF(3.2), self.height() - SF(3.2))
+            ring_path = QPainterPath()
+            ring_path.setFillRule(Qt.OddEvenFill)
+            ring_path.addRoundedRect(outer_rc, SF(5.5), SF(5.5))
+            in_rc = outer_rc.adjusted(SF(1.2), SF(1.2), -SF(1.2), -SF(1.2))
+            ring_path.addRoundedRect(in_rc, max(1.0, SF(5.5) - SF(1.2)), max(1.0, SF(5.5) - SF(1.2)))
+            p.fillPath(ring_path, hov_ring)
+
+        inner_r = r - SF(1.0)
+        inner = QRectF(center.x() - inner_r, center.y() - inner_r, inner_r * 2, inner_r * 2)
+        swatch_rad = SF(4.5)
+        swatch_path = QPainterPath()
+        swatch_path.addRoundedRect(inner, swatch_rad, swatch_rad)
+
+        if self.is_rainbow:
+            grad = QConicalGradient(center, 0.0)
+            grad.setColorAt(0.0, QColor("#ff453a"))
+            grad.setColorAt(0.2, QColor("#ff9f0a"))
+            grad.setColorAt(0.4, QColor("#30d158"))
+            grad.setColorAt(0.6, QColor("#0a84ff"))
+            grad.setColorAt(0.8, QColor("#bf5af2"))
+            grad.setColorAt(1.0, QColor("#ff453a"))
+            p.fillPath(swatch_path, QBrush(grad))
+            border_c = QColor(255, 255, 255, 58) if dark else QColor(0, 0, 0, 42)
+        else:
+            c = QColor(self.hex_code)
+            p.fillPath(swatch_path, c)
+            if dark:
+                border_c = QColor(255, 255, 255, 65) if c.lightness() < 55 else QColor(0, 0, 0, 45)
+            else:
+                border_c = QColor(0, 0, 0, 55) if c.lightness() > 200 else QColor(0, 0, 0, 28)
+
+        bdr_ring = QPainterPath()
+        bdr_ring.setFillRule(Qt.OddEvenFill)
+        bdr_ring.addRoundedRect(inner, swatch_rad, swatch_rad)
+        in_sw = inner.adjusted(1.0, 1.0, -1.0, -1.0)
+        bdr_ring.addRoundedRect(in_sw, max(0.5, swatch_rad - 1.0), max(0.5, swatch_rad - 1.0))
+        p.fillPath(bdr_ring, border_c)
+
+
+class SizeDotButton(QPushButton):
+    """抗锯齿画笔粗细档位圆点按钮（深浅双色自适应 HUD 面板，100% 奇偶环填充）"""
+
+    def __init__(self, width_val: int, dot_radius: float, tip: str, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.width_val = width_val
+        self.dot_radius = SF(dot_radius)
+        self._hovered = False
+        self.setCheckable(True)
+        self.setToolTip(tip)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedSize(S(28), S(28))
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        dark = is_dark_mode()
+        accent_c = QColor(HUD_ACCENT if dark else ACCENT)
+        pad = SF(1.5)
+        rc = QRectF(self.rect()).adjusted(pad, pad, -pad, -pad)
+        rad = SF(6.0)
+        btn_path = QPainterPath()
+        btn_path.addRoundedRect(rc, rad, rad)
+        if self.isChecked():
+            p.fillPath(btn_path, QColor(10, 132, 255, 52) if dark else QColor(0, 122, 255, 32))
+            ring = QPainterPath()
+            ring.setFillRule(Qt.OddEvenFill)
+            ring.addRoundedRect(rc, rad, rad)
+            in_rc = rc.adjusted(1.0, 1.0, -1.0, -1.0)
+            ring.addRoundedRect(in_rc, max(0.5, rad - 1.0), max(0.5, rad - 1.0))
+            p.fillPath(ring, accent_c)
+        elif self._hovered:
+            p.fillPath(btn_path, QColor(DARK_HOVER) if dark else QColor(0, 0, 0, 18))
+
+        p.setPen(Qt.NoPen)
+        if self.isChecked():
+            dot_c = QColor("#ffffff") if dark else accent_c
+        else:
+            dot_c = QColor(HUD_ICON if dark else ICON_COLOR)
+        p.setBrush(dot_c)
+        p.drawEllipse(rc.center(), self.dot_radius, self.dot_radius)
+
+
+class PaletteWidthBadge(QWidget):
+    """二级调色板等宽数字粗细/字号徽章（100% 纯矢量圆角环 + TextAntialiasing 文本直出）"""
+
+    def __init__(self, text: str = "4px", parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._text = text
+        self._font = make_font(11, bold=True, mono=True)
+        self.setFixedSize(S(44), S(24))
+
+    def setText(self, text: str) -> None:
+        self._text = text
+        self.update()
+
+    def text(self) -> str:
+        return self._text
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        dark = is_dark_mode()
+        rc = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        r = SF(5.5)
+        bg_c = QColor(DARK_SURFACE) if dark else QColor("#ECECF1")
+        bd_c = QColor(DARK_BORDER) if dark else QColor("#D2D2D7")
+        fg_c = QColor(DARK_TEXT) if dark else QColor(TEXT_MAIN)
+
+        path = QPainterPath()
+        path.addRoundedRect(rc, r, r)
+        p.fillPath(path, bg_c)
+
+        ring = QPainterPath()
+        ring.setFillRule(Qt.OddEvenFill)
+        ring.addRoundedRect(rc, r, r)
+        in_rc = rc.adjusted(1.0, 1.0, -1.0, -1.0)
+        if in_rc.width() > 2.0 and in_rc.height() > 2.0:
+            ring.addRoundedRect(in_rc, max(0.5, r - 1.0), max(0.5, r - 1.0))
+        p.fillPath(ring, bd_c)
+
+        p.setFont(self._font)
+        p.setPen(fg_c)
+        p.drawText(rc, Qt.AlignCenter, self._text)
+        p.end()
+
+
+class PalettePillButton(QPushButton):
+    """
+    二级调色板纯矢量特效/子模式胶囊按钮：
+    - 彻底移除 QSS border-radius，改用 QPainterPath 奇偶环填充与 TextAntialiasing 矢量文本；
+    - 支持左侧内嵌纯矢量特效图标（如 pixelate / blur / smart_erase / rect / line / watermark）。
+    """
+
+    def __init__(self, text: str, icon_name: str = "", parent: Optional[QWidget] = None):
+        super().__init__(text, parent)
+        self._icon_name = icon_name
+        self._hovered = False
+        self._font = make_font(12, bold=False)
+        self.setCheckable(True)
+        self.setFixedHeight(S(26))
+        self.setCursor(Qt.PointingHandCursor)
+        self.set_pill_content(text, icon_name)
+
+    def set_pill_content(self, text: str, icon_name: str = "") -> None:
+        self.setText(text)
+        self._icon_name = icon_name
+        fm = QFontMetrics(self._font)
+        icon_extra = S(18) if icon_name else 0
+        safe_w = fm.horizontalAdvance(text) + icon_extra + S(22)
+        self.setFixedWidth(max(S(68), safe_w))
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        dark = is_dark_mode()
+        rc = QRectF(self.rect()).adjusted(0.8, 0.8, -0.8, -0.8)
+        r = SF(6.5)
+
+        if self.isChecked():
+            bg_c = QColor(10, 132, 255, 62) if dark else QColor(0, 122, 255, 36)
+            bd_c = QColor(HUD_ACCENT if dark else ACCENT)
+            fg_hex = "#FFFFFF" if dark else "#0051A8"
+            ic_hex = "#64D2FF" if dark else "#0066CC"
+        elif self._hovered:
+            bg_c = QColor(DARK_HOVER) if dark else QColor("#E2E2E8")
+            bd_c = QColor("#52525b" if dark else "#B8B8BF")
+            fg_hex = DARK_TEXT if dark else TEXT_MAIN
+            ic_hex = fg_hex
+        else:
+            bg_c = QColor(DARK_SURFACE) if dark else QColor("#ECECF1")
+            bd_c = QColor(DARK_BORDER) if dark else QColor("#D2D2D7")
+            fg_hex = DARK_TEXT if dark else TEXT_MAIN
+            ic_hex = HUD_ICON if dark else ICON_COLOR
+
+        path = QPainterPath()
+        path.addRoundedRect(rc, r, r)
+        p.fillPath(path, bg_c)
+
+        ring = QPainterPath()
+        ring.setFillRule(Qt.OddEvenFill)
+        ring.addRoundedRect(rc, r, r)
+        in_rc = rc.adjusted(1.0, 1.0, -1.0, -1.0)
+        if in_rc.width() > 2.0 and in_rc.height() > 2.0:
+            ring.addRoundedRect(in_rc, max(0.5, r - 1.0), max(0.5, r - 1.0))
+        p.fillPath(ring, bd_c)
+
+        txt = self.text() or ""
+        p.setFont(self._font)
+        fm = QFontMetrics(self._font)
+        tw = float(fm.horizontalAdvance(txt))
+        if self._icon_name:
+            isz = SF(14.0)
+            gap = SF(4.5)
+            total_w = isz + gap + tw
+            sx = rc.center().x() - total_w * 0.5
+            iy = rc.center().y() - isz * 0.5
+            paint_vector_icon(p, self._icon_name, ic_hex, QRectF(sx, iy, isz, isz))
+            p.setPen(QColor(fg_hex))
+            p.drawText(QRectF(sx + isz + gap, rc.top(), tw + S(4), rc.height()), Qt.AlignLeft | Qt.AlignVCenter, txt)
+        else:
+            p.setPen(QColor(fg_hex))
+            p.drawText(rc, Qt.AlignCenter, txt)
+        p.end()
+
+
+class MacVectorMenu(QMenu):
+    """
+    100% 纯矢量绘制的 Apple HUD 弹出菜单（支持深色/浅色双主题自适应，用于系统托盘、贴图右键菜单、动作栏更多菜单）：
+    - 采用无边框透明窗口 + paint_hud_card 2x 超采样高斯投影与奇偶环微光描边，彻底消除 Windows 原生菜单白边与 QSS 圆角锯齿；
+    - 菜单项图标、勾选标记（check）、子菜单箭头（chevron_right）与右侧快捷键键帽徽章全部由 QPainter 纯矢量直出。
+    """
+
+    def __init__(self, title: str = "", parent: Optional[QWidget] = None):
+        super().__init__(title, parent)
+        self._shadow_pad = S(10)
+        self.setWindowFlags(
+            Qt.Popup
+            | Qt.FramelessWindowHint
+            | Qt.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFont(make_font(12))
+        p = self._shadow_pad
+        self.setStyleSheet(
+            f"""
+            QMenu {{
+                background-color: transparent;
+                border: none;
+                padding: {p + S(6)}px {p + S(6)}px;
+                font-family: "{Theme.FONT_UI}";
+                font-size: {FS(12)}px;
+            }}
+            QMenu::item {{
+                padding: {S(7)}px {S(28)}px {S(7)}px {S(34)}px;
+                margin: {S(1)}px {S(4)}px;
+                border-radius: {S(7)}px;
+                background: transparent;
+                color: transparent;
+            }}
+            QMenu::separator {{
+                height: {S(9)}px;
+                background: transparent;
+                margin: 0px;
+            }}
+            """
+        )
+
+    def add_vector_action(
+        self,
+        text: str,
+        icon_name: str = "",
+        icon_color: str = "",
+        danger: bool = False,
+        checkable: bool = False,
+        checked: bool = False,
+    ):
+        act = self.addAction(text)
+        if icon_name:
+            act.setProperty("vector_icon", icon_name)
+        if icon_color:
+            act.setProperty("icon_color", icon_color)
+        if danger:
+            act.setProperty("danger", True)
+        if checkable:
+            act.setCheckable(True)
+            act.setChecked(checked)
+        return act
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+
+        dark = is_dark_mode()
+        pad = float(self._shadow_pad)
+        card_rc = QRectF(
+            pad,
+            pad,
+            max(16.0, float(self.width()) - pad * 2.0),
+            max(16.0, float(self.height()) - pad * 2.0),
+        )
+        paint_hud_card(p, card_rc, SF(12.0), shadow=True, alpha=246 if dark else 252, dark=dark)
+
+        sep_col = QColor(255, 255, 255, 22) if dark else QColor(0, 0, 0, 18)
+        default_icon_hex = "#EBEBF5" if dark else "#3A3A3C"
+        disabled_hex = "#636366" if dark else "#AEAEB2"
+        normal_fg_hex = "#F5F5F7" if dark else "#1D1D1F"
+        muted_hex = "#98989D" if dark else "#6E6E73"
+
+        active_act = self.activeAction()
+        for act in self.actions():
+            if not act.isVisible():
+                continue
+            geo = self.actionGeometry(act)
+            if geo.isEmpty():
+                continue
+
+            if act.isSeparator():
+                y = float(geo.center().y()) + 0.5
+                p.setPen(QPen(sep_col, 1.0))
+                p.drawLine(
+                    QPointF(card_rc.left() + S(12), y),
+                    QPointF(card_rc.right() - S(12), y),
+                )
+                continue
+
+            item_rc = QRectF(
+                card_rc.left() + S(5),
+                float(geo.top()) + 1.0,
+                card_rc.width() - S(10),
+                max(18.0, float(geo.height()) - 2.0),
+            )
+            enabled = act.isEnabled()
+            hovered = (act == active_act) and enabled
+            is_danger = bool(act.property("danger"))
+
+            if hovered:
+                hl_path = QPainterPath()
+                hl_r = min(SF(7.0), item_rc.height() * 0.5)
+                hl_path.addRoundedRect(item_rc, hl_r, hl_r)
+                p.fillPath(hl_path, QColor("#FF453A") if is_danger else QColor("#0A84FF"))
+
+            # 1. 左侧纯矢量图标或勾选标记
+            icon_sz = SF(16.0)
+            icon_rc = QRectF(
+                item_rc.left() + S(9),
+                item_rc.center().y() - icon_sz * 0.5,
+                icon_sz,
+                icon_sz,
+            )
+            vec_icon = str(act.property("vector_icon") or "")
+            if act.isCheckable() and act.isChecked():
+                chk_col = "#FFFFFF" if hovered else "#0A84FF"
+                paint_vector_icon(p, "check", chk_col, icon_rc)
+            elif vec_icon:
+                if not enabled:
+                    ic_col = disabled_hex
+                elif hovered:
+                    ic_col = "#FFFFFF"
+                elif is_danger:
+                    ic_col = "#FF453A"
+                else:
+                    raw_ic = str(act.property("icon_color") or "")
+                    if not raw_ic or raw_ic.upper() == Theme.HUD_ICON.upper():
+                        ic_col = default_icon_hex
+                    else:
+                        ic_col = raw_ic
+                paint_vector_icon(p, vec_icon, ic_col, icon_rc)
+
+            # 2. 拆分主标题与右侧快捷键文本
+            raw_text = act.text() or ""
+            if "\t" in raw_text:
+                title_txt, shortcut_txt = raw_text.split("\t", 1)
+            else:
+                title_txt, shortcut_txt = raw_text, ""
+
+            if not enabled:
+                fg_col = QColor(disabled_hex)
+            elif hovered:
+                fg_col = QColor("#FFFFFF")
+            elif is_danger:
+                fg_col = QColor("#FF453A")
+            else:
+                fg_col = QColor(normal_fg_hex)
+
+            p.setFont(make_font(12, bold=hovered))
+            p.setPen(fg_col)
+            text_rc = QRectF(
+                item_rc.left() + S(31),
+                item_rc.top(),
+                item_rc.width() - S(42),
+                item_rc.height(),
+            )
+            p.drawText(text_rc, Qt.AlignLeft | Qt.AlignVCenter, title_txt)
+
+            # 3. 右侧子菜单矢量箭头或快捷键胶囊键帽
+            if act.menu() is not None:
+                arr_sz = SF(12.0)
+                arr_rc = QRectF(
+                    item_rc.right() - S(18),
+                    item_rc.center().y() - arr_sz * 0.5,
+                    arr_sz,
+                    arr_sz,
+                )
+                arr_col = "#FFFFFF" if hovered else muted_hex
+                paint_vector_icon(p, "chevron_right", arr_col, arr_rc)
+            elif shortcut_txt:
+                sc_font = make_font(10, bold=True, mono=True)
+                p.setFont(sc_font)
+                fm = p.fontMetrics()
+                sc_w = float(fm.horizontalAdvance(shortcut_txt)) + SF(12.0)
+                sc_h = min(SF(19.0), item_rc.height() - SF(6.0))
+                sc_rc = QRectF(
+                    item_rc.right() - S(8) - sc_w,
+                    item_rc.center().y() - sc_h * 0.5,
+                    sc_w,
+                    sc_h,
+                )
+                sc_r = min(SF(5.0), sc_h * 0.5)
+                sc_path = QPainterPath()
+                sc_path.addRoundedRect(sc_rc, sc_r, sc_r)
+                if hovered:
+                    badge_bg = QColor(255, 255, 255, 48)
+                    badge_ring = QColor(255, 255, 255, 72)
+                elif dark:
+                    badge_bg = QColor(255, 255, 255, 20)
+                    badge_ring = QColor(255, 255, 255, 30)
+                else:
+                    badge_bg = QColor(0, 0, 0, 14)
+                    badge_ring = QColor(0, 0, 0, 24)
+                p.fillPath(sc_path, badge_bg)
+
+                ring_path = QPainterPath()
+                ring_path.setFillRule(Qt.OddEvenFill)
+                ring_path.addRoundedRect(sc_rc, sc_r, sc_r)
+                in_rc = sc_rc.adjusted(0.8, 0.8, -0.8, -0.8)
+                if in_rc.width() > 2.0 and in_rc.height() > 2.0:
+                    ring_path.addRoundedRect(in_rc, max(0.5, sc_r - 0.8), max(0.5, sc_r - 0.8))
+                p.fillPath(ring_path, badge_ring)
+
+                p.setPen(QColor("#FFFFFF") if hovered else QColor(muted_hex))
+                p.drawText(sc_rc, Qt.AlignCenter, shortcut_txt)
+
+        p.end()
+
+
+class PixColorPalette(QWidget):
+    """
+    对应 PixColorPalette.dll!PixColorPalette 二级属性与调色面板（深浅双色自适应 HUD 风格）
+    支持：画笔粗细三档切换、工具子模式切换（填充/箭头or直线/画笔or矩形打码/高斯模糊/改水印词）、9 色预设色板 + 自定义取色器。
+    """
+
+    colorChanged = pyqtSignal(str)
+    widthChanged = pyqtSignal(int)
+    fillToggled = pyqtSignal(bool)
+    mosaicModeChanged = pyqtSignal(str)
+    subToolChanged = pyqtSignal(str)
+    watermarkTextChanged = pyqtSignal(str)
+
+    def __init__(self, palette_colors: List[str], default_color: str = "#ff453a", parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.shadow_pad = S(12)
+        self.palette_colors = palette_colors
+        self.current_color = default_color
+        self.current_width = 4
+        self.is_filled = False
+        self.mosaic_mode = "pixelate"
+        self.arrow_subtool = "arrow"  # "arrow" | "line"
+        self.mosaic_subtool = "mosaic_brush"  # "mosaic_brush" | "mosaic_rect"
+
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._size_btns: Dict[int, SizeDotButton] = {}
+        self._color_btns: Dict[str, ColorSwatchButton] = {}
+        self._pill_font = make_font(12, bold=False)
+        self._last_dark: Optional[bool] = None
+        self._init_ui()
+
+    def apply_theme(self) -> None:
+        dark = is_dark_mode()
+        self._last_dark = dark
+        self.setStyleSheet(get_adaptive_tooltip_qss())
+        for child in self.findChildren(QWidget):
+            child.update()
+        self.update()
+
+    def showEvent(self, event) -> None:
+        if self._last_dark != is_dark_mode():
+            self.apply_theme()
+        super().showEvent(event)
+
+    def _init_ui(self) -> None:
+        self.apply_theme()
+        pad = self.shadow_pad
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(pad + S(8), pad + S(5), pad + S(8), pad + S(5))
+        layout.setSpacing(S(5))
+
+        # 1. 粗细档位按钮 (小 2px / 中 4px / 大 8px)
+        for w_val, dot_r, tip in [
+            (2, 2.3, "细线条 (2px) | 滚轮可无级调节"),
+            (4, 4.0, "中等线条 (4px) | 滚轮可无级调节"),
+            (8, 6.2, "粗线条 (8px) | 滚轮可无级调节"),
+        ]:
+            btn = SizeDotButton(w_val, dot_r, tip, self)
+            btn.clicked.connect(lambda checked, val=w_val: self._on_width_selected(val))
+            layout.addWidget(btn)
+            self._size_btns[w_val] = btn
+
+        self._size_btns[4].setChecked(True)
+
+        # 等宽数字粗细/字号指示器 (100% 纯矢量圆角徽章)
+        self.width_badge_lbl = PaletteWidthBadge("4px", self)
+        self.width_badge_lbl.setToolTip("当前画笔粗细 / 字号（支持滚轮无级调节）")
+        layout.addWidget(self.width_badge_lbl)
+
+        # 2. 子模式特效胶囊按钮 1 & 2（100% 纯矢量特效图标 + 矢量抗锯齿文本）
+        self.mode_btn = PalettePillButton("半透填充", icon_name="highlight", parent=self)
+        self.mode_btn.clicked.connect(self._on_mode_btn_clicked)
+        layout.addWidget(self.mode_btn)
+
+        self.sub_shape_btn = PalettePillButton("矩形框打码", icon_name="rect", parent=self)
+        self.sub_shape_btn.clicked.connect(self._on_sub_shape_clicked)
+        self.sub_shape_btn.hide()
+        layout.addWidget(self.sub_shape_btn)
+
+        self.gap_line = ActionsGapLine(self)
+        layout.addWidget(self.gap_line)
+
+        # 3. 预设色卡矩阵
+        for hex_code in self.palette_colors:
+            cbtn = ColorSwatchButton(hex_code, is_rainbow=False, parent=self)
+            cbtn.setToolTip(f"选择颜色 {hex_code.upper()}")
+            cbtn.clicked.connect(lambda checked=False, hx=hex_code: self.set_color(hx))
+            layout.addWidget(cbtn)
+            self._color_btns[hex_code.lower()] = cbtn
+
+        # 4. 彩虹色轮自定义取色按钮
+        self.more_btn = ColorSwatchButton(HUD_ACCENT, is_rainbow=True, parent=self)
+        self.more_btn.setToolTip("打开调色盘自定义任意颜色...")
+        self.more_btn.clicked.connect(self._pick_custom_color)
+        layout.addWidget(self.more_btn)
+
+        self._refresh_color_styles()
+
+    def _set_pill_text(self, btn: PalettePillButton, text: str, icon_name: str = "") -> None:
+        """设置胶囊按钮纯矢量特效图标与文案，并按实际像素宽度预留安全内边距"""
+        btn.set_pill_content(text, icon_name)
+
+    def paintEvent(self, event) -> None:
+        if self._last_dark != is_dark_mode():
+            self.apply_theme()
+        p = QPainter(self)
+        pad = float(self.shadow_pad)
+        card_rc = QRectF(self.rect()).adjusted(pad, pad, -pad, -pad)
+        paint_hud_card(p, card_rc, SF(11.0), shadow=True, alpha=244)
+
+    def configure_for_tool(self, tool_name: str) -> None:
+        """根据当前激活的标注工具动态切换子工具栏选项（含纯矢量特效图标）"""
+        self.sub_shape_btn.hide()
+        is_mosaic = tool_name in ("mosaic_brush", "mosaic_rect")
+        for cbtn in self._color_btns.values():
+            cbtn.setVisible(not is_mosaic)
+        self.more_btn.setVisible(not is_mosaic)
+        self.gap_line.setVisible(not is_mosaic)
+
+        if tool_name in ("rect", "ellipse"):
+            self.mode_btn.setVisible(True)
+            self.mode_btn.setCheckable(True)
+            self._set_pill_text(self.mode_btn, "半透填充", icon_name="highlight")
+            self.mode_btn.setToolTip("切换空心边框 / 半透明实心填充 (按住 Shift 可画正方/正圆)")
+            self.mode_btn.setChecked(self.is_filled)
+        elif tool_name in ("arrow", "line"):
+            self.mode_btn.setVisible(True)
+            self.mode_btn.setCheckable(True)
+            self._set_pill_text(self.mode_btn, "直线模式", icon_name="line")
+            self.mode_btn.setToolTip("在【流线锥形箭头】与【笔直连接线】之间切换 (按住 Shift 锁定 45° 角)")
+            self.mode_btn.setChecked(tool_name == "line")
+        elif is_mosaic:
+            self.mode_btn.setVisible(True)
+            self.mode_btn.setCheckable(True)
+            mode_label_map = {
+                "pixelate": ("像素马赛克", "pixelate"),
+                "blur": ("高斯模糊", "blur"),
+                "smart_erase": ("智能擦除", "smart_erase"),
+            }
+            lbl, ic_name = mode_label_map.get(self.mosaic_mode, ("像素马赛克", "pixelate"))
+            self._set_pill_text(self.mode_btn, lbl, icon_name=ic_name)
+            self.mode_btn.setToolTip("点击循环切换：【像素马赛克】 -> 【高斯模糊】 -> 【智能擦除 (背景融合无痕抹除)】")
+            self.mode_btn.setChecked(self.mosaic_mode in ("blur", "smart_erase"))
+
+            self.sub_shape_btn.setVisible(True)
+            self._set_pill_text(self.sub_shape_btn, "矩形框打码", icon_name="rect")
+            self.sub_shape_btn.setToolTip("切换【自由画笔涂抹】与【矩形框区域打码】")
+            self.sub_shape_btn.setChecked(tool_name == "mosaic_rect")
+        elif tool_name == "watermark":
+            self.mode_btn.setVisible(True)
+            self.mode_btn.setCheckable(False)
+            self._set_pill_text(self.mode_btn, "修改水印词...", icon_name="watermark")
+            self.mode_btn.setToolTip("设置全图防伪斜向水印文字内容")
+        else:
+            self.mode_btn.setVisible(False)
+        self.adjustSize()
+        self.update()
+
+    def set_width_display(self, val: int, suffix: str = "px") -> None:
+        """同步更新数值徽章与三档圆点状态"""
+        self.current_width = val
+        self.width_badge_lbl.setText(f"{val}{suffix}")
+        for k, b in self._size_btns.items():
+            b.setChecked(k == val)
+            b.update()
+
+    def _on_width_selected(self, val: int) -> None:
+        self.set_width_display(val)
+        self.widthChanged.emit(val)
+
+    def _on_mode_btn_clicked(self, checked: bool) -> None:
+        txt = self.mode_btn.text()
+        if txt == "半透填充":
+            self.is_filled = checked
+            self.fillToggled.emit(checked)
+        elif txt == "直线模式":
+            self.arrow_subtool = "line" if checked else "arrow"
+            self.subToolChanged.emit(self.arrow_subtool)
+        elif txt in ("像素马赛克", "高斯模糊", "智能擦除"):
+            cycle = ["pixelate", "blur", "smart_erase"]
+            idx = (cycle.index(self.mosaic_mode) + 1) % len(cycle) if self.mosaic_mode in cycle else 0
+            self.mosaic_mode = cycle[idx]
+            mode_label_map = {
+                "pixelate": ("像素马赛克", "pixelate"),
+                "blur": ("高斯模糊", "blur"),
+                "smart_erase": ("智能擦除", "smart_erase"),
+            }
+            lbl, ic_name = mode_label_map[self.mosaic_mode]
+            self._set_pill_text(self.mode_btn, lbl, icon_name=ic_name)
+            self.mode_btn.setChecked(self.mosaic_mode in ("blur", "smart_erase"))
+            self.adjustSize()
+            self.mosaicModeChanged.emit(self.mosaic_mode)
+        elif txt == "修改水印词...":
+            text, ok = QInputDialog.getText(self.window(), "设置防伪水印文字", "请输入水印内容：")
+            if ok and text.strip():
+                self.watermarkTextChanged.emit(text.strip())
+
+    def _on_sub_shape_clicked(self, checked: bool) -> None:
+        self.mosaic_subtool = "mosaic_rect" if checked else "mosaic_brush"
+        self.subToolChanged.emit(self.mosaic_subtool)
+
+    def set_color(self, hex_code: str) -> None:
+        self.current_color = hex_code
+        self._refresh_color_styles()
+        self.colorChanged.emit(hex_code)
+
+    def _pick_custom_color(self) -> None:
+        col = QColorDialog.getColor(QColor(self.current_color), self.window(), "选择标注颜色")
+        if col.isValid():
+            self.set_color(col.name())
+
+    def _refresh_color_styles(self) -> None:
+        curr_low = self.current_color.lower()
+        matched_preset = False
+        for hx, btn in self._color_btns.items():
+            is_sel = hx == curr_low
+            if is_sel:
+                matched_preset = True
+            btn.is_selected = is_sel
+            btn.update()
+        self.more_btn.is_selected = not matched_preset
+        self.more_btn.update()
+
+
+class ActionsBar(QWidget):
+    """
+    对应 PixActionsBar.dll!ActionsBar 主悬浮标注动作栏（Apple Sonoma 深浅双色自适应 HUD 架构）
+    - 第一组（高频核心标注）：矩形、椭圆、箭头、画笔、荧光笔、文字、序号、马赛克、橡皮擦（低频高亮框/放大镜/水印收纳至更多菜单，同时保留快捷键支持）
+    - 第二组（历史控制）：撤销、重做
+    - 第三组（高价值捕获与 AI 动作）：长截图、录屏、OCR 识字、翻译 + 更多菜单（表格/公式/扫码/放大镜/水印）
+    - 第四组（主次分明终结操作）：贴图胶囊、保存、#0A84FF 主操作「复制」胶囊、关闭
+    """
+
+    toolSelected = pyqtSignal(str)
+    actionTriggered = pyqtSignal(str)
+    barDragged = pyqtSignal(QPoint)
+
+    def __init__(self, parent: Optional[QWidget] = None, compact_mode: bool = False):
+        super().__init__(parent)
+        self.shadow_pad = S(12)
+        self.compact_mode = compact_mode
+        self.active_tool: Optional[str] = None
+        self.tool_buttons: Dict[str, PixToolButton] = {}
+        self.advanced_menu: Optional[MacVectorMenu] = None
+        self._last_dark: Optional[bool] = None
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._init_ui()
+
+    def apply_theme(self) -> None:
+        dark = is_dark_mode()
+        self._last_dark = dark
+        self.setStyleSheet(get_adaptive_tooltip_qss())
+        if self.advanced_menu is not None:
+            self.advanced_menu.update()
+        self.update()
+
+    def showEvent(self, event) -> None:
+        if self._last_dark != is_dark_mode():
+            self.apply_theme()
+        super().showEvent(event)
+
+    def _init_ui(self) -> None:
+        self.setStyleSheet(get_adaptive_tooltip_qss())
+        pad = self.shadow_pad
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(pad + S(7), pad + S(5), pad + S(7), pad + S(5))
+        layout.setSpacing(S(3))
+
+        # 左侧拖拽握把 (对应 PixActionsBar.dll!MoveControl)
+        grip = MoveGripHandle(self)
+        grip.dragged.connect(self.barDragged.emit)
+        layout.addWidget(grip)
+
+        # 标注工具全集（保持 self.tool_buttons 完整以兼容数字快捷键 1~9 与自动化测试）
+        all_drawing_tools = [
+            ("rect", "矩形框 (1) | 按住 Shift 画正方形 | 右键自动框选文本范围"),
+            ("ellipse", "椭圆框 (2) | 按住 Shift 画正圆"),
+            ("arrow", "流线箭头 / 直线 (6) | 双击已画箭头可添加标注文字"),
+            ("pencil", "自由画笔 (4)"),
+            ("marker", "荧光记号笔 (5) | 右键自动框选文本范围"),
+            ("text", "文字输入标注 (8)"),
+            ("serial", "自增序号圆章 (9) | 拖拽可带指示箭头"),
+            ("mosaic_brush", "马赛克 / 高斯模糊 / 智能擦除 (M)"),
+            ("eraser", "橡皮擦 (E) | 或点击图元后按 Delete 删除"),
+            # 折叠至「更多」菜单但保持快捷键直达的低频工具：
+            ("highlight", "荧光区域高亮框 (3) | 右键自动框选文本范围"),
+            ("magnifier", "局部放大镜标注 (7)"),
+            ("watermark", "全图防伪斜向水印"),
+        ]
+        folded_tools = {"highlight", "magnifier", "watermark"}
+
+        for name, tip in all_drawing_tools:
+            btn = PixToolButton(name, tip, checkable=True, parent=self)
+            btn.clicked.connect(lambda checked, t=name: self._on_tool_clicked(t, checked))
+            self.tool_buttons[name] = btn
+            if name in folded_tools:
+                btn.hide()
+            else:
+                layout.addWidget(btn)
+
+        layout.addWidget(ActionsGapLine(self))
+
+        # 撤销与重做
+        for act_name, tip in [("undo", "撤销上一步标注 (Ctrl+Z)"), ("redo", "重做标注 (Ctrl+Y)")]:
+            btn = PixToolButton(act_name, tip, checkable=False, parent=self)
+            btn.clicked.connect(lambda checked=False, a=act_name: self.actionTriggered.emit(a))
+            layout.addWidget(btn)
+
+        if not self.compact_mode:
+            layout.addWidget(ActionsGapLine(self))
+            # 提权展示高价值特色能力：长截图、GIF/MP4 录屏、离线 OCR、翻译
+            promoted_actions = [
+                ("long_shot", "滚动长截图拼接 | 支持网页鼠标穿透滚轮与自动滚动 (L)"),
+                ("record", "屏幕录制 (GIF / MP4) | 支持 30FPS、轨道裁剪与内嵌预览 (R)"),
+                ("ocr", "多语种离线 OCR 提取图中文字 (O)"),
+                ("translate", "图像/文本双语翻译 | 支持原位图片翻译 (Ctrl+Q)"),
+            ]
+            for act_name, tip in promoted_actions:
+                btn = PixToolButton(act_name, tip, checkable=False, parent=self)
+                btn.clicked.connect(lambda checked=False, a=act_name: self.actionTriggered.emit(a))
+                layout.addWidget(btn)
+
+            # 更多高级能力与低频标注收纳菜单（100% 纯矢量 MacVectorMenu）
+            self.advanced_menu = MacVectorMenu(parent=self)
+            for act_name, label, ic_col in [
+                ("table", "表格识别导出 (Excel / Markdown)\tShift+Q", "#30D158"),
+                ("latex", "数学公式识别 (LaTeX 源码)\tShift+F", "#BF5AF2"),
+                ("barcode", "二维码 / 条形码识别\tShift+B", "#FF9F0A"),
+            ]:
+                action = self.advanced_menu.add_vector_action(label, act_name, ic_col)
+                action.setData(act_name)
+                action.triggered.connect(lambda checked=False, a=act_name: self.actionTriggered.emit(a))
+
+            self.advanced_menu.addSeparator()
+            for t_name, t_label, t_col in [
+                ("magnifier", "局部放大镜标注\t7", "#64D2FF"),
+                ("highlight", "荧光区域高亮框\t3", "#FFD60A"),
+                ("watermark", "全图防伪斜向水印", "#0A84FF"),
+            ]:
+                t_act = self.advanced_menu.add_vector_action(t_label, t_name, t_col)
+                t_act.setData(t_name)
+                t_act.triggered.connect(lambda checked=False, tn=t_name: self.select_tool_programmatically(tn))
+
+            self.more_button = PixToolButton("more", "更多工具：表格识别、数学公式、扫码、放大镜、水印", parent=self)
+            self.more_button.clicked.connect(self._open_advanced_menu)
+            layout.addWidget(self.more_button)
+
+        layout.addWidget(ActionsGapLine(self))
+
+        # 终结动作组：贴图 (次主胶囊)、保存、复制 (#0A84FF 主胶囊)、关闭
+        if not self.compact_mode:
+            pin_btn = PixToolButton(
+                "pin",
+                "贴图到屏幕置顶 (Ctrl+T / P)",
+                checkable=False,
+                parent=self,
+                label_text="贴图",
+                variant="pill",
+            )
+            pin_btn.clicked.connect(lambda checked=False: self.actionTriggered.emit("pin"))
+            layout.addWidget(pin_btn)
+
+        save_btn = PixToolButton(
+            "save",
+            "保存图片 (Ctrl+S) | 保存编码预览与 PDF 选项 (Ctrl+Shift+S)",
+            checkable=False,
+            parent=self,
+        )
+        save_btn.clicked.connect(lambda checked=False: self.actionTriggered.emit("save"))
+        layout.addWidget(save_btn)
+
+        copy_btn = PixToolButton(
+            "copy",
+            "复制到剪贴板并完成 (Enter / 双击选区)",
+            checkable=False,
+            parent=self,
+            label_text="复制",
+            variant="primary",
+        )
+        copy_btn.clicked.connect(lambda checked=False: self.actionTriggered.emit("copy"))
+        layout.addWidget(copy_btn)
+
+        close_btn = PixToolButton(
+            "close",
+            "取消并退出截图 (Esc / 右键)",
+            checkable=False,
+            parent=self,
+            variant="danger",
+        )
+        close_btn.clicked.connect(lambda checked=False: self.actionTriggered.emit("close"))
+        layout.addWidget(close_btn)
+
+        self.apply_theme()
+        self.adjustSize()
+
+    def _open_advanced_menu(self) -> None:
+        if self.advanced_menu is not None:
+            self.apply_theme()
+            self.advanced_menu.exec_(self.more_button.mapToGlobal(self.more_button.rect().bottomLeft()))
+
+    def paintEvent(self, event) -> None:
+        if self._last_dark != is_dark_mode():
+            self.apply_theme()
+        p = QPainter(self)
+        pad = float(self.shadow_pad)
+        card_rc = QRectF(self.rect()).adjusted(pad, pad, -pad, -pad)
+        paint_hud_card(p, card_rc, SF(12.0), shadow=True, alpha=244)
+
+    def _on_tool_clicked(self, tool_name: str, checked: bool) -> None:
+        if checked:
+            self.active_tool = tool_name
+            for k, btn in self.tool_buttons.items():
+                if k != tool_name:
+                    btn.setChecked(False)
+                    btn.update()
+            self.toolSelected.emit(tool_name)
+        else:
+            self.active_tool = None
+            self.toolSelected.emit("")
+        self.update()
+
+    def select_tool_programmatically(self, tool_name: str) -> None:
+        if tool_name in self.tool_buttons:
+            self.tool_buttons[tool_name].setChecked(True)
+            self._on_tool_clicked(tool_name, True)
+

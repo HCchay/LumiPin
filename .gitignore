@@ -1,0 +1,22 @@
+# Python 缓存与编译产物
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.spec
+
+# 用户本地配置、截图历史记录与运行日志（避免泄露个人截图与 API Key）
+userdata/
+*.log
+
+# 虚拟环境与编辑器配置
+.venv/
+venv/
+ENV/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

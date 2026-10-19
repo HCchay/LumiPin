@@ -1,0 +1,2346 @@
+# -*- coding: utf-8 -*-
+"""
+PixPin 桌面完整复刻版主程序入口 (基于 REA 逆向工程架构还原)
+对应原版 PixPin.exe + 27 个核心 DLL 模块的主控制器：
+- 多显示器全虚拟桌面无缝跨屏截图 (Win32 GDI BitBlt + Virtual Screen Geometry)
+- 系统托盘与右键菜单 (RightMenu/settings.json)
+- 全局快捷键监听 (qxtglobalshortcut.dll: F1/Ctrl+1 截屏, F2/Ctrl+2 剪贴板贴图, Ctrl+Shift+T 恢复上一次截图)
+- 悬浮迷你快捷工作台 (支持一键折叠/展开、自由跨屏拖拽、一键触发截屏/贴图/OCR/长截图/历史)
+- 首选项配置中心 (PixConfiguration.dll: ConfigurationWindow)
+- 历史截图回溯管理器 (History/_ScreenshotRecord)
+"""
+
+import os
+import socket
+import sys
+import time
+import traceback
+from typing import List, Optional
+
+# 强制将工作目录与模块搜索路径锁定到脚本所在目录，确保从 Quicker 或任意外部路径直接调用均不报错
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+os.chdir(_APP_DIR)
+if _APP_DIR not in sys.path:
+    sys.path.insert(0, _APP_DIR)
+
+# 兼容 pythonw.exe 无控制台模式下 sys.stdout / sys.stderr 为 None 导致 print 抛异常的问题
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+LUMIPIN_IPC_PORT = 47892
+
+
+def _parse_cli_command(argv: List[str]) -> str:
+    """解析命令行参数中的动作指令（支持 Quicker / 命令行直接调用）"""
+    if "--selftest" in argv:
+        return ""
+    for i, arg in enumerate(argv[1:], start=1):
+        clean = arg.strip().strip('"').strip("'").lstrip("-").lower()
+        if clean in ("pin-file", "pinfile") and i + 1 < len(argv):
+            return f"pin-file:{argv[i + 1]}"
+        if clean.startswith("pin-file="):
+            return f"pin-file:{arg.split('=', 1)[1]}"
+        if clean in (
+            "capture",
+            "shot",
+            "pin",
+            "paste",
+            "ocr",
+            "restore",
+            "toggle-dock",
+            "show-dock",
+            "hide-dock",
+            "unthrough",
+            "close-pins",
+            "settings",
+            "config",
+            "quit",
+            "exit",
+        ):
+            return clean
+        # 如果直接传入了一个存在的本地图片路径，则自动作为贴图文件打开
+        raw_path = arg.strip().strip('"').strip("'")
+        if os.path.isfile(raw_path) and raw_path.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp")):
+            return f"pin-file:{os.path.abspath(raw_path)}"
+    return ""
+
+
+def _try_send_ipc_command(cmd: str) -> bool:
+    """尝试向已运行的 LumiPin 后台实例发送指令并等待 ACK 确认（耗时 < 10ms，无需加载 PyQt5）"""
+    try:
+        with socket.create_connection(("127.0.0.1", LUMIPIN_IPC_PORT), timeout=0.35) as sock:
+            payload = ((cmd or "show-dock") + "\n").encode("utf-8")
+            sock.sendall(payload)
+            ack = sock.recv(16)
+            return b"OK" in ack
+    except OSError:
+        return False
+
+
+# 若非自检模式且后台已有 LumiPin 实例在运行，直接瞬时投递指令并退出（零延迟响应 Quicker）
+if __name__ == "__main__" and "--selftest" not in sys.argv:
+    _early_cmd = _parse_cli_command(sys.argv)
+    if _try_send_ipc_command(_early_cmd or "show-dock"):
+        sys.exit(0)
+
+# 预加载 onnxruntime 原生运行时，避免 Windows 下与 PyQt5 内置旧版 MSVC DLL 发生加载顺序冲突
+try:
+    import onnxruntime  # noqa: F401
+except Exception:
+    pass
+
+from PyQt5.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer
+from PyQt5.QtNetwork import QHostAddress, QTcpServer
+from PyQt5.QtGui import (
+    QColor,
+    QCursor,
+    QFontMetrics,
+    QIcon,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
+from PyQt5.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QPushButton,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from actions_bar import paint_vector_icon
+from brand_icon import paint_brand_logo_vector
+from capture_overlay import CaptureOverlay, LongShotDialog
+from config_manager import ConfigManager
+from pin_window import OcrResultDialog, PinWindow
+from pro_features import RecorderVectorButton, RecorderVectorComboBox, VectorCardFrame
+from ui_theme import (
+    FS,
+    S,
+    SF,
+    Theme,
+    MacToggleSwitch,
+    apply_app_theme,
+    get_adaptive_tooltip_qss,
+    is_dark_mode,
+    make_font,
+    paint_hud_card,
+    set_theme_mode,
+)
+from vision_engine import PixOcrEngine
+from win_utils import (
+    GlobalShortcutManager,
+    UiRegionDetector,
+    enable_dpi_awareness,
+    get_monitor_rect_at,
+    get_virtual_desktop_rect,
+    grab_screen_rect,
+)
+
+
+def install_global_excepthook() -> None:
+    """
+    安装全局未捕获异常钩子：
+    防止 PyQt5 槽函数或虚函数内偶发 Python 异常触发 qFatal() -> abort() 导致进程直接闪退。
+    """
+    log_dir = os.path.join(_APP_DIR, "userdata")
+    os.makedirs(log_dir, exist_ok=True)
+    log_file = os.path.join(log_dir, "error.log")
+
+    def _excepthook(exc_type, exc_value, exc_tb):
+        err_msg = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        try:
+            with open(log_file, "a", encoding="utf-8") as f:
+                f.write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n{err_msg}\n")
+        except Exception:
+            pass
+        try:
+            if sys.stderr is not None:
+                sys.stderr.write(f"[LumiPin Caught Exception]\n{err_msg}\n")
+                sys.stderr.flush()
+        except Exception:
+            pass
+
+    sys.excepthook = _excepthook
+
+
+def create_pixpin_app_icon() -> QIcon:
+    """返回支持小尺寸光学校正与高清导出的自有品牌图标。"""
+    from brand_icon import create_brand_icon
+    return create_brand_icon()
+
+
+class MacVectorMenu(QMenu):
+    """
+    100% 纯矢量绘制的 Apple HUD 弹出菜单（支持深色/浅色双主题自适应，用于系统托盘右键菜单、历史截图子菜单、悬浮台右键菜单）：
+    - 采用无边框透明窗口 + paint_hud_card 连续径向渐变环境投影与奇偶环微光描边，彻底消除 Windows 原生菜单直角白边与 QSS 圆角锯齿；
+    - 菜单项图标、勾选标记（check）、子菜单箭头（chevron_right）与右侧快捷键键帽徽章全部由 QPainter 矢量直出。
+    """
+
+    def __init__(self, title: str = "", parent: Optional[QWidget] = None):
+        super().__init__(title, parent)
+        self._shadow_pad = S(10)
+        self.setWindowFlags(
+            Qt.Popup
+            | Qt.FramelessWindowHint
+            | Qt.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFont(make_font(12))
+        p = self._shadow_pad
+        self.setStyleSheet(
+            f"""
+            QMenu {{
+                background-color: transparent;
+                border: none;
+                padding: {p + S(6)}px {p + S(6)}px;
+                font-family: "{Theme.FONT_UI}";
+                font-size: {FS(12)}px;
+            }}
+            QMenu::item {{
+                padding: {S(7)}px {S(28)}px {S(7)}px {S(34)}px;
+                margin: {S(1)}px {S(4)}px;
+                border-radius: {S(7)}px;
+                background: transparent;
+                color: transparent;
+            }}
+            QMenu::separator {{
+                height: {S(9)}px;
+                background: transparent;
+                margin: 0px;
+            }}
+            """
+        )
+
+    def add_vector_action(
+        self,
+        text: str,
+        icon_name: str = "",
+        icon_color: str = "",
+        danger: bool = False,
+        checkable: bool = False,
+        checked: bool = False,
+    ):
+        act = self.addAction(text)
+        if icon_name:
+            act.setProperty("vector_icon", icon_name)
+        if icon_color:
+            act.setProperty("icon_color", icon_color)
+        if danger:
+            act.setProperty("danger", True)
+        if checkable:
+            act.setCheckable(True)
+            act.setChecked(checked)
+        return act
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+
+        dark = is_dark_mode()
+        pad = float(self._shadow_pad)
+        card_rc = QRectF(
+            pad,
+            pad,
+            max(16.0, float(self.width()) - pad * 2.0),
+            max(16.0, float(self.height()) - pad * 2.0),
+        )
+        paint_hud_card(p, card_rc, SF(12.0), shadow=True, alpha=246 if dark else 252, dark=dark)
+
+        sep_col = QColor(255, 255, 255, 22) if dark else QColor(0, 0, 0, 18)
+        default_icon_hex = "#EBEBF5" if dark else "#3A3A3C"
+        disabled_hex = "#636366" if dark else "#AEAEB2"
+        normal_fg_hex = "#F5F5F7" if dark else "#1D1D1F"
+        muted_hex = "#98989D" if dark else "#6E6E73"
+
+        active_act = self.activeAction()
+        for act in self.actions():
+            if not act.isVisible():
+                continue
+            geo = self.actionGeometry(act)
+            if geo.isEmpty():
+                continue
+
+            if act.isSeparator():
+                y = float(geo.center().y()) + 0.5
+                p.setPen(QPen(sep_col, 1.0))
+                p.drawLine(
+                    QPointF(card_rc.left() + S(12), y),
+                    QPointF(card_rc.right() - S(12), y),
+                )
+                continue
+
+            item_rc = QRectF(
+                card_rc.left() + S(5),
+                float(geo.top()) + 1.0,
+                card_rc.width() - S(10),
+                max(18.0, float(geo.height()) - 2.0),
+            )
+            enabled = act.isEnabled()
+            hovered = (act == active_act) and enabled
+            is_danger = bool(act.property("danger"))
+
+            if hovered:
+                hl_path = QPainterPath()
+                hl_r = min(SF(7.0), item_rc.height() * 0.5)
+                hl_path.addRoundedRect(item_rc, hl_r, hl_r)
+                p.fillPath(hl_path, QColor("#FF453A") if is_danger else QColor("#0A84FF"))
+
+            # 1. 左侧纯矢量图标或勾选标记
+            icon_sz = SF(15.0)
+            icon_rc = QRectF(
+                item_rc.left() + S(9),
+                item_rc.center().y() - icon_sz * 0.5,
+                icon_sz,
+                icon_sz,
+            )
+            vec_icon = str(act.property("vector_icon") or "")
+            if act.isCheckable() and act.isChecked():
+                chk_col = "#FFFFFF" if hovered else "#0A84FF"
+                paint_vector_icon(p, "check", chk_col, icon_rc)
+            elif vec_icon:
+                if not enabled:
+                    ic_col = disabled_hex
+                elif hovered:
+                    ic_col = "#FFFFFF"
+                elif is_danger:
+                    ic_col = "#FF453A"
+                else:
+                    raw_ic = str(act.property("icon_color") or "")
+                    if not raw_ic or raw_ic.upper() == Theme.HUD_ICON.upper():
+                        ic_col = default_icon_hex
+                    else:
+                        ic_col = raw_ic
+                paint_vector_icon(p, vec_icon, ic_col, icon_rc)
+
+            # 2. 拆分主标题与右侧快捷键文本
+            raw_text = act.text() or ""
+            if "\t" in raw_text:
+                title_txt, shortcut_txt = raw_text.split("\t", 1)
+            else:
+                title_txt, shortcut_txt = raw_text, ""
+
+            if not enabled:
+                fg_col = QColor(disabled_hex)
+            elif hovered:
+                fg_col = QColor("#FFFFFF")
+            elif is_danger:
+                fg_col = QColor("#FF453A")
+            else:
+                fg_col = QColor(normal_fg_hex)
+
+            p.setFont(make_font(12, bold=hovered))
+            p.setPen(fg_col)
+            text_rc = QRectF(
+                item_rc.left() + S(31),
+                item_rc.top(),
+                item_rc.width() - S(42),
+                item_rc.height(),
+            )
+            p.drawText(text_rc, Qt.AlignLeft | Qt.AlignVCenter, title_txt)
+
+            # 3. 右侧子菜单矢量箭头或快捷键胶囊键帽
+            if act.menu() is not None:
+                arr_sz = SF(12.0)
+                arr_rc = QRectF(
+                    item_rc.right() - S(18),
+                    item_rc.center().y() - arr_sz * 0.5,
+                    arr_sz,
+                    arr_sz,
+                )
+                arr_col = "#FFFFFF" if hovered else muted_hex
+                paint_vector_icon(p, "chevron_right", arr_col, arr_rc)
+            elif shortcut_txt:
+                sc_font = make_font(10, bold=True, mono=True)
+                p.setFont(sc_font)
+                fm = p.fontMetrics()
+                sc_w = float(fm.horizontalAdvance(shortcut_txt)) + SF(12.0)
+                sc_h = min(SF(19.0), item_rc.height() - SF(6.0))
+                sc_rc = QRectF(
+                    item_rc.right() - S(8) - sc_w,
+                    item_rc.center().y() - sc_h * 0.5,
+                    sc_w,
+                    sc_h,
+                )
+                sc_r = min(SF(5.0), sc_h * 0.5)
+                sc_path = QPainterPath()
+                sc_path.addRoundedRect(sc_rc, sc_r, sc_r)
+                if hovered:
+                    badge_bg = QColor(255, 255, 255, 48)
+                    badge_ring = QColor(255, 255, 255, 72)
+                elif dark:
+                    badge_bg = QColor(255, 255, 255, 20)
+                    badge_ring = QColor(255, 255, 255, 30)
+                else:
+                    badge_bg = QColor(0, 0, 0, 14)
+                    badge_ring = QColor(0, 0, 0, 24)
+                p.fillPath(sc_path, badge_bg)
+
+                ring_path = QPainterPath()
+                ring_path.setFillRule(Qt.OddEvenFill)
+                ring_path.addRoundedRect(sc_rc, sc_r, sc_r)
+                in_rc = sc_rc.adjusted(0.8, 0.8, -0.8, -0.8)
+                if in_rc.width() > 2.0 and in_rc.height() > 2.0:
+                    ring_path.addRoundedRect(in_rc, max(0.5, sc_r - 0.8), max(0.5, sc_r - 0.8))
+                p.fillPath(ring_path, badge_ring)
+
+                p.setPen(QColor("#FFFFFF") if hovered else QColor(muted_hex))
+                p.drawText(sc_rc, Qt.AlignCenter, shortcut_txt)
+
+        p.end()
+
+
+class VectorLineEdit(QLineEdit):
+    """纯矢量绘制的自适应深浅色圆角输入框（消除 QSS border-radius 造成的锯齿与双层混色）"""
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None, mono: bool = False):
+        super().__init__(text, parent)
+        self._mono = mono
+        self._hovered = False
+        self._last_dark: Optional[bool] = None
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setMinimumHeight(S(30))
+        self._sync_text_qss(is_dark_mode())
+
+    def _sync_text_qss(self, dark: bool) -> None:
+        if self._last_dark is dark:
+            return
+        self._last_dark = dark
+        font_fam = Theme.FONT_MONO if self._mono else Theme.FONT_UI
+        font_wt = "bold" if self._mono else "normal"
+        fg_hex = "#F5F5F7" if dark else "#1D1D1F"
+        self.setStyleSheet(
+            f"""
+            QLineEdit {{
+                background: transparent;
+                border: none;
+                padding: 0 {S(10)}px;
+                color: {fg_hex};
+                selection-background-color: #0A84FF;
+                selection-color: #FFFFFF;
+                font-family: "{font_fam}";
+                font-size: {FS(12)}px;
+                font-weight: {font_wt};
+            }}
+            """
+        )
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        dark = is_dark_mode()
+        self._sync_text_qss(dark)
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        rc = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        r = min(SF(7.0), rc.width() * 0.5, rc.height() * 0.5)
+        focused = self.hasFocus()
+
+        if dark:
+            bg_col = QColor("#141416") if focused else (QColor("#202022") if self._hovered else QColor("#1C1C1E"))
+            border_col = QColor("#0A84FF") if focused else (QColor("#545458") if self._hovered else QColor("#38383A"))
+        else:
+            bg_col = QColor("#FFFFFF") if focused else (QColor("#F2F2F7") if self._hovered else QColor("#F5F5F7"))
+            border_col = QColor("#007AFF") if focused else (QColor("#AEAEB2") if self._hovered else QColor("#D1D1D6"))
+
+        fill_path = QPainterPath()
+        fill_path.addRoundedRect(rc, r, r)
+        p.fillPath(fill_path, bg_col)
+
+        ring_path = QPainterPath()
+        ring_path.setFillRule(Qt.OddEvenFill)
+        ring_path.addRoundedRect(rc, r, r)
+        bw = 1.4 if focused else 1.0
+        inner_rc = rc.adjusted(bw, bw, -bw, -bw)
+        if inner_rc.width() > 2.0 and inner_rc.height() > 2.0:
+            ring_path.addRoundedRect(inner_rc, max(0.5, r - bw), max(0.5, r - bw))
+        p.fillPath(ring_path, border_col)
+        p.end()
+
+        super().paintEvent(event)
+
+
+class VectorRowDivider(QWidget):
+    """纯矢量 1px 内部分割线控件（自动适配深浅色模式）"""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFixedHeight(1)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, False)
+        col = QColor(255, 255, 255, 20) if is_dark_mode() else QColor(0, 0, 0, 18)
+        p.fillRect(self.rect(), col)
+        p.end()
+
+
+class SettingsBrandWidget(QWidget):
+    """设置中心左上角 100% 纯矢量品牌徽标与标题组件（零位图缩放，自动适配深浅色）"""
+
+    def __init__(
+        self,
+        title: str = "LumiPin 流光贴",
+        subtitle: str = "系统首选项",
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self._title = title
+        self._subtitle = subtitle
+        self.setFixedHeight(S(40))
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+
+        dark = is_dark_mode()
+        logo_sz = float(S(32))
+        logo_rc = QRectF(0.0, (self.height() - logo_sz) * 0.5, logo_sz, logo_sz)
+        paint_brand_logo_vector(p, logo_rc)
+
+        tx = logo_sz + float(S(10))
+        tw = max(10.0, float(self.width()) - tx)
+        p.setFont(make_font(14, bold=True))
+        p.setPen(QColor("#F5F5F7" if dark else "#1D1D1F"))
+        p.drawText(
+            QRectF(tx, logo_rc.top() - SF(1.0), tw, SF(19.0)),
+            Qt.AlignLeft | Qt.AlignVCenter,
+            self._title,
+        )
+
+        p.setFont(make_font(11))
+        p.setPen(QColor("#98989D" if dark else "#6E6E73"))
+        p.drawText(
+            QRectF(tx, logo_rc.top() + SF(17.0), tw, SF(16.0)),
+            Qt.AlignLeft | Qt.AlignVCenter,
+            self._subtitle,
+        )
+        p.end()
+
+
+class SettingsNavButton(QPushButton):
+    """
+    设置中心左侧纯矢量分类导航按钮（自动适配深浅色模式）：
+    - 选中态/悬停态采用 QPainterPath 单路径圆角胶囊填充；
+    - 左侧彩色圆角图标徽章与内部矢量图标直接通过 QPainter 渲染，拒绝 QPixmap 位图锯齿。
+    """
+
+    def __init__(
+        self,
+        label_text: str,
+        icon_name: str,
+        badge_color: str,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(label_text, parent)
+        self._icon_name = icon_name
+        self._badge_color = QColor(badge_color)
+        self._hovered = False
+        self.setCheckable(True)
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(S(36))
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+
+        dark = is_dark_mode()
+        rc = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        r = min(SF(8.5), rc.height() * 0.5)
+        checked = self.isChecked()
+
+        if checked:
+            bg_path = QPainterPath()
+            bg_path.addRoundedRect(rc, r, r)
+            p.fillPath(bg_path, QColor("#0A84FF" if dark else "#007AFF"))
+
+            ring_path = QPainterPath()
+            ring_path.setFillRule(Qt.OddEvenFill)
+            ring_path.addRoundedRect(rc, r, r)
+            in_rc = rc.adjusted(1.0, 1.0, -1.0, -1.0)
+            if in_rc.width() > 2.0 and in_rc.height() > 2.0:
+                ring_path.addRoundedRect(in_rc, max(0.5, r - 1.0), max(0.5, r - 1.0))
+            p.fillPath(ring_path, QColor(255, 255, 255, 42))
+        elif self._hovered:
+            bg_path = QPainterPath()
+            bg_path.addRoundedRect(rc, r, r)
+            p.fillPath(bg_path, QColor(255, 255, 255, 16) if dark else QColor(0, 0, 0, 14))
+
+        # 左侧圆角彩色矢量徽章
+        badge_sz = SF(22.0)
+        bx = rc.left() + S(9)
+        by = rc.center().y() - badge_sz * 0.5
+        badge_rc = QRectF(bx, by, badge_sz, badge_sz)
+        br = SF(6.0)
+        badge_path = QPainterPath()
+        badge_path.addRoundedRect(badge_rc, br, br)
+        p.fillPath(badge_path, QColor(255, 255, 255, 48) if checked else self._badge_color)
+
+        inner_sz = SF(14.0)
+        off = (badge_sz - inner_sz) * 0.5
+        paint_vector_icon(
+            p,
+            self._icon_name,
+            "#FFFFFF",
+            QRectF(bx + off, by + off, inner_sz, inner_sz),
+        )
+
+        # 右侧导航文字
+        p.setFont(make_font(12, bold=checked))
+        p.setPen(QColor("#FFFFFF") if checked else QColor("#EBEBF5" if dark else "#1D1D1F"))
+        tx = badge_rc.right() + S(10)
+        text_rc = QRectF(tx, rc.top(), max(10.0, rc.right() - tx - S(6)), rc.height())
+        p.drawText(text_rc, Qt.AlignLeft | Qt.AlignVCenter, self.text())
+        p.end()
+
+
+class DarkHudDialog(QDialog):
+    """通用无边框纯矢量 Apple HUD 模态弹窗基类（支持深浅色自适应、柔和阴影、圆角奇偶环描边与任意拖拽）"""
+
+    def __init__(self, parent: Optional[QWidget] = None, radius: float = 14.0):
+        super().__init__(parent)
+        self._shadow_pad = S(12)
+        self._card_radius = radius
+        self._dragging = False
+        self._drag_offset = QPoint()
+        self.setWindowFlags(
+            Qt.Dialog
+            | Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        dark = is_dark_mode()
+        pad = float(self._shadow_pad)
+        card_rc = QRectF(
+            pad,
+            pad,
+            max(20.0, float(self.width()) - pad * 2.0),
+            max(20.0, float(self.height()) - pad * 2.0),
+        )
+        paint_hud_card(p, card_rc, SF(self._card_radius), shadow=True, alpha=248 if dark else 252, dark=dark)
+        p.end()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._dragging = True
+            self._drag_offset = event.globalPos() - self.pos()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging and (event.buttons() & Qt.LeftButton):
+            self.move(event.globalPos() - self._drag_offset)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._dragging = False
+        super().mouseReleaseEvent(event)
+
+
+class ConfigurationWindow(DarkHudDialog):
+    """
+    对应 PixConfiguration.dll!PdConf::ConfigurationWindow 首选项设置中心
+    100% 纯矢量 Apple HUD 架构（支持跟随 Windows 系统深色/浅色主题及手动切换）：
+    - 无边框悬浮圆角主面板 + 连续径向渐变柔和环境投影 + 1px 奇偶环微光边缘
+    - 左侧纯矢量品牌徽标 (SettingsBrandWidget) + 纯矢量彩色徽章导航栏 (SettingsNavButton)
+    - 右侧纯矢量分组卡片 (VectorCardFrame) + 纯矢量输入框 (VectorLineEdit) / 下拉框 (RecorderVectorComboBox) / 胶囊拨杆 (MacToggleSwitch)
+    """
+
+    def __init__(self, config: ConfigManager, on_saved_callback, parent: Optional[QWidget] = None):
+        super().__init__(parent, radius=14.0)
+        self.config = config
+        self.on_saved_callback = on_saved_callback
+        self._initial_theme_mode = str(self.config.get("System.ThemeMode", "system") or "system")
+        self._sidebar_w = S(204)
+        self.setWindowTitle("LumiPin (流光贴) · 系统设置")
+        pad = self._shadow_pad
+        self.setFixedSize(S(760) + pad * 2, S(590) + pad * 2)
+
+        root_row = QHBoxLayout(self)
+        root_row.setContentsMargins(pad, pad, pad, pad)
+        root_row.setSpacing(0)
+
+        # ================= 1. 左侧 macOS 风格纯矢量分类导航栏 =================
+        sidebar = QWidget(self)
+        sidebar.setFixedWidth(self._sidebar_w)
+        side_layout = QVBoxLayout(sidebar)
+        side_layout.setContentsMargins(S(16), S(20), S(16), S(18))
+        side_layout.setSpacing(S(6))
+
+        self.brand_widget = SettingsBrandWidget("LumiPin 流光贴", "系统首选项", sidebar)
+        side_layout.addWidget(self.brand_widget)
+        side_layout.addSpacing(S(14))
+
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+        nav_items = [
+            ("keyboard", "#5856D6", "快捷键与工作台", 0),
+            ("capture", "#30D158", "截图与取色", 1),
+            ("pin", "#FF9F0A", "贴图与水印", 2),
+        ]
+        for icon_name, badge_color, label_text, page_idx in nav_items:
+            btn = SettingsNavButton(label_text, icon_name, badge_color, sidebar)
+            if page_idx == 0:
+                btn.setChecked(True)
+            self.nav_group.addButton(btn, page_idx)
+            side_layout.addWidget(btn)
+
+        side_layout.addStretch(1)
+        ver_lbl = QLabel("LumiPin v2.5 · Pure Vector HUD", sidebar)
+        ver_lbl.setObjectName("brandSub")
+        side_layout.addWidget(ver_lbl)
+        root_row.addWidget(sidebar)
+
+        # ================= 2. 右侧内容区 (Pure Vector Grouped Inset Cards) =================
+        right_panel = QWidget(self)
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(S(26), S(18), S(26), S(18))
+        right_layout.setSpacing(S(12))
+
+        # 顶部右侧纯矢量关闭按钮行
+        top_ctrl_row = QHBoxLayout()
+        top_ctrl_row.setContentsMargins(0, 0, 0, 0)
+        top_ctrl_row.addStretch(1)
+        close_top_btn = RecorderVectorButton("", right_panel, icon_name="close", radius=7.0)
+        close_top_btn.setFixedSize(S(28), S(28))
+        close_top_btn.setToolTip("关闭设置面板 (Esc)")
+        close_top_btn.clicked.connect(self.reject)
+        top_ctrl_row.addWidget(close_top_btn)
+        right_layout.addLayout(top_ctrl_row)
+
+        self.stack = QStackedWidget(right_panel)
+        self.nav_group.idClicked.connect(self.stack.setCurrentIndex)
+
+        # --- 页面 0：快捷键与工作台 ---
+        page_hk = QWidget(self.stack)
+        hk_vbox = QVBoxLayout(page_hk)
+        hk_vbox.setContentsMargins(0, 0, 0, 0)
+        hk_vbox.setSpacing(S(12))
+
+        hk_title = QLabel("快捷键与工作台", page_hk)
+        hk_title.setObjectName("pageHeaderTitle")
+        hk_desc = QLabel("管理外观深浅色主题风格、灵动胶囊工作台显示状态与全局快捷键。", page_hk)
+        hk_desc.setObjectName("pageHeaderDesc")
+        hk_vbox.addWidget(hk_title)
+        hk_vbox.addWidget(hk_desc)
+
+        card_dock = VectorCardFrame(page_hk, bg_hex="#242426", border_hex="#38383A", radius=10.0)
+        card_dock_vbox = QVBoxLayout(card_dock)
+        card_dock_vbox.setContentsMargins(S(16), S(6), S(16), S(6))
+        card_dock_vbox.setSpacing(0)
+
+        self.cmb_theme_mode = RecorderVectorComboBox(card_dock)
+        self.cmb_theme_mode.setMinimumWidth(S(250))
+        self.cmb_theme_mode.addItem("跟随系统设置（自动切换深浅色）", "system")
+        self.cmb_theme_mode.addItem("深色模式 (Apple Dark Vibrancy)", "dark")
+        self.cmb_theme_mode.addItem("浅色模式 (Daylight Alabaster)", "light")
+        idx_theme = self.cmb_theme_mode.findData(self._initial_theme_mode)
+        if idx_theme >= 0:
+            self.cmb_theme_mode.setCurrentIndex(idx_theme)
+        self.cmb_theme_mode.currentIndexChanged.connect(self._on_theme_combo_changed)
+        self._add_card_row(card_dock_vbox, "外观主题风格", self.cmb_theme_mode, add_divider=True)
+
+        self.chk_show_dock = MacToggleSwitch("", card_dock)
+        self.chk_show_dock.setChecked(bool(self.config.get("System.ShowFloatingDock", True)))
+        self._add_card_row(card_dock_vbox, "显示桌面灵动胶囊工作台", self.chk_show_dock, add_divider=True)
+
+        self.cmb_dock_close = RecorderVectorComboBox(card_dock)
+        self.cmb_dock_close.setMinimumWidth(S(250))
+        self.cmb_dock_close.addItem("弹窗询问（隐藏浮窗 / 退出程序）", "ask")
+        self.cmb_dock_close.addItem("永久隐藏悬浮窗（保留后台热键）", "hide_dock")
+        self.cmb_dock_close.addItem("直接彻底退出 LumiPin 程序", "quit_app")
+        cur_close_act = self.config.get("System.DockCloseAction", "ask")
+        idx_close = self.cmb_dock_close.findData(cur_close_act)
+        if idx_close >= 0:
+            self.cmb_dock_close.setCurrentIndex(idx_close)
+        self._add_card_row(card_dock_vbox, "点击胶囊「×」按钮时", self.cmb_dock_close, add_divider=False)
+        hk_vbox.addWidget(card_dock)
+
+        card_hk = VectorCardFrame(page_hk, bg_hex="#242426", border_hex="#38383A", radius=10.0)
+        card_hk_vbox = QVBoxLayout(card_hk)
+        card_hk_vbox.setContentsMargins(S(16), S(6), S(16), S(6))
+        card_hk_vbox.setSpacing(0)
+
+        self.ed_cap1 = VectorLineEdit(self.config.get("Hotkeys.Capture", "F1"), card_hk, mono=True)
+        self.ed_cap1.setFixedWidth(S(145))
+        self.ed_cap1.setAlignment(Qt.AlignCenter)
+        self.ed_cap2 = VectorLineEdit(self.config.get("Hotkeys.CaptureAlt", "Ctrl+1"), card_hk, mono=True)
+        self.ed_cap2.setFixedWidth(S(145))
+        self.ed_cap2.setAlignment(Qt.AlignCenter)
+        self.ed_pin1 = VectorLineEdit(self.config.get("Hotkeys.PinClipboard", "F2"), card_hk, mono=True)
+        self.ed_pin1.setFixedWidth(S(145))
+        self.ed_pin1.setAlignment(Qt.AlignCenter)
+        self.ed_pin2 = VectorLineEdit(self.config.get("Hotkeys.PinClipboardAlt", "Ctrl+2"), card_hk, mono=True)
+        self.ed_pin2.setFixedWidth(S(145))
+        self.ed_pin2.setAlignment(Qt.AlignCenter)
+
+        hk_rows = [
+            ("启动截屏主热键", self.ed_cap1),
+            ("启动截屏备用热键", self.ed_cap2),
+            ("剪贴板贴图主热键", self.ed_pin1),
+            ("剪贴板贴图备用热键", self.ed_pin2),
+        ]
+        for idx_r, (lbl_txt, editor) in enumerate(hk_rows):
+            self._add_card_row(card_hk_vbox, lbl_txt, editor, add_divider=(idx_r < len(hk_rows) - 1))
+        hk_vbox.addWidget(card_hk)
+        hk_vbox.addStretch(1)
+        self.stack.addWidget(page_hk)
+
+        # --- 页面 1：跨屏截图与取色 ---
+        page_cap = QWidget(self.stack)
+        cap_vbox = QVBoxLayout(page_cap)
+        cap_vbox.setContentsMargins(0, 0, 0, 0)
+        cap_vbox.setSpacing(S(12))
+
+        cap_title = QLabel("截图与取色", page_cap)
+        cap_title.setObjectName("pageHeaderTitle")
+        cap_desc = QLabel("调整智能窗口边界吸附、CleanShot 光学放大镜及色号格式。", page_cap)
+        cap_desc.setObjectName("pageHeaderDesc")
+        cap_vbox.addWidget(cap_title)
+        cap_vbox.addWidget(cap_desc)
+
+        card_cap = VectorCardFrame(page_cap, bg_hex="#242426", border_hex="#38383A", radius=10.0)
+        card_cap_vbox = QVBoxLayout(card_cap)
+        card_cap_vbox.setContentsMargins(S(16), S(6), S(16), S(6))
+        card_cap_vbox.setSpacing(0)
+
+        self.chk_autodetect = MacToggleSwitch("", card_cap)
+        self.chk_autodetect.setChecked(bool(self.config.get("Capture.AutoDetectWindow", True)))
+        self._add_card_row(card_cap_vbox, "自动吸附窗口与子控件边界", self.chk_autodetect, add_divider=True)
+
+        self.chk_magnifier = MacToggleSwitch("", card_cap)
+        self.chk_magnifier.setToolTip("C 复制色号，Shift 切换色号格式")
+        self.chk_magnifier.setChecked(bool(self.config.get("Capture.ShowMagnifier", True)))
+        self._add_card_row(card_cap_vbox, "显示光学像素放大镜与取色胶囊", self.chk_magnifier, add_divider=True)
+
+        self.cmb_color_fmt = RecorderVectorComboBox(card_cap)
+        self.cmb_color_fmt.addItems(["HEX", "RGB"])
+        self.cmb_color_fmt.setCurrentText(self.config.get("Capture.ColorFormat", "HEX"))
+        self.cmb_color_fmt.setFixedWidth(S(120))
+        self._add_card_row(card_cap_vbox, "默认取色器复制格式", self.cmb_color_fmt, add_divider=False)
+
+        cap_vbox.addWidget(card_cap)
+        cap_vbox.addStretch(1)
+        self.stack.addWidget(page_cap)
+
+        # --- 页面 2：贴图与防伪水印偏好 ---
+        page_pin = QWidget(self.stack)
+        pin_vbox = QVBoxLayout(page_pin)
+        pin_vbox.setContentsMargins(0, 0, 0, 0)
+        pin_vbox.setSpacing(S(12))
+
+        pin_title = QLabel("贴图与水印", page_pin)
+        pin_title.setObjectName("pageHeaderTitle")
+        pin_desc = QLabel("调整桌面圆角悬浮贴图阴影及默认平铺水印文案。", page_pin)
+        pin_desc.setObjectName("pageHeaderDesc")
+        pin_vbox.addWidget(pin_title)
+        pin_vbox.addWidget(pin_desc)
+
+        card_pin = VectorCardFrame(page_pin, bg_hex="#242426", border_hex="#38383A", radius=10.0)
+        card_pin_vbox = QVBoxLayout(card_pin)
+        card_pin_vbox.setContentsMargins(S(16), S(6), S(16), S(6))
+        card_pin_vbox.setSpacing(0)
+
+        self.chk_shadow = MacToggleSwitch("", card_pin)
+        self.chk_shadow.setChecked(bool(self.config.get("Pin.ShadowEnabled", True)))
+        self._add_card_row(card_pin_vbox, "显示贴图柔和环境投影与微光边缘", self.chk_shadow, add_divider=True)
+
+        self.ed_watermark = VectorLineEdit(self.config.get("Mark.Watermark.Text", "LumiPin 保密水印"), card_pin)
+        self.ed_watermark.setMinimumWidth(S(220))
+        self._add_card_row(card_pin_vbox, "默认防伪水印文字", self.ed_watermark, add_divider=False)
+
+        pin_vbox.addWidget(card_pin)
+        pin_vbox.addStretch(1)
+        self.stack.addWidget(page_pin)
+
+        right_layout.addWidget(self.stack, 1)
+
+        # 底部保存与取消栏
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(S(10))
+        btn_row.addStretch(1)
+
+        cancel_btn = RecorderVectorButton("取消", right_panel)
+        cancel_btn.clicked.connect(self.reject)
+
+        save_btn = RecorderVectorButton("完成并保存", right_panel, primary=True, icon_name="check")
+        save_btn.clicked.connect(lambda checked=False: self._save_all())
+
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(save_btn)
+        right_layout.addLayout(btn_row)
+
+        root_row.addWidget(right_panel, 1)
+        self.apply_theme_styles()
+
+    def apply_theme_styles(self) -> None:
+        dark = is_dark_mode()
+        fg_main = "#F5F5F7" if dark else "#1D1D1F"
+        fg_desc = "#98989D" if dark else "#6E6E73"
+        fg_sub = "#636366" if dark else "#AEAEB2"
+        self.setStyleSheet(
+            f"""
+            QDialog {{
+                background: transparent;
+                font-family: "{Theme.FONT_UI}";
+                font-size: {FS(13)}px;
+            }}
+            QLabel#pageHeaderTitle {{
+                color: {fg_main};
+                font-size: {FS(18)}px;
+                font-weight: bold;
+                background: transparent;
+            }}
+            QLabel#pageHeaderDesc {{
+                color: {fg_desc};
+                font-size: {FS(12)}px;
+                background: transparent;
+            }}
+            QLabel#fieldLbl {{
+                color: {fg_main};
+                font-size: {FS(13)}px;
+                background: transparent;
+            }}
+            QLabel#brandSub {{
+                color: {fg_sub};
+                font-size: {FS(11)}px;
+                background: transparent;
+            }}
+            """
+        )
+        self.update()
+        for child in self.findChildren(QWidget):
+            child.update()
+
+    def _on_theme_combo_changed(self, _idx: int) -> None:
+        mode = str(self.cmb_theme_mode.currentData() or "system")
+        set_theme_mode(mode)
+        self.apply_theme_styles()
+        if self.parentWidget() is not None:
+            self.parentWidget().setStyleSheet(get_adaptive_tooltip_qss())
+            self.parentWidget().update()
+
+    def reject(self) -> None:
+        # 取消时恢复打开前的主题模式
+        set_theme_mode(self._initial_theme_mode)
+        if self.parentWidget() is not None:
+            self.parentWidget().setStyleSheet(get_adaptive_tooltip_qss())
+            self.parentWidget().update()
+        super().reject()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        dark = is_dark_mode()
+        pad = float(self._shadow_pad)
+        card_rc = QRectF(
+            pad,
+            pad,
+            max(20.0, float(self.width()) - pad * 2.0),
+            max(20.0, float(self.height()) - pad * 2.0),
+        )
+        r = SF(self._card_radius)
+        paint_hud_card(p, card_rc, r, shadow=True, alpha=248 if dark else 252, dark=dark)
+
+        # 左侧导航栏微暗/微亮材质分层 + 1px 垂直矢量分割线
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(card_rc.adjusted(1.0, 1.0, -1.0, -1.0), max(1.0, r - 1.0), max(1.0, r - 1.0))
+        p.save()
+        p.setClipPath(clip_path)
+        side_x = card_rc.left() + float(self._sidebar_w)
+        p.fillRect(
+            QRectF(card_rc.left(), card_rc.top(), float(self._sidebar_w), card_rc.height()),
+            QColor(0, 0, 0, 38) if dark else QColor(0, 0, 0, 11),
+        )
+        p.setPen(QPen(QColor(255, 255, 255, 22) if dark else QColor(0, 0, 0, 20), 1.0))
+        p.drawLine(QPointF(side_x + 0.5, card_rc.top() + 1.0), QPointF(side_x + 0.5, card_rc.bottom() - 1.0))
+        p.restore()
+        p.end()
+
+    @staticmethod
+    def _add_card_row(card_vbox: QVBoxLayout, label_text: str, control: QWidget, add_divider: bool = True) -> None:
+        """向纯矢量 Grouped Inset Card 中添加一行左标题 + 右控件 + 1px 矢量分割线"""
+        row_widget = QWidget()
+        row_widget.setMinimumHeight(S(44))
+        row_layout = QHBoxLayout(row_widget)
+        row_layout.setContentsMargins(0, S(6), 0, S(6))
+        row_layout.setSpacing(S(12))
+
+        lbl = QLabel(label_text, row_widget)
+        lbl.setObjectName("fieldLbl")
+        row_layout.addWidget(lbl, 1)
+        row_layout.addWidget(control, 0, Qt.AlignVCenter)
+        card_vbox.addWidget(row_widget)
+
+        if add_divider:
+            card_vbox.addWidget(VectorRowDivider(row_widget))
+
+    def _save_all(self) -> None:
+        chosen_theme = str(self.cmb_theme_mode.currentData() or "system")
+        set_theme_mode(chosen_theme)
+        self.config.set("System.ThemeMode", chosen_theme, auto_save=False)
+        self.config.set("System.ShowFloatingDock", self.chk_show_dock.isChecked(), auto_save=False)
+        self.config.set("System.DockCloseAction", self.cmb_dock_close.currentData() or "ask", auto_save=False)
+        self.config.set("Hotkeys.Capture", self.ed_cap1.text().strip(), auto_save=False)
+        self.config.set("Hotkeys.CaptureAlt", self.ed_cap2.text().strip(), auto_save=False)
+        self.config.set("Hotkeys.PinClipboard", self.ed_pin1.text().strip(), auto_save=False)
+        self.config.set("Hotkeys.PinClipboardAlt", self.ed_pin2.text().strip(), auto_save=False)
+        self.config.set("Capture.AutoDetectWindow", self.chk_autodetect.isChecked(), auto_save=False)
+        self.config.set("Capture.ShowMagnifier", self.chk_magnifier.isChecked(), auto_save=False)
+        self.config.set("Capture.ColorFormat", self.cmb_color_fmt.currentText(), auto_save=False)
+        self.config.set("Mark.Watermark.Text", self.ed_watermark.text().strip(), auto_save=False)
+        self.config.set("Pin.ShadowEnabled", self.chk_shadow.isChecked(), auto_save=True)
+        if self.on_saved_callback:
+            self.on_saved_callback()
+        self.accept()
+
+
+class LauncherBrandBadge(QWidget):
+    """
+    悬浮工作台左侧紧凑品牌握把：
+    遵循 Apple 灵动岛极简原则，移除冗余标题文字，保留 6 点矢量拖拽握把与 100% 纯矢量品牌徽标。
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFixedSize(S(44), S(34))
+        self.setCursor(Qt.SizeAllCursor)
+        self.setToolTip("LumiPin (流光贴) · 按住此处可跨屏幕任意拖拽工作台位置")
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+
+        dark = is_dark_mode()
+        # 1. 左侧双列 6 点防滑握把（纯矢量圆点）
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(152, 152, 157, 190) if dark else QColor(142, 142, 147, 185))
+        cy = self.height() * 0.5
+        for row_idx in (-1, 0, 1):
+            for col_idx in (0, 1):
+                gx = float(S(5) + col_idx * S(4))
+                gy = cy + float(row_idx * S(5))
+                p.drawEllipse(QPointF(gx, gy), SF(1.15), SF(1.15))
+
+        # 2. 24×24 纯矢量品牌图标（直接在 QPainter 上绘制 QPainterPath，零位图重采样）
+        icon_sz = float(S(24))
+        ix = float(S(16))
+        iy = (self.height() - icon_sz) * 0.5
+        paint_brand_logo_vector(p, QRectF(ix, iy, icon_sz, icon_sz))
+
+
+class LauncherActionButton(QPushButton):
+    """
+    悬浮工作台自绘胶囊按钮 (支持深浅色双主题自适应)：
+    100% 纯矢量渲染：左侧矢量图标 + 中间抗锯齿文字 + 右侧矢量键帽角标（如 F1 / F2）。
+    """
+
+    def __init__(
+        self,
+        icon_name: str,
+        label_text: str,
+        shortcut_badge: str = "",
+        is_primary: bool = False,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.icon_name = icon_name
+        self.label_text = label_text
+        self.shortcut_badge = shortcut_badge
+        self.is_primary = is_primary
+        self.setCursor(Qt.PointingHandCursor)
+
+        self.font_label = make_font(12, bold=is_primary)
+        self.font_badge = make_font(10, bold=True, mono=True)
+        self._recalc_size()
+
+    def _recalc_size(self) -> None:
+        fm_lbl = QFontMetrics(self.font_label)
+        fm_bdg = QFontMetrics(self.font_badge)
+        w = S(11) + S(16) + S(7) + fm_lbl.horizontalAdvance(self.label_text) + S(11)
+        if self.shortcut_badge:
+            w += fm_bdg.horizontalAdvance(self.shortcut_badge) + S(12) + S(4)
+        self.setFixedSize(w, S(34))
+
+    def paintEvent(self, event) -> None:
+        from PyQt5.QtGui import QPainterPath
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+
+        dark = is_dark_mode()
+        hovered = self.underMouse()
+        pressed = self.isDown()
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        radius = SF(8.5)  # 同心圆角: 外框 R=14.5, 按钮 R=8.5
+        btn_path = QPainterPath()
+        btn_path.addRoundedRect(rect, radius, radius)
+
+        if self.is_primary:
+            bg = QColor("#007AFF" if (hovered or pressed) else Theme.HUD_ACCENT)
+            p.fillPath(btn_path, bg)
+            icon_c = "#FFFFFF"
+            text_c = QColor("#FFFFFF")
+        elif dark:
+            if pressed:
+                p.fillPath(btn_path, QColor(Theme.DARK_HOVER))
+            elif hovered:
+                p.fillPath(btn_path, QColor(Theme.DARK_SURFACE))
+            icon_c = "#FFFFFF" if hovered else Theme.HUD_ICON
+            text_c = QColor(Theme.DARK_TEXT)
+        else:
+            if pressed:
+                p.fillPath(btn_path, QColor(0, 0, 0, 26))
+            elif hovered:
+                p.fillPath(btn_path, QColor(0, 0, 0, 14))
+            icon_c = "#1D1D1F" if hovered else "#3A3A3C"
+            text_c = QColor("#1D1D1F")
+
+        # 1. 直接在 QPainter 上绘制纯矢量图标（零位图光栅化失真）
+        icon_sz = float(S(16))
+        ix = float(S(11))
+        iy = (self.height() - icon_sz) * 0.5
+        paint_vector_icon(p, self.icon_name, icon_c, QRectF(ix, iy, icon_sz, icon_sz))
+
+        # 2. 绘制按钮主文案
+        p.setFont(self.font_label)
+        p.setPen(text_c)
+        fm_lbl = QFontMetrics(self.font_label)
+        tx = ix + icon_sz + float(S(7))
+        tw = float(fm_lbl.horizontalAdvance(self.label_text))
+        p.drawText(QRectF(tx, 0.0, tw + S(2), float(self.height())), Qt.AlignLeft | Qt.AlignVCenter, self.label_text)
+
+        # 3. 绘制纯矢量键帽角标 (如 F1 / F2)
+        if self.shortcut_badge:
+            p.setFont(self.font_badge)
+            fm_bdg = QFontMetrics(self.font_badge)
+            bw = float(fm_bdg.horizontalAdvance(self.shortcut_badge) + S(10))
+            bh = float(S(19))
+            bx = self.width() - bw - float(S(8))
+            by = (self.height() - bh) * 0.5
+            badge_rect = QRectF(bx, by, bw, bh)
+            badge_path = QPainterPath()
+            badge_path.addRoundedRect(badge_rect, SF(5.0), SF(5.0))
+            if self.is_primary:
+                p.fillPath(badge_path, QColor(255, 255, 255, 52))
+                p.setPen(QColor("#FFFFFF"))
+            elif dark:
+                p.fillPath(badge_path, QColor(Theme.DARK_HOVER if hovered else Theme.DARK_SURFACE))
+                p.setPen(QColor(Theme.DARK_TEXT if hovered else Theme.DARK_MUTED))
+            else:
+                p.fillPath(badge_path, QColor(0, 0, 0, 22 if hovered else 14))
+                p.setPen(QColor("#1D1D1F" if hovered else "#6E6E73"))
+            p.drawText(badge_rect, Qt.AlignCenter, self.shortcut_badge)
+
+
+class LauncherSeparator(QWidget):
+    """悬浮工作台内部的 1px 竖向分隔线（自动适配深浅色模式）"""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFixedSize(S(9), S(34))
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        sep_col = QColor(Theme.DARK_BORDER) if is_dark_mode() else QColor(0, 0, 0, 24)
+        p.setPen(QPen(sep_col, max(1.0, SF(1.0))))
+        x = self.width() * 0.5
+        p.drawLine(QPointF(x, float(S(9))), QPointF(x, float(self.height() - S(9))))
+
+
+class LauncherIconButton(QPushButton):
+    """悬浮工作台右侧纯矢量图标按钮（设置 / 折叠 / 隐藏，自动适配深浅色模式）"""
+
+    def __init__(self, icon_name: str, is_danger_hover: bool = False, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.icon_name = icon_name
+        self.is_danger_hover = is_danger_hover
+        self.setFixedSize(S(32), S(34))
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_icon_name(self, icon_name: str) -> None:
+        self.icon_name = icon_name
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        from PyQt5.QtGui import QPainterPath
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+
+        dark = is_dark_mode()
+        hovered = self.underMouse()
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        radius = SF(8.5)
+
+        if hovered:
+            btn_path = QPainterPath()
+            btn_path.addRoundedRect(rect, radius, radius)
+            if self.is_danger_hover:
+                p.fillPath(btn_path, QColor(255, 69, 58, 46 if dark else 34))
+                icon_c = Theme.HUD_DANGER
+            elif dark:
+                p.fillPath(btn_path, QColor(Theme.DARK_SURFACE))
+                icon_c = "#FFFFFF"
+            else:
+                p.fillPath(btn_path, QColor(0, 0, 0, 16))
+                icon_c = "#1D1D1F"
+        else:
+            icon_c = Theme.DARK_MUTED if dark else "#6E6E73"
+
+        icon_sz = float(S(16))
+        ix = (self.width() - icon_sz) * 0.5
+        iy = (self.height() - icon_sz) * 0.5
+        paint_vector_icon(p, self.icon_name, icon_c, QRectF(ix, iy, icon_sz, icon_sz))
+
+
+class HudToastWidget(QWidget):
+    """
+    100% 纯矢量绘制的 Apple HUD 灵动悬浮胶囊通知组件（自适应深浅色模式）：
+    - 替代 QSystemTrayIcon.showMessage（避免 Windows 10/11 原生气泡通知顶部显示「python.exe」宿主进程名）；
+    - 左侧 26×26 纯矢量品牌徽标 (paint_brand_logo_vector) + 右侧粗体主标题与副标题，支持不抢焦点渐隐消失。
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._shadow_pad = S(12)
+        self._title = ""
+        self._subtitle = ""
+        self._icon_name = "check"
+        self._badge_color = "#30D158"
+        self.setWindowFlags(
+            Qt.Tool
+            | Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
+
+    def show_toast(
+        self,
+        title: str,
+        subtitle: str = "",
+        icon_name: str = "check",
+        badge_color: str = "#30D158",
+        duration_ms: int = 2000,
+    ) -> None:
+        self._title = title
+        self._subtitle = subtitle
+        self._icon_name = icon_name
+        self._badge_color = badge_color
+
+        f_title = make_font(13, bold=True)
+        f_sub = make_font(11, bold=False)
+        fm_t = QFontMetrics(f_title)
+        fm_s = QFontMetrics(f_sub)
+
+        text_w = max(
+            fm_t.horizontalAdvance(self._title),
+            fm_s.horizontalAdvance(self._subtitle) if self._subtitle else 0,
+        )
+        pad = self._shadow_pad
+        card_w = S(16) + S(32) + S(12) + text_w + S(20)
+        card_h = S(54) if self._subtitle else S(40)
+        self.setFixedSize(card_w + pad * 2, card_h + pad * 2)
+
+        pt = QCursor.pos()
+        mon_rc = get_monitor_rect_at(pt.x(), pt.y(), work_area=True)
+        x = mon_rc.x() + (mon_rc.width() - self.width()) // 2
+        y = mon_rc.y() + S(32)
+        self.move(x, y)
+        self.show()
+        self.raise_()
+        self.update()
+        self._hide_timer.start(max(600, int(duration_ms)))
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+
+        dark = is_dark_mode()
+        pad = float(self._shadow_pad)
+        card_rc = QRectF(pad, pad, self.width() - pad * 2.0, self.height() - pad * 2.0)
+        paint_hud_card(p, card_rc, SF(14.0), shadow=True, alpha=246 if dark else 252, dark=dark)
+
+        # 左侧绘制 LumiPin 纯矢量品牌徽标 + 右下角完成状态小圆标
+        logo_sz = float(S(30))
+        lx = card_rc.left() + float(S(14))
+        ly = card_rc.center().y() - logo_sz * 0.5
+        paint_brand_logo_vector(p, QRectF(lx, ly, logo_sz, logo_sz))
+
+        dot_sz = float(S(13))
+        dot_rc = QRectF(lx + logo_sz - dot_sz * 0.65, ly + logo_sz - dot_sz * 0.65, dot_sz, dot_sz)
+        dot_path = QPainterPath()
+        dot_path.addEllipse(dot_rc)
+        p.fillPath(dot_path, QColor(self._badge_color))
+        paint_vector_icon(p, self._icon_name, "#FFFFFF", dot_rc.adjusted(SF(2.2), SF(2.2), -SF(2.2), -SF(2.2)))
+
+        tx = lx + logo_sz + float(S(12))
+        tw = max(20.0, card_rc.right() - tx - float(S(14)))
+        if self._subtitle:
+            p.setFont(make_font(13, bold=True))
+            p.setPen(QColor("#F5F5F7" if dark else "#1D1D1F"))
+            p.drawText(
+                QRectF(tx, card_rc.top() + SF(7.0), tw, SF(20.0)),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                self._title,
+            )
+            p.setFont(make_font(11, bold=False))
+            p.setPen(QColor("#98989D" if dark else "#6E6E73"))
+            p.drawText(
+                QRectF(tx, card_rc.top() + SF(26.0), tw, SF(19.0)),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                self._subtitle,
+            )
+        else:
+            p.setFont(make_font(13, bold=True))
+            p.setPen(QColor("#F5F5F7" if dark else "#1D1D1F"))
+            p.drawText(
+                QRectF(tx, card_rc.top(), tw, card_rc.height()),
+                Qt.AlignLeft | Qt.AlignVCenter,
+                self._title,
+            )
+        p.end()
+
+
+class FloatingLauncherDock(QWidget):
+    """
+    LumiPin (流光贴) 桌面悬浮快捷工作台 (Apple 灵动岛胶囊栏，支持深色/浅色双主题自适应)
+    遵循同心圆角公式 (R_outer = 14.5px, R_inner = 8.5px, Padding = 6px)，
+    1px 内侧高光微光边缘 + 全矢量图标 + 独立键帽徽章设计。
+    """
+
+    def __init__(self, app_ctrl: "PixPinController"):
+        super().__init__(None)
+        self.app_ctrl = app_ctrl
+        self._drag_offset = QPoint()
+        self._dragging = False
+        self._collapsed = False
+        self._shadow_pad = S(12)
+
+        self.setWindowTitle("LumiPin (流光贴) 悬浮工作台")
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setStyleSheet(get_adaptive_tooltip_qss())
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(
+            self._shadow_pad + S(8),
+            self._shadow_pad + S(6),
+            self._shadow_pad + S(6),
+            self._shadow_pad + S(6),
+        )
+        row.setSpacing(S(4))
+
+        self.brand_badge = LauncherBrandBadge(self)
+        row.addWidget(self.brand_badge)
+
+        self.btn_cap = LauncherActionButton("capture", "截屏", "F1", is_primary=True, parent=self)
+        self.btn_cap.setToolTip("启动跨屏幕智能窗口探测截屏与标注 (F1 / Ctrl+1)")
+        self.btn_cap.clicked.connect(lambda checked=False: self.app_ctrl.start_capture_with_delay(auto_ocr=False))
+        row.addWidget(self.btn_cap)
+
+        self.collapsible_btns: List[QWidget] = []
+
+        self.btn_pin = LauncherActionButton("paste_pin", "贴图", "F2", is_primary=False, parent=self)
+        self.btn_pin.setToolTip("将剪贴板中的图像、文本或 #HEX 色号贴到屏幕置顶 (F2 / Ctrl+2)")
+        self.btn_pin.clicked.connect(lambda checked=False: self.app_ctrl.pin_from_clipboard())
+        row.addWidget(self.btn_pin)
+        self.collapsible_btns.append(self.btn_pin)
+
+        self.btn_ocr = LauncherActionButton("ocr", "识字", "", is_primary=False, parent=self)
+        self.btn_ocr.setToolTip("框选屏幕任意区域并调用离线 OCR 提取文字")
+        self.btn_ocr.clicked.connect(lambda checked=False: self.app_ctrl.start_capture_with_delay(auto_ocr=True))
+        row.addWidget(self.btn_ocr)
+        self.collapsible_btns.append(self.btn_ocr)
+
+        self.btn_hist = LauncherActionButton("history", "历史", "", is_primary=False, parent=self)
+        self.btn_hist.setToolTip("查看与恢复最近截图贴图记录 (Ctrl+Shift+T)")
+        self.btn_hist.clicked.connect(lambda checked=False: self._show_history_popup())
+        row.addWidget(self.btn_hist)
+        self.collapsible_btns.append(self.btn_hist)
+
+        self.sep_tools = LauncherSeparator(self)
+        row.addWidget(self.sep_tools)
+        self.collapsible_btns.append(self.sep_tools)
+
+        self.btn_cfg = LauncherIconButton("settings", is_danger_hover=False, parent=self)
+        self.btn_cfg.setToolTip("打开 LumiPin (流光贴) 首选项设置中心")
+        self.btn_cfg.clicked.connect(lambda checked=False: self.app_ctrl.open_settings())
+        row.addWidget(self.btn_cfg)
+        self.collapsible_btns.append(self.btn_cfg)
+
+        self.btn_collapse = LauncherIconButton("chevron_left", is_danger_hover=False, parent=self)
+        self.btn_collapse.setToolTip("折叠/展开快捷工作台")
+        self.btn_collapse.clicked.connect(lambda checked=False: self._toggle_collapse())
+        row.addWidget(self.btn_collapse)
+
+        self.btn_min = LauncherIconButton("close", is_danger_hover=True, parent=self)
+        self.btn_min.setToolTip("关闭悬浮工作台（可选择永久隐藏浮窗或彻底退出程序，右键可快捷设置）")
+        self.btn_min.clicked.connect(lambda checked=False: self.app_ctrl.on_dock_close_clicked())
+        row.addWidget(self.btn_min)
+        self.collapsible_btns.append(self.btn_min)
+
+        self.adjustSize()
+
+        # 默认停靠在当前主显示器右上侧醒目且不挡视线的位置
+        pt = QCursor.pos()
+        mon_rc = get_monitor_rect_at(pt.x(), pt.y(), work_area=True)
+        self.move(mon_rc.x() + mon_rc.width() - self.width() - S(32), mon_rc.y() + S(28))
+
+    def _toggle_collapse(self) -> None:
+        self._collapsed = not self._collapsed
+        right_edge = self.x() + self.width()
+        top_y = self.y()
+        for w in self.collapsible_btns:
+            w.setVisible(not self._collapsed)
+        self.btn_collapse.set_icon_name("chevron_right" if self._collapsed else "chevron_left")
+        self.adjustSize()
+        self.move(right_edge - self.width(), top_y)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        p = self._shadow_pad
+        card_rect = QRectF(p, p, self.width() - p * 2, self.height() - p * 2)
+        radius = SF(14.5)
+
+        # Apple HUD 自适应深色/浅色磨砂主背景（柔和环境投影 + 1px 内外双层微光描边）
+        paint_hud_card(painter, card_rect, radius, shadow=True)
+
+    def _show_history_popup(self) -> None:
+        menu = self.app_ctrl.build_history_menu(self, dark_hud=True)
+        menu.exec_(QCursor.pos())
+
+    def contextMenuEvent(self, event) -> None:
+        """悬浮工作台右键快捷菜单：100% 纯矢量 Apple HUD 弹出菜单（自动适配深浅色模式）"""
+        menu = MacVectorMenu(parent=self)
+
+        act_hide = menu.add_vector_action(
+            "永久隐藏悬浮窗（截图后不再自动弹出）",
+            icon_name="chevron_right",
+            icon_color=Theme.HUD_ICON,
+        )
+        act_hide.triggered.connect(lambda checked=False: self.app_ctrl.set_dock_enabled(False))
+
+        act_quit = menu.add_vector_action(
+            "彻底退出 LumiPin 程序",
+            icon_name="close",
+            icon_color=Theme.HUD_DANGER,
+            danger=True,
+        )
+        act_quit.triggered.connect(lambda checked=False: self.app_ctrl.quit_app())
+
+        menu.addSeparator()
+        cur_mode = self.app_ctrl.config.get("System.DockCloseAction", "ask")
+        for mode_key, mode_title in [
+            ("hide_dock", "点击「×」时：永久隐藏悬浮窗（截图不再弹出）"),
+            ("quit_app", "点击「×」时：直接彻底退出程序"),
+            ("ask", "点击「×」时：弹窗询问"),
+        ]:
+            act_m = menu.add_vector_action(
+                mode_title,
+                checkable=True,
+                checked=(cur_mode == mode_key),
+            )
+            act_m.triggered.connect(
+                lambda checked=False, mk=mode_key: self.app_ctrl.config.set("System.DockCloseAction", mk, auto_save=True)
+            )
+
+        menu.addSeparator()
+        act_cfg = menu.add_vector_action(
+            "首选项设置...",
+            icon_name="settings",
+            icon_color=Theme.HUD_ICON,
+        )
+        act_cfg.triggered.connect(lambda checked=False: self.app_ctrl.open_settings())
+
+        menu.exec_(event.globalPos())
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._dragging = True
+            self._drag_offset = event.globalPos() - self.pos()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging and (event.buttons() & Qt.LeftButton):
+            self.move(event.globalPos() - self._drag_offset)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._dragging = False
+
+
+class PixPinController:
+    """LumiPin (流光贴) 核心业务总控制器"""
+
+    def __init__(self, app: QApplication):
+        self.app = app
+        self.config = ConfigManager()
+        set_theme_mode(self.config.get("System.ThemeMode", "system"))
+        self._last_effective_dark: bool = is_dark_mode()
+
+        self.detector = UiRegionDetector()
+        self.shortcut_mgr = GlobalShortcutManager()
+        self.app.installNativeEventFilter(self.shortcut_mgr)
+
+        self.active_overlay: Optional[CaptureOverlay] = None
+        self.pin_windows: List[PinWindow] = []
+        self._pending_auto_ocr: bool = False
+        self._should_restore_dock: bool = False
+
+        # 1. 创建悬浮工作台与纯矢量灵动通知胶囊（严格遵循配置 System.ShowFloatingDock，若已设为永久隐藏则不显示）
+        self.dock = FloatingLauncherDock(self)
+        self.hud_toast = HudToastWidget()
+        if bool(self.config.get("System.ShowFloatingDock", True)):
+            self.dock.show()
+
+        # 2. 创建系统托盘图标与 100% 纯矢量右键菜单
+        self.tray = QSystemTrayIcon(create_pixpin_app_icon(), self.app)
+        self.tray.setToolTip("LumiPin (流光贴)\nF1/Ctrl+1: 跨屏截图 | F2/Ctrl+2: 贴图")
+        self.tray_menu = MacVectorMenu()
+        self._rebuild_tray_menu()
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+        # 3. 注册系统全局热键
+        self.register_all_hotkeys()
+
+        # 4. 启动本地回环 IPC 监听服务 (127.0.0.1:47892)，支持 Quicker / 命令行毫秒级单实例命令唤醒
+        self.ipc_server = QTcpServer(self.dock)
+        self.ipc_server.newConnection.connect(self._on_ipc_connection)
+        self.ipc_server.listen(QHostAddress.LocalHost, LUMIPIN_IPC_PORT)
+
+        # 5. 定时监听 Windows 系统深浅色主题切换（当处于 "system" 跟随系统模式时实时同步刷新 UI）
+        self._theme_watch_timer = QTimer(self.dock)
+        self._theme_watch_timer.setInterval(1500)
+        self._theme_watch_timer.timeout.connect(self._poll_system_theme)
+        self._theme_watch_timer.start()
+
+    def _poll_system_theme(self) -> None:
+        cur_dark = is_dark_mode()
+        if cur_dark != self._last_effective_dark:
+            self._last_effective_dark = cur_dark
+            self.dock.setStyleSheet(get_adaptive_tooltip_qss())
+            self.dock.update()
+            self._rebuild_tray_menu()
+            for w in QApplication.topLevelWidgets():
+                if hasattr(w, "_refresh_theme_styles"):
+                    try:
+                        w._refresh_theme_styles()
+                    except Exception:
+                        pass
+                w.update()
+
+    def set_dock_enabled(self, enabled: bool) -> None:
+        """设置是否显示桌面悬浮快捷工作台，并持久化写入配置（隐藏后触发截图或重启均不再弹出）"""
+        enabled = bool(enabled)
+        self.config.set("System.ShowFloatingDock", enabled, auto_save=True)
+        if enabled:
+            self.dock.show()
+            self.dock.raise_()
+        else:
+            self._should_restore_dock = False
+            self.dock.hide()
+        self._rebuild_tray_menu()
+
+    def on_dock_close_clicked(self) -> None:
+        """处理悬浮工作台右上角「×」关闭按钮点击事件（100% 纯矢量自适应黑白双主题弹窗）"""
+        action = self.config.get("System.DockCloseAction", "ask")
+        if action == "quit_app":
+            self.quit_app()
+            return
+        if action == "hide_dock":
+            self.set_dock_enabled(False)
+            return
+
+        dark = is_dark_mode()
+        title_fg = "#F5F5F7" if dark else "#1D1D1F"
+        desc_fg = "#98989D" if dark else "#6E6E73"
+        em_fg = "#F5F5F7" if dark else "#1D1D1F"
+        danger_fg = "#FF453A" if dark else "#FF3B30"
+
+        dlg = DarkHudDialog(self.dock, radius=14.0)
+        dlg.setWindowTitle("LumiPin (流光贴) · 关闭悬浮工作台")
+        pad = dlg._shadow_pad
+        dlg.setFixedWidth(S(460) + pad * 2)
+        dlg.setStyleSheet(
+            f"""
+            QDialog {{
+                background: transparent;
+                font-family: "{Theme.FONT_UI}";
+            }}
+            QLabel#titleLbl {{
+                color: {title_fg};
+                font-size: {FS(15)}px;
+                font-weight: bold;
+                background: transparent;
+            }}
+            QLabel#descLbl {{
+                color: {desc_fg};
+                font-size: {FS(12)}px;
+                background: transparent;
+            }}
+            """
+        )
+        vbox = QVBoxLayout(dlg)
+        vbox.setContentsMargins(pad + S(22), pad + S(18), pad + S(22), pad + S(18))
+        vbox.setSpacing(S(14))
+
+        title_lbl = QLabel("请选择点击「×」关闭按钮的操作方式", dlg)
+        title_lbl.setObjectName("titleLbl")
+        vbox.addWidget(title_lbl)
+
+        info_card = VectorCardFrame(dlg, radius=10.0)
+        info_vbox = QVBoxLayout(info_card)
+        info_vbox.setContentsMargins(S(14), S(12), S(14), S(12))
+        info_vbox.setSpacing(S(10))
+
+        desc_lbl = QLabel(
+            f"• <b style='color:{em_fg};'>永久隐藏悬浮窗</b>：关闭桌面悬浮条且<b style='color:{em_fg};'>后续触发截图或重启时不再自动弹出</b>，后台继续保留快捷键 (F1/F2) 与 Quicker 极速调用。<br>"
+            f"• <b style='color:{danger_fg};'>彻底退出程序</b>：完全关闭 LumiPin 后台进程与系统托盘图标。",
+            info_card,
+        )
+        desc_lbl.setObjectName("descLbl")
+        desc_lbl.setWordWrap(True)
+        info_vbox.addWidget(desc_lbl)
+        info_vbox.addWidget(VectorRowDivider(info_card))
+
+        chk_remember = MacToggleSwitch("记住我的选择，以后点击「×」直接执行（可在设置中修改）", info_card)
+        chk_remember.setChecked(True)
+        info_vbox.addWidget(chk_remember)
+        vbox.addWidget(info_card)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(S(8))
+        btn_hide = RecorderVectorButton("永久隐藏悬浮窗", dlg, primary=True, icon_name="check")
+        btn_quit = RecorderVectorButton("彻底退出程序", dlg, danger=True, icon_name="close")
+        btn_cancel = RecorderVectorButton("取消", dlg)
+
+        btn_row.addWidget(btn_hide)
+        btn_row.addWidget(btn_quit)
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_cancel)
+        vbox.addLayout(btn_row)
+
+        choice = {"act": ""}
+
+        def _choose(act_name: str) -> None:
+            choice["act"] = act_name
+            dlg.accept()
+
+        btn_hide.clicked.connect(lambda checked=False: _choose("hide_dock"))
+        btn_quit.clicked.connect(lambda checked=False: _choose("quit_app"))
+        btn_cancel.clicked.connect(dlg.reject)
+
+        if dlg.exec_() == QDialog.Accepted and choice["act"]:
+            chosen = choice["act"]
+            if chk_remember.isChecked():
+                self.config.set("System.DockCloseAction", chosen, auto_save=True)
+            if chosen == "quit_app":
+                self.quit_app()
+            elif chosen == "hide_dock":
+                self.set_dock_enabled(False)
+
+    def _on_ipc_connection(self) -> None:
+        while self.ipc_server.hasPendingConnections():
+            conn = self.ipc_server.nextPendingConnection()
+            if conn is None:
+                continue
+            if conn.bytesAvailable() > 0 or conn.waitForReadyRead(120):
+                self._read_ipc_socket(conn)
+            else:
+                conn.readyRead.connect(lambda c=conn: self._read_ipc_socket(c))
+
+    def _read_ipc_socket(self, conn) -> None:
+        try:
+            raw = bytes(conn.readAll()).decode("utf-8", errors="ignore").strip()
+            if not raw:
+                return
+            conn.write(b"OK\n")
+            conn.flush()
+            conn.waitForBytesWritten(50)
+            conn.disconnectFromHost()
+            self.execute_command(raw)
+        except Exception:
+            pass
+
+    def execute_command(self, cmd: str) -> None:
+        """执行来自 Quicker / CLI / IPC 的动作指令"""
+        c = cmd.strip()
+        low = c.lower().lstrip("-")
+        if low.startswith("pin-file:"):
+            filepath = c.split(":", 1)[1].strip().strip('"')
+            self.pin_from_file(filepath)
+        elif low in ("capture", "shot"):
+            # 预留 120ms 让 Quicker 弹出面板收起动画执行完毕后再抓取干净桌面
+            self.start_capture_with_delay(auto_ocr=False, delay_ms=120)
+        elif low in ("pin", "paste"):
+            self.pin_from_clipboard()
+        elif low == "ocr":
+            self.start_capture_with_delay(auto_ocr=True, delay_ms=120)
+        elif low == "restore":
+            self.restore_last_history_pin()
+        elif low == "toggle-dock":
+            self.set_dock_enabled(not self.dock.isVisible())
+        elif low == "show-dock":
+            self.set_dock_enabled(True)
+        elif low == "hide-dock":
+            self.set_dock_enabled(False)
+        elif low == "unthrough":
+            self.clear_all_mouse_through()
+        elif low == "close-pins":
+            self.close_all_pins()
+        elif low in ("settings", "config"):
+            self.open_settings()
+        elif low in ("quit", "exit"):
+            self.quit_app()
+
+    def register_all_hotkeys(self) -> None:
+        self.shortcut_mgr.unregister_all()
+        for key_path, handler in [
+            ("Hotkeys.Capture", self.start_capture),
+            ("Hotkeys.CaptureAlt", self.start_capture),
+            ("Hotkeys.PinClipboard", self.pin_from_clipboard),
+            ("Hotkeys.PinClipboardAlt", self.pin_from_clipboard),
+            ("Hotkeys.RestoreLastCapture", self.restore_last_history_pin),
+            ("Hotkeys.TogglePinThrough", self.clear_all_mouse_through),
+        ]:
+            seq = self.config.get(key_path, "")
+            if seq:
+                self.shortcut_mgr.register_shortcut(seq, handler)
+
+    def _rebuild_tray_menu(self) -> None:
+        self.tray_menu.clear()
+
+        cap_hk = f"{self.config.get('Hotkeys.Capture', 'F1')} / {self.config.get('Hotkeys.CaptureAlt', 'Ctrl+1')}"
+        act_cap = self.tray_menu.add_vector_action(
+            f"跨屏截图\t{cap_hk}",
+            icon_name="capture",
+            icon_color="#0A84FF",
+        )
+        act_cap.triggered.connect(lambda checked=False: self.start_capture_with_delay(auto_ocr=False))
+
+        pin_hk = f"{self.config.get('Hotkeys.PinClipboard', 'F2')} / {self.config.get('Hotkeys.PinClipboardAlt', 'Ctrl+2')}"
+        act_pin = self.tray_menu.add_vector_action(
+            f"贴图剪贴板\t{pin_hk}",
+            icon_name="paste_pin",
+            icon_color="#30D158",
+        )
+        act_pin.triggered.connect(lambda checked=False: self.pin_from_clipboard())
+
+        act_ocr = self.tray_menu.add_vector_action(
+            "截屏离线 OCR 识字",
+            icon_name="ocr",
+            icon_color="#FF9F0A",
+        )
+        act_ocr.triggered.connect(lambda checked=False: self.start_capture_with_delay(auto_ocr=True))
+
+        self.tray_menu.addSeparator()
+
+        hist_menu = self.build_history_menu(self.tray_menu, dark_hud=True)
+        hist_act = self.tray_menu.addMenu(hist_menu)
+        hist_act.setProperty("vector_icon", "history")
+        hist_act.setProperty("icon_color", Theme.HUD_ICON)
+
+        act_unthrough = self.tray_menu.add_vector_action(
+            "恢复所有鼠标穿透的贴图\tCtrl+Shift+M",
+            icon_name="pin",
+            icon_color=Theme.HUD_ICON,
+        )
+        act_unthrough.triggered.connect(lambda checked=False: self.clear_all_mouse_through())
+
+        act_close_pins = self.tray_menu.add_vector_action(
+            "关闭全部桌面贴图",
+            icon_name="close",
+            icon_color=Theme.HUD_ICON,
+        )
+        act_close_pins.triggered.connect(lambda checked=False: self.close_all_pins())
+
+        self.tray_menu.addSeparator()
+
+        dock_shown = bool(self.config.get("System.ShowFloatingDock", True))
+        act_dock = self.tray_menu.add_vector_action(
+            "显示桌面悬浮快捷工作台",
+            checkable=True,
+            checked=dock_shown,
+        )
+        act_dock.triggered.connect(lambda checked=False, target=not dock_shown: self.set_dock_enabled(target))
+
+        act_cfg = self.tray_menu.add_vector_action(
+            "首选项设置 (Configuration)...",
+            icon_name="settings",
+            icon_color=Theme.HUD_ICON,
+        )
+        act_cfg.triggered.connect(lambda checked=False: self.open_settings())
+
+        act_about = self.tray_menu.add_vector_action(
+            "关于 LumiPin (流光贴)",
+            icon_name="info",
+            icon_color=Theme.HUD_ICON,
+        )
+        act_about.triggered.connect(lambda checked=False: self.show_about())
+
+        self.tray_menu.addSeparator()
+
+        act_quit = self.tray_menu.add_vector_action(
+            "退出 LumiPin (流光贴)",
+            icon_name="close",
+            icon_color=Theme.HUD_DANGER,
+            danger=True,
+        )
+        act_quit.triggered.connect(lambda checked=False: self.quit_app())
+
+    def build_history_menu(self, parent_widget: QWidget, dark_hud: bool = False) -> MacVectorMenu:
+        menu = MacVectorMenu("历史截图记录 (_ScreenshotRecord)", parent_widget)
+        records = self.config.list_history_records()
+        if not records:
+            empty_act = menu.add_vector_action("（暂无历史截图记录）")
+            empty_act.setEnabled(False)
+        else:
+            for rec in records[:12]:
+                dt = rec.get("datetime", "")
+                w, h = rec.get("width", 0), rec.get("height", 0)
+                img_path = rec.get("image_path", "")
+                act = menu.add_vector_action(
+                    f"{dt}\t{w} × {h} px",
+                    icon_name="pin",
+                    icon_color="#0A84FF",
+                )
+                act.triggered.connect(lambda checked=False, p=img_path: self.pin_from_file(p))
+        return menu
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason == QSystemTrayIcon.Trigger or reason == QSystemTrayIcon.DoubleClick:
+            self.start_capture()
+
+    # ================= 核心跨屏截屏与贴图动作 =================
+    def _restore_dock_if_needed(self) -> None:
+        """仅当截屏前悬浮窗处于开启状态且配置允许显示时，才在截屏结束后恢复显示"""
+        if self._should_restore_dock and bool(self.config.get("System.ShowFloatingDock", True)):
+            self.dock.show()
+
+    def start_capture_with_delay(self, auto_ocr: bool = False, delay_ms: int = 25) -> None:
+        """从悬浮工作台、菜单或 Quicker 点击时，立即隐藏工作台并在指定延迟后抓取干净的全虚拟桌面"""
+        self._pending_auto_ocr = bool(auto_ocr)
+        was_dock_visible = self.dock.isVisible() and bool(self.config.get("System.ShowFloatingDock", True))
+        if self.dock.isVisible():
+            self.dock.hide()
+            QApplication.processEvents()
+        QTimer.singleShot(int(delay_ms), lambda: self._do_start_capture(restore_dock=was_dock_visible))
+
+    def start_capture(self) -> None:
+        self._pending_auto_ocr = False
+        was_dock_visible = self.dock.isVisible() and bool(self.config.get("System.ShowFloatingDock", True))
+        if self.dock.isVisible():
+            self.dock.hide()
+            QApplication.processEvents()
+        QTimer.singleShot(15, lambda: self._do_start_capture(restore_dock=was_dock_visible))
+
+    def _do_start_capture(self, restore_dock: bool = True) -> None:
+        if self.active_overlay is not None and self.active_overlay.isVisible():
+            return
+
+        self._should_restore_dock = bool(restore_dock and self.config.get("System.ShowFloatingDock", True))
+
+        # 1. 极速快照当前桌面顶层可见窗口边界 (< 2ms，子控件按需懒加载)
+        exclude = {int(self.dock.winId())}
+        for pin in self.pin_windows:
+            if pin.isVisible():
+                exclude.add(int(pin.winId()))
+
+        if self.config.get("Capture.AutoDetectWindow", True):
+            self.detector.snapshot_all_win_rect(exclude_hwnds=exclude)
+        else:
+            self.detector.regions.clear()
+
+        # 2. 获取横跨所有显示器的完整虚拟桌面矩形，并使用 Win32 GDI BitBlt 一次性无损抓取全桌面
+        virtual_geo = get_virtual_desktop_rect()
+        full_qimg = grab_screen_rect(
+            virtual_geo.x(), virtual_geo.y(), virtual_geo.width(), virtual_geo.height()
+        )
+
+        # 3. 启动覆盖全虚拟桌面的 CaptureOverlay（支持选区跨屏幕自由移动与拉伸）
+        self.active_overlay = CaptureOverlay(full_qimg, virtual_geo, self.detector, self.config)
+        self.active_overlay.captureCompleted.connect(self._on_capture_completed)
+        self.active_overlay.destroyed.connect(self._restore_dock_if_needed)
+        self.active_overlay.show()
+        self.active_overlay.activateWindow()
+
+    def _on_capture_completed(self, qimg: QImage, global_rect: QRect, annotations: list, action: str) -> None:
+        if action != "long_shot":
+            self._restore_dock_if_needed()
+
+        if qimg.isNull():
+            self._restore_dock_if_needed()
+            return
+
+        # 记录到 _ScreenshotRecord 历史库
+        self.config.save_history_record(qimg, (global_rect.x(), global_rect.y(), global_rect.width(), global_rect.height()))
+
+        if self._pending_auto_ocr:
+            self._pending_auto_ocr = False
+            self._restore_dock_if_needed()
+            text = PixOcrEngine.recognize_qimage(qimg)
+            dlg = OcrResultDialog(text, qimg, self.dock)
+            dlg.exec_()
+            return
+
+        if action == "pin":
+            self.create_pin_window(qimg, global_rect.topLeft(), annotations=annotations)
+        elif action == "copy":
+            QApplication.clipboard().setImage(qimg)
+            self.hud_toast.show_toast(
+                "LumiPin (流光贴) · 截图已复制到剪贴板",
+                f"尺寸 {qimg.width()} × {qimg.height()} px（按 F2 可直接贴在屏幕上）",
+                icon_name="check",
+                badge_color="#30D158",
+                duration_ms=2000,
+            )
+        elif action == "save":
+            default_name = f"LumiPin_{time.strftime('%Y%m%d_%H%M%S')}.png"
+            path, _ = QFileDialog.getSaveFileName(
+                self.dock,
+                "保存截图",
+                default_name,
+                "PNG 高清无损 (*.png);;JPEG 图像 (*.jpg *.jpeg);;WebP 图像 (*.webp)",
+            )
+            if path:
+                quality = int(self.config.get("Capture.SaveQuality", 100))
+                qimg.save(path, None, quality)
+        elif action == "long_shot":
+            if self.active_overlay is not None:
+                self.active_overlay.hide()
+            QApplication.processEvents()
+            dlg = LongShotDialog(global_rect, qimg, None)
+            dlg.finishedLongShot.connect(
+                lambda stitched_img, final_act: self._on_long_shot_finished(stitched_img, global_rect.topLeft(), final_act)
+            )
+            dlg.exec_()
+            self._restore_dock_if_needed()
+
+    def _on_long_shot_finished(self, stitched_qimg: QImage, pos: QPoint, final_action: str) -> None:
+        if stitched_qimg.isNull():
+            return
+        self.config.save_history_record(stitched_qimg, (pos.x(), pos.y(), stitched_qimg.width(), stitched_qimg.height()))
+        if final_action == "pin":
+            self.create_pin_window(stitched_qimg, pos)
+        elif final_action == "copy":
+            QApplication.clipboard().setImage(stitched_qimg)
+            self.hud_toast.show_toast(
+                "LumiPin (流光贴) · 长截图已复制到剪贴板",
+                f"尺寸 {stitched_qimg.width()} × {stitched_qimg.height()} px（按 F2 可直接贴在屏幕上）",
+                icon_name="check",
+                badge_color="#30D158",
+                duration_ms=2000,
+            )
+        elif final_action == "save":
+            default_name = f"LumiPin_LongShot_{time.strftime('%Y%m%d_%H%M%S')}.png"
+            path, _ = QFileDialog.getSaveFileName(
+                self.dock, "保存长截图", default_name, "PNG 图像 (*.png)"
+            )
+            if path:
+                stitched_qimg.save(path, "PNG", 100)
+
+    def create_pin_window(
+        self,
+        qimg: QImage,
+        pos: QPoint,
+        annotations: Optional[list] = None,
+    ) -> PinWindow:
+        pin = PinWindow(qimg, pos, self.config, annotations=annotations)
+        pin.closed.connect(self._on_pin_closed)
+        self.pin_windows.append(pin)
+        return pin
+
+    def _on_pin_closed(self, pin_obj: PinWindow) -> None:
+        if pin_obj in self.pin_windows:
+            self.pin_windows.remove(pin_obj)
+
+    def pin_from_clipboard(self) -> None:
+        """
+        对应 F2 / Ctrl+2 剪贴板贴图：
+        自动识别剪贴板中的【图像】、【#HEX 颜色代码】或【多行文字】并生成对应的置顶贴图窗！
+        """
+        cb = QApplication.clipboard()
+        mime = cb.mimeData()
+        pos = QCursor.pos() - QPoint(S(60), S(40))
+
+        if mime is not None and mime.hasImage():
+            qimg = cb.image()
+            if not qimg.isNull():
+                self.create_pin_window(qimg, pos)
+                return
+
+        text = cb.text().strip() if mime is not None else ""
+        if text:
+            # 如果是本地存在的图片路径，直接加载图片贴图
+            if os.path.isfile(text) and text.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp")):
+                qimg = QImage(text)
+                if not qimg.isNull():
+                    self.create_pin_window(qimg, pos)
+                    return
+            pin = PinWindow.create_from_text(text, pos, self.config)
+            pin.closed.connect(self._on_pin_closed)
+            self.pin_windows.append(pin)
+            return
+
+        # 若剪贴板为空，优先尝试恢复最近一次历史截图贴图；若历史也为空，则生成友好的提示贴图卡片
+        if not self.restore_last_history_pin():
+            tip_text = "LumiPin (流光贴) 贴图已就绪\n当前剪贴板暂无内容，您可以：\n1. 按 F1 框选截图后点击「贴图」\n2. 复制任意图片、文字或 #2563EB 色号后按 F2 贴到桌面"
+            pin = PinWindow.create_from_text(tip_text, pos, self.config)
+            pin.closed.connect(self._on_pin_closed)
+            self.pin_windows.append(pin)
+
+    def pin_from_file(self, filepath: str) -> None:
+        if os.path.exists(filepath):
+            qimg = QImage(filepath)
+            if not qimg.isNull():
+                pt = QCursor.pos()
+                mon_rc = get_monitor_rect_at(pt.x(), pt.y())
+                self.create_pin_window(qimg, QPoint(mon_rc.x() + S(220), mon_rc.y() + S(160)))
+
+    def restore_last_history_pin(self) -> bool:
+        records = self.config.list_history_records()
+        for latest in records:
+            img_path = latest.get("image_path", "")
+            rc = latest.get("rect", [200, 150, 300, 200])
+            if img_path and os.path.exists(img_path):
+                qimg = QImage(img_path)
+                if not qimg.isNull():
+                    self.create_pin_window(qimg, QPoint(rc[0], rc[1]))
+                    return True
+        return False
+
+    def clear_all_mouse_through(self) -> None:
+        for pin in self.pin_windows:
+            if pin.is_mouse_through:
+                pin.set_mouse_through(False)
+
+    def close_all_pins(self) -> None:
+        for pin in list(self.pin_windows):
+            pin.close_pin()
+
+    def _on_settings_saved(self) -> None:
+        set_theme_mode(self.config.get("System.ThemeMode", "system"))
+        self._last_effective_dark = is_dark_mode()
+        self.register_all_hotkeys()
+        self.dock.setStyleSheet(get_adaptive_tooltip_qss())
+        self.dock.update()
+        if hasattr(self, "hud_toast"):
+            self.hud_toast.update()
+        if bool(self.config.get("System.ShowFloatingDock", True)):
+            self.dock.show()
+        else:
+            self._should_restore_dock = False
+            self.dock.hide()
+        self._rebuild_tray_menu()
+
+    def open_settings(self) -> None:
+        dlg = ConfigurationWindow(
+            self.config,
+            on_saved_callback=self._on_settings_saved,
+            parent=self.dock,
+        )
+        dlg.exec_()
+
+    def show_about(self) -> None:
+        dark = is_dark_mode()
+        body_fg = "#EBEBF5" if dark else "#1D1D1F"
+        dlg = DarkHudDialog(self.dock, radius=14.0)
+        dlg.setWindowTitle("关于 LumiPin (流光贴)")
+        pad = dlg._shadow_pad
+        dlg.setFixedWidth(S(480) + pad * 2)
+        dlg.setStyleSheet(
+            f"""
+            QDialog {{
+                background: transparent;
+                font-family: "{Theme.FONT_UI}";
+            }}
+            QLabel#aboutBody {{
+                color: {body_fg};
+                font-size: {FS(12)}px;
+                background: transparent;
+            }}
+            """
+        )
+        vbox = QVBoxLayout(dlg)
+        vbox.setContentsMargins(pad + S(24), pad + S(20), pad + S(24), pad + S(18))
+        vbox.setSpacing(S(14))
+
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        brand_w = SettingsBrandWidget("LumiPin · 流光贴 (v2.5.0)", "100% Pure Vector Apple HUD Architecture", dlg)
+        header_row.addWidget(brand_w, 1)
+        close_btn = RecorderVectorButton("", dlg, icon_name="close", radius=7.0)
+        close_btn.setFixedSize(S(28), S(28))
+        close_btn.clicked.connect(dlg.accept)
+        header_row.addWidget(close_btn, 0, Qt.AlignTop)
+        vbox.addLayout(header_row)
+
+        card = VectorCardFrame(dlg, radius=10.0)
+        card_vbox = QVBoxLayout(card)
+        card_vbox.setContentsMargins(S(16), S(14), S(16), S(14))
+        body_lbl = QLabel(
+            "轻盈、高清、像素级精准的现代多显示器截屏与桌面贴图工具：<br><br>"
+            "• <b style='color:#0A84FF;'>全虚拟桌面跨屏截屏</b>：Win32 GDI BitBlt + 多显示器虚拟桌面无缝覆盖，支持选区自由跨屏移动与拉伸<br>"
+            "• <b style='color:#30D158;'>UiRegionDetector</b>：Win32 + DWM 智能窗口与子控件边界毫秒级捕捉<br>"
+            "• <b style='color:#FF9F0A;'>100% 纯矢量黑白双主题架构</b>：从悬浮工作台、右键菜单、设置中心到屏幕录制工作台，支持跟随 Windows 系统深浅色设置自动切换<br>"
+            "• <b style='color:#5E5CE6;'>PinWindow 置顶贴图</b>：滚轮无级缩放、Ctrl+滚轮透明度、双击缩略图、贴图二次标注、外框显隐 (B) 与水平镜像 (H)<br>"
+            "• <b style='color:#64D2FF;'>PixVision & PixOCR2</b>：纵向滚动长截图特征拼接 + 本机离线 OCR 文字提取 + 30fps 高清视频/GIF 录制",
+            card,
+        )
+        body_lbl.setObjectName("aboutBody")
+        body_lbl.setWordWrap(True)
+        card_vbox.addWidget(body_lbl)
+        vbox.addWidget(card)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        ok_btn = RecorderVectorButton("我知道了", dlg, primary=True, icon_name="check")
+        ok_btn.clicked.connect(dlg.accept)
+        btn_row.addWidget(ok_btn)
+        vbox.addLayout(btn_row)
+
+        dlg.exec_()
+
+    def quit_app(self) -> None:
+        if hasattr(self, "_theme_watch_timer") and self._theme_watch_timer.isActive():
+            self._theme_watch_timer.stop()
+        if hasattr(self, "hud_toast"):
+            self.hud_toast.hide()
+        if hasattr(self, "ipc_server") and self.ipc_server.isListening():
+            self.ipc_server.close()
+        self.shortcut_mgr.unregister_all()
+        self.close_all_pins()
+        self.tray.hide()
+        self.app.quit()
+
+
+def main() -> None:
+    install_global_excepthook()
+    # 绑定独立 Windows AppUserModelID，避免任务栏与系统将进程识别为通用 python.exe
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LumiPin.Desktop.Capture.2.5")
+    except Exception:
+        pass
+    # 启用 Per-Monitor DPI 感知并禁用 Qt 内部坐标二次缩放，保证跨显示器物理像素 1:1 严丝合缝
+    enable_dpi_awareness()
+    QApplication.setAttribute(Qt.AA_DisableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("LumiPin (流光贴)")
+    app.setApplicationDisplayName("LumiPin (流光贴)")
+    app.setOrganizationName("LumiPin")
+    app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(create_pixpin_app_icon())
+    # 统一全局字体与公共控件样式（修复部分标题回退为宋体、下拉框/滚动条原生样式突兀等问题）
+    apply_app_theme(app)
+
+    controller = PixPinController(app)
+
+    # 若通过 Quicker / 命令行冷启动并附带了动作指令，在事件循环启动后立即执行该动作
+    init_cmd = _parse_cli_command(sys.argv)
+    if init_cmd:
+        QTimer.singleShot(60, lambda: controller.execute_command(init_cmd))
+
+    # 支持命令行快速自检与 UI 排版度量审计模式 (--selftest)
+    if "--selftest" in sys.argv:
+        vrect = get_virtual_desktop_rect()
+        print(f"[SelfTest] 虚拟桌面总区域: ({vrect.x()}, {vrect.y()}, {vrect.width()}x{vrect.height()})")
+
+        t0 = time.perf_counter()
+        controller.detector.snapshot_all_win_rect()
+        t_snap = (time.perf_counter() - t0) * 1000.0
+        print(f"[SelfTest] UiRegionDetector 顶层窗口快照耗时: {t_snap:.2f} ms (探测到 {len(controller.detector.regions)} 个区域)")
+
+        t0 = time.perf_counter()
+        full_img = grab_screen_rect(vrect.x(), vrect.y(), vrect.width(), vrect.height())
+        t_grab = (time.perf_counter() - t0) * 1000.0
+        print(f"[SelfTest] Win32 GDI 全虚拟桌面抓取耗时: {t_grab:.2f} ms ({full_img.width()}x{full_img.height()} px)")
+
+        # 验证深色 (dark) 与浅色 (light) 两种主题下 FloatingLauncherDock、MacVectorMenu、ConfigurationWindow 与 HudToastWidget 的 100% 纯矢量渲染
+        saved_mode = controller.config.get("System.ThemeMode", "system")
+        for test_mode in ("dark", "light"):
+            set_theme_mode(test_mode)
+            controller._poll_system_theme()
+            _ = controller.dock.grab()
+            controller.dock._toggle_collapse()
+            _ = controller.dock.grab()
+            controller.dock._toggle_collapse()
+            controller.tray_menu.adjustSize()
+            _ = controller.tray_menu.grab()
+            controller.hud_toast.show_toast(
+                "LumiPin (流光贴) · 截图已复制到剪贴板",
+                "尺寸 1920 × 1080 px（按 F2 可直接贴在屏幕上）",
+                duration_ms=500,
+            )
+            _ = controller.hud_toast.grab()
+            controller.hud_toast.hide()
+            cfg_dlg = ConfigurationWindow(controller.config, None)
+            for page_i in range(3):
+                cfg_dlg.stack.setCurrentIndex(page_i)
+                _ = cfg_dlg.grab()
+            cfg_dlg.close()
+        set_theme_mode(saved_mode)
+        controller._poll_system_theme()
+        print(f"[SelfTest] FloatingLauncherDock / MacVectorMenu / ConfigurationWindow / HudToastWidget 黑白双主题自适应渲染校验通过: {controller.dock.width()}x{controller.dock.height()} px (0 异常)")
+
+        test_ov = CaptureOverlay(full_img, vrect, controller.detector, controller.config)
+        # 分别验证深色/浅色双主题下自动窗口吸附态（放大镜+顶部胶囊栏）与手动选区态（尺寸角标+底部标注栏）的完整 paintEvent
+        t0 = time.perf_counter()
+        for test_mode in ("dark", "light"):
+            set_theme_mode(test_mode)
+            test_ov.actions_bar.apply_theme()
+            test_ov.palette_bar.apply_theme()
+            _ = test_ov.grab(QRect(0, 0, 800, 600))
+            test_ov.state = CaptureOverlay.STATE_LOCKED
+            test_ov.selection_rect = QRect(100, 100, 500, 360)
+            for tool_key in ("rect", "arrow", "mosaic_brush", "watermark"):
+                test_ov._on_tool_selected(tool_key)
+                _ = test_ov.actions_bar.grab()
+                _ = test_ov.palette_bar.grab()
+                for btn in (
+                    test_ov.palette_bar.mode_btn,
+                    test_ov.palette_bar.sub_shape_btn,
+                ):
+                    if btn.isVisible() and btn.text():
+                        txt_w = btn.fontMetrics().horizontalAdvance(btn.text())
+                        assert btn.width() >= txt_w + S(16), f"SubPillBtn 宽度不足: {btn.text()} ({btn.width()} < {txt_w + S(16)})"
+            _ = test_ov.grab(QRect(0, 0, 800, 600))
+        set_theme_mode(saved_mode)
+        t_ov_paint = (time.perf_counter() - t0) * 1000.0 / 4.0
+        print(f"[SelfTest] CaptureOverlay + ActionsBar + PixColorPalette 黑白双主题渲染与防截断校验通过: {t_ov_paint:.2f} ms")
+        test_ov.close()
+
+        hist_sub = controller.build_history_menu(controller.dock, dark_hud=True)
+        hist_sub.adjustSize()
+        _ = hist_sub.grab()
+        hist_sub.close()
+
+        ocr_dlg = OcrResultDialog("PixPin UI/UX Pro Max 重构自检文本\n第二行测试", full_img.copy(0, 0, 320, 180))
+        _ = ocr_dlg.grab()
+        ocr_dlg.close()
+
+        ls_dlg = LongShotDialog(QRect(100, 100, 320, 240), full_img.copy(0, 0, 320, 240))
+        _ = ls_dlg.grab()
+        ls_dlg.close()
+        print("[SelfTest] OcrResultDialog / LongShotDialog 面板渲染校验通过 (0 异常)")
+
+        # 测试色卡贴图、文本贴图与剪贴板贴图的完整 paintEvent
+        test_pin = PinWindow.create_from_text("#2563eb", QPoint(vrect.x() + 300, vrect.y() + 200), controller.config)
+        t0 = time.perf_counter()
+        _ = test_pin.grab()
+        test_pin.toggle_mark_edit_mode()
+        _ = test_pin.grab()
+        test_pin.toggle_mark_edit_mode()
+        test_pin.toggle_grayscale()
+        _ = test_pin.grab()
+        test_pin.toggle_grayscale()
+        t_pin_paint = (time.perf_counter() - t0) * 1000.0
+        print(f"[SelfTest] PinWindow.paintEvent + 灰度图切换 + 贴图二次标注模式校验通过: {t_pin_paint:.2f} ms (0 异常)")
+        test_pin.close_pin()
+
+        # 验证 11 项 PixPin 会员专属功能 (Pro Features) 引擎与全部子窗口无边框 Apple HUD 渲染（含黑白双主题）
+        from pro_features import (
+            AiEngineConfigDialog,
+            BarcodeDialog,
+            LatexFormulaDialog,
+            PixProVisionEngine,
+            PixSmartEraseEngine,
+            SavePreviewDialog,
+            ScreenRecorderDialog,
+            TableRecognizeDialog,
+            TranslateDialog,
+        )
+
+        sample_crop = full_img.copy(0, 0, 360, 220)
+        erased = PixSmartEraseEngine.erase_rect_region(sample_crop, QRect(20, 20, 120, 40))
+        assert not erased.isNull(), "PixSmartEraseEngine 智能擦除返回空图像"
+        auto_word_rc = PixProVisionEngine.detect_word_rect_at(sample_crop, QPoint(80, 60))
+        assert auto_word_rc.width() > 0 and auto_word_rc.height() > 0, "右键自动框选文字范围失败"
+
+        trans_en2zh = PixProVisionEngine.translate_text("Fast screenshot and desktop pin tool", "auto")
+        trans_zh2en = PixProVisionEngine.translate_text("智能图像与文本翻译功能已就绪", "auto")
+        print(f"[SelfTest] AI 翻译自检 (英→中): {trans_en2zh}")
+        print(f"[SelfTest] AI 翻译自检 (中→英): {trans_zh2en}")
+
+        for test_mode in ("dark", "light"):
+            set_theme_mode(test_mode)
+            sub_dialogs = (
+                OcrResultDialog("PixPin UI/UX Pro Max 重构自检文本\n第二行测试", sample_crop),
+                LongShotDialog(QRect(100, 100, 320, 240), sample_crop),
+                AiEngineConfigDialog(),
+                TranslateDialog(sample_crop, "Hello LumiPin Pro\nFast Screenshot and Pin"),
+                TableRecognizeDialog(sample_crop, "功能\t快捷键\t状态\n图像翻译\tCtrl+Q\t已就绪\n表格识别\tShift+Q\t已就绪"),
+                LatexFormulaDialog(sample_crop, r"E = mc^2 + \int_{0}^{\infty} e^{-x^2} dx"),
+                BarcodeDialog(sample_crop, "https://pixpin.cn/docs/start/pro-features"),
+                SavePreviewDialog(sample_crop),
+                ScreenRecorderDialog(QRect(100, 100, 360, 220)),
+            )
+            for dlg in sub_dialogs:
+                assert bool(dlg.windowFlags() & Qt.FramelessWindowHint), f"{type(dlg).__name__} 必须为无边框 Apple HUD 窗口"
+                _ = dlg.grab()
+                dlg.close()
+        set_theme_mode(saved_mode)
+        print("[SelfTest] 全部子窗口 (OCR/翻译/表格/公式/条码/导出/长截图/录制/AI配置) 无边框 Apple HUD 与黑白双主题自检通过 (0 异常)")
+
+        controller.pin_from_clipboard()
+        print(f"[SelfTest] pin_from_clipboard 贴图动作触发成功: 当前活动贴图数 = {len(controller.pin_windows)}")
+        controller.close_all_pins()
+
+        QTimer.singleShot(150, controller.quit_app)
+
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()
+
