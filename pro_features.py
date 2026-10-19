@@ -87,12 +87,15 @@ from ui_theme import (
     SF,
     MacToggleSwitch,
     Theme,
+    VectorMicroAnimator,
     _paint_vector_rounded_shadow,
+    animate_window_entrance,
     get_adaptive_menu_qss,
     get_adaptive_tooltip_qss,
     get_dark_hud_menu_qss,
     get_dark_hud_tooltip_qss,
     is_dark_mode,
+    lerp_color,
     make_font,
     paint_dark_hud_card,
     paint_glass_card,
@@ -1493,7 +1496,7 @@ class RecorderPreviewCanvas(QLabel):
 class RecorderVectorButton(QPushButton):
     """
     纯矢量深浅双主题自适应按钮：
-    - 完全绕开 QSS border-radius，使用 QPainterPath 单路径填充 + Odd-Even 1px 内环描边；
+    - 完全绕开 QSS border-radius，使用 QPainterPath 单路径填充 + Odd-Even 1px 内环描边 + 微交互动效；
     - 自动将按钮文案中的「▶ / ⏸ / ● / ■」或指定的 icon_name 渲染为高精度纯矢量图标（paint_vector_icon）。
     """
 
@@ -1519,6 +1522,7 @@ class RecorderVectorButton(QPushButton):
         self._explicit_icon = icon_name
         self._radius = radius
         self._hovered = False
+        self._anim = VectorMicroAnimator(self)
         self.setAttribute(Qt.WA_Hover, True)
         self.setCursor(Qt.PointingHandCursor)
         self.setMinimumHeight(S(34))
@@ -1564,10 +1568,12 @@ class RecorderVectorButton(QPushButton):
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
 
-        rc = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        ht = max(self._anim.hover_t, 1.0 if self._hovered else 0.0)
+        pt = max(self._anim.press_t, 1.0 if self.isDown() else 0.0)
+        dy = self._anim.y_offset() * 0.65
+        rc = QRectF(self.rect()).adjusted(0.5, 0.5 + dy, -0.5, -0.5 + dy)
         r = min(SF(self._radius), rc.width() * 0.5, rc.height() * 0.5)
         enabled = self.isEnabled()
-        pressed = self.isDown()
         checked = self.isCheckable() and self.isChecked()
         dark = is_dark_mode()
         icon_name, label = self._resolve_icon_and_label()
@@ -1584,50 +1590,31 @@ class RecorderVectorButton(QPushButton):
                 bg_col = QColor("#F2F2F7")
                 border_col = QColor("#E5E5EA")
                 fg_hex = "#AEAEB2"
-        elif is_icon_close and (self._hovered or pressed):
-            bg_col = QColor(255, 69, 58, 52 if pressed else 36)
-            border_col = QColor(255, 69, 58, 120)
-            fg_hex = "#FF453A" if dark else "#D70015"
+        elif is_icon_close and (ht > 0.01 or pt > 0.01):
+            base_bg = QColor("#2C2C2E" if dark else "#FFFFFF")
+            hov_bg = QColor(255, 69, 58, int(round(36 * ht + 16 * pt)))
+            bg_col = lerp_color(base_bg, hov_bg, max(ht, pt))
+            border_col = lerp_color(QColor("#38383A" if dark else "#D1D1D6"), QColor(255, 69, 58, 120), max(ht, pt))
+            fg_hex = ("#FF453A" if dark else "#D70015") if max(ht, pt) > 0.35 else ("#F5F5F7" if dark else "#1D1D1F")
         elif self._danger:
-            if pressed:
-                bg_col = QColor("#D70015")
-            elif self._hovered:
-                bg_col = QColor("#FF453A")
-            else:
-                bg_col = QColor("#FF3B30")
+            bg_col = lerp_color(lerp_color(QColor("#FF3B30"), QColor("#FF453A"), ht), QColor("#D70015"), pt)
             border_col = QColor(255, 255, 255, 42)
             fg_hex = "#FFFFFF"
         elif self._primary or checked:
-            if pressed:
-                bg_col = QColor("#0062CC")
-            elif self._hovered:
-                bg_col = QColor("#007AFF")
-            else:
-                bg_col = QColor("#0A84FF" if dark else "#0071E3")
+            base_c = QColor("#0A84FF" if dark else "#0071E3")
+            hov_c = QColor("#2997FF" if dark else "#007AFF")
+            prs_c = QColor("#0062CC")
+            bg_col = lerp_color(lerp_color(base_c, hov_c, ht), prs_c, pt)
             border_col = QColor(255, 255, 255, 42)
             fg_hex = "#FFFFFF"
         else:
             if dark:
-                if pressed:
-                    bg_col = QColor("#48484A")
-                    border_col = QColor("#636366")
-                elif self._hovered:
-                    bg_col = QColor("#3A3A3C")
-                    border_col = QColor("#545458")
-                else:
-                    bg_col = QColor("#2C2C2E")
-                    border_col = QColor("#38383A")
+                bg_col = lerp_color(lerp_color(QColor("#2C2C2E"), QColor("#3A3A3C"), ht), QColor("#48484A"), pt)
+                border_col = lerp_color(lerp_color(QColor("#38383A"), QColor("#545458"), ht), QColor("#636366"), pt)
                 fg_hex = "#F5F5F7"
             else:
-                if pressed:
-                    bg_col = QColor("#D1D1D6")
-                    border_col = QColor("#AEAEB2")
-                elif self._hovered:
-                    bg_col = QColor("#E5E5EA")
-                    border_col = QColor("#C7C7CC")
-                else:
-                    bg_col = QColor("#FFFFFF")
-                    border_col = QColor("#D1D1D6")
+                bg_col = lerp_color(lerp_color(QColor("#FFFFFF"), QColor("#E5E5EA"), ht), QColor("#D1D1D6"), pt)
+                border_col = lerp_color(lerp_color(QColor("#D1D1D6"), QColor("#C7C7CC"), ht), QColor("#AEAEB2"), pt)
                 fg_hex = "#1D1D1F"
 
         fill_path = QPainterPath()
@@ -1676,6 +1663,7 @@ class RecorderVectorComboBox(QComboBox):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._hovered = False
+        self._anim = VectorMicroAnimator(self)
         self.setAttribute(Qt.WA_Hover, True)
         self.setCursor(Qt.PointingHandCursor)
         self.setMinimumHeight(S(30))
@@ -1728,6 +1716,7 @@ class RecorderVectorComboBox(QComboBox):
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
 
+        ht = max(self._anim.hover_t, 1.0 if self._hovered else 0.0)
         rc = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         r = min(SF(8.0), rc.width() * 0.5, rc.height() * 0.5)
         enabled = self.isEnabled()
@@ -1738,11 +1727,8 @@ class RecorderVectorComboBox(QComboBox):
             if not enabled:
                 border_col = QColor("#2C2C2E")
                 fg_col = QColor("#636366")
-            elif self._hovered:
-                border_col = QColor("#0A84FF")
-                fg_col = QColor("#F5F5F7")
             else:
-                border_col = QColor("#38383A")
+                border_col = lerp_color(QColor("#38383A"), QColor("#0A84FF"), ht)
                 fg_col = QColor("#F5F5F7")
             arrow_hex = "#AEAEB2" if enabled else "#636366"
         else:
@@ -1750,11 +1736,8 @@ class RecorderVectorComboBox(QComboBox):
             if not enabled:
                 border_col = QColor("#E5E5EA")
                 fg_col = QColor("#AEAEB2")
-            elif self._hovered:
-                border_col = QColor("#0071E3")
-                fg_col = QColor("#1D1D1F")
             else:
-                border_col = QColor("#D1D1D6")
+                border_col = lerp_color(QColor("#D1D1D6"), QColor("#0071E3"), ht)
                 fg_col = QColor("#1D1D1F")
             arrow_hex = "#515154" if enabled else "#AEAEB2"
 
@@ -1955,7 +1938,7 @@ class ProHudDialog(QDialog):
     无边框 Apple HUD 通用子窗口基类（对齐首选项设置与录屏工作台）：
     - 移除系统原生 Windows 标题栏，使用 2x 超采样离屏高斯阴影 HUD 圆角底板（paint_hud_card）；
     - 顶栏统一配备彩色矢量图标徽章（HudIconBadge）、主副标题、自定义右侧工具区与纯矢量关闭按钮；
-    - 支持按住窗口空白处或顶栏任意拖拽移动，并实时响应系统深浅主题切换。
+    - 支持按住窗口空白处或顶栏任意拖拽移动，并实时响应系统深浅主题切换与入场动效。
     """
 
     def __init__(self, parent: Optional[QWidget] = None):
@@ -1965,6 +1948,10 @@ class ProHudDialog(QDialog):
         self._shadow_pad = S(12)
         self._drag_offset: Optional[QPoint] = None
         self.setStyleSheet(_base_pro_dialog_qss())
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        animate_window_entrance(self, slide_dy=S(10), duration_ms=195, spring=False)
 
     def refresh_hud_theme(self) -> None:
         self.setStyleSheet(_base_pro_dialog_qss())
@@ -3887,6 +3874,7 @@ class ScreenRecorderDialog(QDialog):
         # 面板自身对屏幕采集隐身：即使和录制区域有重叠，也不会出现在录制画面里
         PixSystemUtils.set_window_not_record(int(self.winId()), True)
         self.region_overlay.show()
+        animate_window_entrance(self, dy=8, duration=175, spring=False)
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self.preview_lbl:

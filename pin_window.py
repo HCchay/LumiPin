@@ -10,7 +10,7 @@ PixPin 桌面置顶贴图窗口与离线 OCR 弹窗组件
 
 import time
 from typing import List, Optional
-from PyQt5.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEasingCurve, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
     QFont,
@@ -58,6 +58,7 @@ from ui_theme import (
     SF,
     Theme,
     _paint_vector_rounded_shadow,
+    animate_window_entrance,
     is_dark_mode,
     make_font,
     paint_hud_card,
@@ -233,13 +234,25 @@ class PinWindow(QWidget):
         self._dragging_annotation: bool = False
         self._ann_drag_last_pt: QPointF = QPointF()
 
-        # 拖拽、悬停快捷胶囊与 HUD 状态
+        # 拖拽、悬停快捷胶囊与 HUD 状态（配备 OutCubic 平滑过渡动画）
         self._dragging_window: bool = False
         self._drag_offset: QPoint = QPoint()
         self._hovered: bool = False
+        self._hover_t: float = 0.0
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setDuration(155)
+        self._hover_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._hover_anim.valueChanged.connect(self._on_hover_anim_tick)
+
         self._hovered_btn_id: str = ""
         self._hover_btn_rects: List[tuple] = []
         self._hud_text: str = ""
+        self._hud_t: float = 0.0
+        self._hud_anim = QVariantAnimation(self)
+        self._hud_anim.setDuration(150)
+        self._hud_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._hud_anim.valueChanged.connect(self._on_hud_anim_tick)
+        self._hud_anim.finished.connect(self._on_hud_anim_finished)
         self._hud_timer = QTimer(self)
         self._hud_timer.setSingleShot(True)
         self._hud_timer.timeout.connect(self._clear_hud)
@@ -258,6 +271,10 @@ class PinWindow(QWidget):
 
         self._update_window_geometry(anchor_global_pos=screen_pos)
         self.show()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        animate_window_entrance(self, dy=7, duration=200, spring=True)
 
     def _invalidate_cache(self) -> None:
         self._cached_pixmap = None
@@ -359,23 +376,54 @@ class PinWindow(QWidget):
         self._reposition_floating_bars()
         self.update()
 
+    def _on_hover_anim_tick(self, val) -> None:
+        self._hover_t = float(val)
+        self.update()
+
+    def _on_hud_anim_tick(self, val) -> None:
+        self._hud_t = float(val)
+        self.update()
+
+    def _on_hud_anim_finished(self) -> None:
+        if self._hud_t <= 0.02 and not self._hud_timer.isActive():
+            self._hud_text = ""
+            self.update()
+
     def show_hud(self, text: str, duration_ms: int = 1100) -> None:
         self._hud_text = text
+        self._hud_anim.stop()
+        self._hud_anim.setDuration(140)
+        self._hud_anim.setStartValue(max(0.25, self._hud_t))
+        self._hud_anim.setEndValue(1.0)
+        self._hud_anim.start()
         self._hud_timer.start(duration_ms)
         self.update()
 
     def _clear_hud(self) -> None:
-        self._hud_text = ""
-        self.update()
+        self._hud_anim.stop()
+        self._hud_anim.setDuration(165)
+        self._hud_anim.setStartValue(self._hud_t if self._hud_t > 0.05 else 1.0)
+        self._hud_anim.setEndValue(0.0)
+        self._hud_anim.start()
 
     def enterEvent(self, event) -> None:
         self._hovered = True
+        self._hover_anim.stop()
+        self._hover_anim.setDuration(155)
+        self._hover_anim.setStartValue(self._hover_t)
+        self._hover_anim.setEndValue(1.0)
+        self._hover_anim.start()
         self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
         self._hovered = False
         self._hovered_btn_id = ""
+        self._hover_anim.stop()
+        self._hover_anim.setDuration(140)
+        self._hover_anim.setStartValue(self._hover_t)
+        self._hover_anim.setEndValue(0.0)
+        self._hover_anim.start()
         self.update()
         super().leaveEvent(event)
 
@@ -461,10 +509,15 @@ class PinWindow(QWidget):
             painter.setFont(font_b)
             painter.drawText(badge_rect, Qt.AlignCenter, "PIN")
 
-        # 5. 右上角悬停快捷胶囊（Apple CleanShot X 风格：[标注] [识字] [复制] [关闭]，100% 纯矢量绘制）
+        # 5. 右上角悬停快捷胶囊（Apple CleanShot X 风格：[标注] [识字] [复制] [关闭]，100% 纯矢量绘制 + 平滑淡入位移）
         self._hover_btn_rects.clear()
+        ht = (
+            (max(0.2, self._hover_t) if self._hover_anim.state() == QVariantAnimation.Running else 1.0)
+            if self._hovered
+            else self._hover_t
+        )
         if (
-            self._hovered
+            (self._hovered or ht > 0.02)
             and not self.is_editing_mark
             and not self.is_thumbnail
             and not self.is_mouse_through
@@ -472,6 +525,8 @@ class PinWindow(QWidget):
             and content_rect.height() >= S(54)
         ):
             painter.save()
+            painter.setOpacity(ht)
+            slide_dy = (1.0 - ht) * -SF(4.0)
             dark = is_dark_mode()
             btn_specs = [
                 ("mark", "pencil"),
@@ -486,7 +541,7 @@ class PinWindow(QWidget):
             pill_h = S(30)
             pill_rect = QRectF(
                 content_rect.right() - pill_w - S(8),
-                content_rect.top() + S(8),
+                content_rect.top() + S(8) + slide_dy,
                 pill_w,
                 pill_h,
             )
@@ -496,7 +551,8 @@ class PinWindow(QWidget):
             cur_y = pill_rect.top() + (pill_h - btn_sz) * 0.5
             for btn_id, icon_name in btn_specs:
                 b_rect = QRectF(cur_x, cur_y, btn_sz, btn_sz)
-                self._hover_btn_rects.append((btn_id, b_rect))
+                if self._hovered:
+                    self._hover_btn_rects.append((btn_id, b_rect))
                 is_hov = self._hovered_btn_id == btn_id
                 if is_hov:
                     if btn_id == "close":
@@ -523,9 +579,16 @@ class PinWindow(QWidget):
                 cur_x += btn_sz + gap
             painter.restore()
 
-        # 6. 绘制缩放/透明度自适应深浅主题 HUD 胶囊提示
+        # 6. 绘制缩放/透明度自适应深浅主题 HUD 胶囊提示（带平滑淡入淡出）
         if self._hud_text:
             painter.save()
+            hud_alpha_t = (
+                self._hud_t
+                if (self._hud_anim.state() == QVariantAnimation.Running or self._hud_t > 0.02)
+                else 1.0
+            )
+            painter.setOpacity(hud_alpha_t)
+            hud_dy = (1.0 - hud_alpha_t) * SF(3.5)
             dark = is_dark_mode()
             font = make_font(12, bold=True)
             painter.setFont(font)
@@ -534,7 +597,7 @@ class PinWindow(QWidget):
             th = S(30)
             hud_rect = QRectF(
                 content_rect.center().x() - tw * 0.5,
-                content_rect.center().y() - th * 0.5,
+                content_rect.center().y() - th * 0.5 + hud_dy,
                 tw,
                 th,
             )

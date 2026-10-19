@@ -537,23 +537,272 @@ def get_adaptive_menu_qss(dark: bool = None) -> str:
 from PyQt5.QtWidgets import QCheckBox as _QCheckBox
 
 
+def lerp_color(c1, c2, t: float):
+    """在两个 QColor 之间按 t (0.0~1.0) 进行平滑 RGBA 线性插值"""
+    from PyQt5.QtGui import QColor
+
+    t = max(0.0, min(1.0, float(t)))
+    c1 = QColor(c1)
+    c2 = QColor(c2)
+    return QColor(
+        int(round(c1.red() + (c2.red() - c1.red()) * t)),
+        int(round(c1.green() + (c2.green() - c1.green()) * t)),
+        int(round(c1.blue() + (c2.blue() - c1.blue()) * t)),
+        int(round(c1.alpha() + (c2.alpha() - c1.alpha()) * t)),
+    )
+
+
+class VectorMicroAnimator:
+    """
+    遵循 taste-skill 微交互规范的 100% 纯矢量控件动画驱动器：
+    - 严禁使用 QGraphicsEffect（避免引发离屏位图栅格化发虚）
+    - 提供 hover_t (0.0~1.0, 140ms OutCubic) 与 press_t (0.0~1.0, 90ms OutQuad) 浮点状态
+    - 提供 y_offset() 实现悬停轻盈上浮 (-0.9px) 与按压微沉 (+0.8px) 的细腻物理触感
+    """
+
+    def __init__(self, widget):
+        from PyQt5.QtCore import QEasingCurve, QVariantAnimation
+
+        self.widget = widget
+        self.hover_t: float = 0.0
+        self.press_t: float = 0.0
+
+        self._hover_anim = QVariantAnimation(widget)
+        self._hover_anim.setDuration(145)
+        self._hover_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._hover_anim.valueChanged.connect(self._on_hover_val)
+
+        self._press_anim = QVariantAnimation(widget)
+        self._press_anim.setDuration(85)
+        self._press_anim.setEasingCurve(QEasingCurve.OutQuad)
+        self._press_anim.valueChanged.connect(self._on_press_val)
+
+    def _on_hover_val(self, val) -> None:
+        self.hover_t = float(val)
+        self.widget.update()
+
+    def _on_press_val(self, val) -> None:
+        self.press_t = float(val)
+        self.widget.update()
+
+    def set_hovered(self, hovered: bool) -> None:
+        target = 1.0 if hovered else 0.0
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(float(self.hover_t))
+        self._hover_anim.setEndValue(target)
+        self._hover_anim.start()
+
+    def set_pressed(self, pressed: bool) -> None:
+        target = 1.0 if pressed else 0.0
+        self._press_anim.stop()
+        self._press_anim.setStartValue(float(self.press_t))
+        self._press_anim.setEndValue(target)
+        self._press_anim.start()
+
+    def y_offset(self) -> float:
+        """返回纯矢量绘制时的 Y 轴微位移：悬停上浮 -0.85px，按下微沉 +0.85px"""
+        return SF(-0.85 * self.hover_t * (1.0 - self.press_t) + 0.85 * self.press_t)
+
+
+def animate_window_entrance(
+    widget,
+    slide_dy: int = 8,
+    duration_ms: int = 210,
+    spring: bool = False,
+    target_opacity: float = 1.0,
+    dy: int = None,
+    duration: int = None,
+) -> None:
+    """
+    为无边框 Apple HUD 窗口、菜单、工具栏或通知胶囊提供 100% 纯矢量入场动效：
+    - 仅驱动原生 windowOpacity 与窗口坐标，零位图重采样损耗
+    - spring=True 时采用 OutBack 弹簧物理曲线（适合顶部灵动胶囊与悬浮工作台）
+    """
+    from PyQt5.QtCore import QEasingCurve, QPoint, QVariantAnimation
+
+    if dy is not None:
+        slide_dy = dy
+    if duration is not None:
+        duration_ms = duration
+
+    if hasattr(widget, "_lumipin_exit_anim") and widget._lumipin_exit_anim is not None:
+        widget._lumipin_exit_anim.stop()
+    if hasattr(widget, "_lumipin_enter_anim") and widget._lumipin_enter_anim is not None:
+        widget._lumipin_enter_anim.stop()
+
+    end_pos = QPoint(widget.pos())
+    start_pos = QPoint(end_pos.x(), end_pos.y() + int(slide_dy))
+    widget._lumipin_target_pos = end_pos
+
+    if slide_dy != 0:
+        widget.move(start_pos)
+    widget.setWindowOpacity(0.02)
+
+    anim = QVariantAnimation(widget)
+    anim.setDuration(max(60, int(duration_ms)))
+    anim.setStartValue(0.0)
+    anim.setEndValue(1.0)
+    curve = QEasingCurve(QEasingCurve.OutBack if spring else QEasingCurve.OutCubic)
+    if spring:
+        curve.setOvershoot(1.18)
+    anim.setEasingCurve(curve)
+
+    def _on_step(val):
+        t = float(val)
+        # OutBack 时 t 可能短暂超过 1.0，透明度严格钳制在 [0.0, target_opacity]
+        op = max(0.0, min(float(target_opacity), t * float(target_opacity)))
+        widget.setWindowOpacity(op)
+        if slide_dy != 0:
+            cur_y = int(round(start_pos.y() + (end_pos.y() - start_pos.y()) * t))
+            widget.move(end_pos.x(), cur_y)
+
+    def _on_done():
+        widget.setWindowOpacity(float(target_opacity))
+        if slide_dy != 0:
+            widget.move(end_pos)
+
+    anim.valueChanged.connect(_on_step)
+    anim.finished.connect(_on_done)
+    widget._lumipin_enter_anim = anim
+    anim.start()
+
+
+def animate_window_exit(
+    widget,
+    slide_dy: int = -10,
+    duration_ms: int = 175,
+    on_finished=None,
+    dy: int = None,
+    duration: int = None,
+) -> None:
+    """
+    为灵动通知胶囊、悬浮栏等提供丝滑退场动效（InCubic 上滑 + 渐隐，动画完毕后隐藏并恢复坐标与不透明度）。
+    """
+    from PyQt5.QtCore import QEasingCurve, QPoint, QVariantAnimation
+
+    if dy is not None:
+        slide_dy = dy
+    if duration is not None:
+        duration_ms = duration
+
+    if hasattr(widget, "_lumipin_enter_anim") and widget._lumipin_enter_anim is not None:
+        widget._lumipin_enter_anim.stop()
+    if hasattr(widget, "_lumipin_exit_anim") and widget._lumipin_exit_anim is not None:
+        widget._lumipin_exit_anim.stop()
+
+    base_pos = getattr(widget, "_lumipin_target_pos", QPoint(widget.pos()))
+    start_pos = QPoint(widget.pos())
+    end_pos = QPoint(start_pos.x(), start_pos.y() + int(slide_dy))
+    start_op = max(0.05, float(widget.windowOpacity()))
+
+    anim = QVariantAnimation(widget)
+    anim.setDuration(max(60, int(duration_ms)))
+    anim.setStartValue(0.0)
+    anim.setEndValue(1.0)
+    anim.setEasingCurve(QEasingCurve.InCubic)
+
+    def _on_step(val):
+        t = max(0.0, min(1.0, float(val)))
+        widget.setWindowOpacity(start_op * (1.0 - t))
+        if slide_dy != 0:
+            cur_y = int(round(start_pos.y() + (end_pos.y() - start_pos.y()) * t))
+            widget.move(start_pos.x(), cur_y)
+
+    def _on_done():
+        widget.hide()
+        widget.setWindowOpacity(1.0)
+        widget.move(base_pos)
+        if callable(on_finished):
+            on_finished()
+
+    anim.valueChanged.connect(_on_step)
+    anim.finished.connect(_on_done)
+    widget._lumipin_exit_anim = anim
+    anim.start()
+
+
 class MacToggleSwitch(_QCheckBox):
     """
     对齐 iOS / macOS System Settings 的胶囊拨杆开关 (Toggle Switch)：
     - 完全兼容 QCheckBox 的 isChecked() / setChecked() / toggled 信号
-    - compact=False（默认，用于设置中心分组行）：左侧绘制说明文案，最右侧绘制胶囊拨杆
-    - compact=True（用于工具栏/录屏/长截图行内开关）：左侧紧凑胶囊拨杆 + 右侧紧邻文案
+    - 内置 180ms OutBack 弹簧滑块动画与底轨色彩平滑过渡
     - 自动跟随当前系统/应用深浅色主题切换底轨与文字配色
     """
 
     def __init__(self, text: str = "", parent=None, compact: bool = False, dark: bool = None):
+        from PyQt5.QtCore import QEasingCurve, Qt, QVariantAnimation
+
         super().__init__(text, parent)
         self.compact = compact
-        self._force_dark = None  # 统一跟随全局 is_dark_mode() 动态切换黑白两套主题
-        self.setCursor(__import__("PyQt5.QtCore", fromlist=["Qt"]).Qt.PointingHandCursor)
+        self._force_dark = None
+        self.setCursor(Qt.PointingHandCursor)
         self._font = make_font(12, bold=False)
         self.setFont(self._font)
+        self._knob_t: float = 1.0 if self.isChecked() else 0.0
+        self._hover_t: float = 0.0
+        self._press_t: float = 0.0
+
+        self._knob_anim = QVariantAnimation(self)
+        self._knob_anim.setDuration(185)
+        curve = QEasingCurve(QEasingCurve.OutBack)
+        curve.setOvershoot(1.15)
+        self._knob_anim.setEasingCurve(curve)
+        self._knob_anim.valueChanged.connect(self._on_knob_anim)
+
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setDuration(130)
+        self._hover_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._hover_anim.valueChanged.connect(self._on_hover_anim)
+
+        self.toggled.connect(self._start_knob_transition)
         self._recalc_metrics()
+
+    def _on_knob_anim(self, val) -> None:
+        self._knob_t = float(val)
+        self.update()
+
+    def _on_hover_anim(self, val) -> None:
+        self._hover_t = float(val)
+        self.update()
+
+    def _start_knob_transition(self, checked: bool) -> None:
+        target = 1.0 if checked else 0.0
+        self._knob_anim.stop()
+        self._knob_anim.setStartValue(float(self._knob_t))
+        self._knob_anim.setEndValue(target)
+        self._knob_anim.start()
+
+    def setChecked(self, checked: bool) -> None:
+        super().setChecked(checked)
+        if not self.isVisible():
+            self._knob_anim.stop()
+            self._knob_t = 1.0 if checked else 0.0
+            self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(float(self._hover_t))
+        self._hover_anim.setEndValue(1.0)
+        self._hover_anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(float(self._hover_t))
+        self._hover_anim.setEndValue(0.0)
+        self._hover_anim.start()
+        self._press_t = 0.0
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        self._press_t = 1.0
+        self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._press_t = 0.0
+        self.update()
+        super().mouseReleaseEvent(event)
 
     @property
     def dark(self) -> bool:
@@ -593,8 +842,8 @@ class MacToggleSwitch(_QCheckBox):
         return self.rect().contains(pos)
 
     def paintEvent(self, event) -> None:
-        from PyQt5.QtCore import Qt, QRectF, QPointF
-        from PyQt5.QtGui import QPainter, QColor, QPen
+        from PyQt5.QtCore import QPointF, QRectF, Qt
+        from PyQt5.QtGui import QColor, QPainter, QPainterPath, QRadialGradient
 
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
@@ -606,8 +855,7 @@ class MacToggleSwitch(_QCheckBox):
         sw_w = float(self._sw_w)
         sw_h = float(self._sw_h)
         cy = self.height() * 0.5
-        checked = self.isChecked()
-        hovered = self.underMouse()
+        t_clamp = max(0.0, min(1.0, float(self._knob_t)))
 
         if self.compact:
             sw_x = 1.0 if self.text() else (self.width() - sw_w) * 0.5
@@ -628,25 +876,21 @@ class MacToggleSwitch(_QCheckBox):
                 txt_rc = QRectF(0, 0, max(10.0, sw_x - S(12)), self.height())
                 p.drawText(txt_rc, Qt.AlignLeft | Qt.AlignVCenter, self.text())
 
-        from PyQt5.QtGui import QPainterPath, QRadialGradient
-
         track_rc = QRectF(sw_x, sw_y, sw_w, sw_h)
         radius = sw_h * 0.5
         track_path = QPainterPath()
         track_path.addRoundedRect(track_rc, radius, radius)
-        if checked:
-            track_color = QColor(HUD_ACCENT if use_dark else ACCENT)
-            if hovered:
-                track_color = track_color.lighter(108)
-            p.fillPath(track_path, track_color)
-        else:
-            if use_dark:
-                track_color = QColor("#48484a" if hovered else "#3a3a3c")
-                border_c = QColor(255, 255, 255, 34)
-            else:
-                track_color = QColor("#d1d1d6" if hovered else "#e5e5ea")
-                border_c = QColor(0, 0, 0, 22)
-            p.fillPath(track_path, track_color)
+
+        on_c = QColor(HUD_ACCENT if use_dark else ACCENT)
+        if self._hover_t > 0.01:
+            on_c = lerp_color(on_c, on_c.lighter(110), self._hover_t)
+        off_c = lerp_color(QColor("#3a3a3c"), QColor("#48484a"), self._hover_t) if use_dark else lerp_color(QColor("#e5e5ea"), QColor("#d1d1d6"), self._hover_t)
+        track_color = lerp_color(off_c, on_c, t_clamp)
+        p.fillPath(track_path, track_color)
+
+        if t_clamp < 0.98:
+            border_alpha = int(round((34 if use_dark else 22) * (1.0 - t_clamp)))
+            border_c = QColor(255, 255, 255, border_alpha) if use_dark else QColor(0, 0, 0, border_alpha)
             rim = QPainterPath()
             rim.setFillRule(Qt.OddEvenFill)
             rim.addRoundedRect(track_rc.adjusted(0.5, 0.5, -0.5, -0.5), max(0.0, radius - 0.5), max(0.0, radius - 0.5))
@@ -654,12 +898,18 @@ class MacToggleSwitch(_QCheckBox):
             p.fillPath(rim, border_c)
 
         pad = SF(2.0)
-        knob_d = sw_h - pad * 2.0
-        knob_r = knob_d * 0.5
-        knob_x = (sw_x + sw_w - pad - knob_d) if checked else (sw_x + pad)
+        knob_h = sw_h - pad * 2.0
+        # 按压时滑块沿滑动方向产生 iOS 风格的微弹宽拉伸 (+2.2px)
+        stretch = SF(2.2) * self._press_t
+        knob_w = knob_h + stretch
+        knob_r = knob_h * 0.5
+        x_left = sw_x + pad
+        x_right = sw_x + sw_w - pad - knob_w
+        knob_x = x_left + (x_right - x_left) * float(self._knob_t)
+        knob_x = max(sw_x + SF(1.0), min(sw_x + sw_w - knob_w - SF(1.0), knob_x))
         knob_y = sw_y + pad
-        knob_center = QPointF(knob_x + knob_r, knob_y + knob_r)
-        # 圆形滑块连续径向渐变微投影（严禁硬边偏心圆探出轨道底边）
+        knob_center = QPointF(knob_x + knob_w * 0.5, knob_y + knob_r)
+
         sh_center = QPointF(knob_center.x(), knob_center.y() + SF(0.8))
         sh_rad = knob_r + SF(1.6)
         sh_grad = QRadialGradient(sh_center, sh_rad)
@@ -671,7 +921,7 @@ class MacToggleSwitch(_QCheckBox):
         p.fillPath(sh_path.intersected(track_path), sh_grad)
 
         knob_path = QPainterPath()
-        knob_path.addEllipse(QRectF(knob_x, knob_y, knob_d, knob_d))
+        knob_path.addRoundedRect(QRectF(knob_x, knob_y, knob_w, knob_h), knob_r, knob_r)
         p.fillPath(knob_path, QColor("#ffffff"))
         p.end()
 

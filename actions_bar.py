@@ -47,8 +47,11 @@ from ui_theme import (
     SF,
     TEXT_MAIN,
     Theme,
+    VectorMicroAnimator,
+    animate_window_entrance,
     get_adaptive_tooltip_qss,
     is_dark_mode,
+    lerp_color,
     make_font,
     paint_hud_card,
 )
@@ -512,7 +515,7 @@ class PixToolButton(QToolButton):
     """
     Apple Sonoma 深浅双色自适应矢量工具按钮：
     支持纯图标按钮与带文案的胶囊按钮（variant: "default" | "primary" | "pill" | "danger"）。
-    遵循嵌套圆角契约 (外容器 R=S(12), Padding=S(5), 内部按钮 R=S(7))。
+    遵循嵌套圆角契约 (外容器 R=S(12), Padding=S(5), 内部按钮 R=S(7)) 与微交互动效。
     """
 
     def __init__(
@@ -529,6 +532,8 @@ class PixToolButton(QToolButton):
         self.label_text = label_text
         self.variant = variant
         self._hovered = False
+        self._anim = VectorMicroAnimator(self)
+        self.setAttribute(Qt.WA_Hover, True)
         self.setCheckable(checkable)
         self.setToolTip(tip)
         self.setCursor(Qt.PointingHandCursor)
@@ -565,8 +570,11 @@ class PixToolButton(QToolButton):
         p.setRenderHint(QPainter.TextAntialiasing, True)
         dark = is_dark_mode()
         accent_hex = HUD_ACCENT if dark else ACCENT
+        ht = max(self._anim.hover_t, 1.0 if self._hovered else 0.0)
+        pt = max(self._anim.press_t, 1.0 if self.isDown() else 0.0)
+        dy = self._anim.y_offset()
         pad = SF(1.5)
-        rc = QRectF(self.rect()).adjusted(pad, pad, -pad, -pad)
+        rc = QRectF(self.rect()).adjusted(pad, pad + dy, -pad, -pad + dy)
         rad = SF(7.0)
         if not self.isEnabled():
             p.setOpacity(0.35)
@@ -575,14 +583,17 @@ class PixToolButton(QToolButton):
         btn_path.addRoundedRect(rc, rad, rad)
 
         if self.variant == "primary":
-            bg = QColor("#2094ff" if dark else "#1A86FF") if self._hovered else QColor(accent_hex)
+            base_c = QColor(accent_hex)
+            hov_c = QColor("#2094ff" if dark else "#1A86FF")
+            prs_c = QColor("#0066CC")
+            bg = lerp_color(lerp_color(base_c, hov_c, ht), prs_c, pt)
             p.fillPath(btn_path, bg)
         elif self.variant == "pill":
             if dark:
-                bg = QColor(DARK_HOVER) if self._hovered else QColor(DARK_SURFACE)
+                bg = lerp_color(QColor(DARK_SURFACE), QColor(DARK_HOVER), ht)
                 rim_c = QColor(255, 255, 255, 28)
             else:
-                bg = QColor("#E2E2E8") if self._hovered else QColor("#ECECF1")
+                bg = lerp_color(QColor("#ECECF1"), QColor("#E2E2E8"), ht)
                 rim_c = QColor(0, 0, 0, 22)
             p.fillPath(btn_path, bg)
             rim = QPainterPath()
@@ -591,8 +602,8 @@ class PixToolButton(QToolButton):
             rim.addRoundedRect(rc.adjusted(1.5, 1.5, -1.5, -1.5), max(1.0, rad - 1.5), max(1.0, rad - 1.5))
             p.fillPath(rim, rim_c)
         elif self.variant == "danger":
-            if self._hovered:
-                p.fillPath(btn_path, QColor(255, 69, 58, 52 if dark else 34))
+            if ht > 0.01:
+                p.fillPath(btn_path, QColor(255, 69, 58, int(round((52 if dark else 34) * ht))))
         else:
             if self.isChecked():
                 p.fillPath(btn_path, QColor(10, 132, 255, 58) if dark else QColor(0, 122, 255, 34))
@@ -601,16 +612,17 @@ class PixToolButton(QToolButton):
                 rim.addRoundedRect(rc.adjusted(0.6, 0.6, -0.6, -0.6), max(1.0, rad - 0.6), max(1.0, rad - 0.6))
                 rim.addRoundedRect(rc.adjusted(1.7, 1.7, -1.7, -1.7), max(1.0, rad - 1.7), max(1.0, rad - 1.7))
                 p.fillPath(rim, QColor(accent_hex))
-            elif self._hovered:
-                p.fillPath(btn_path, QColor(DARK_HOVER) if dark else QColor(0, 0, 0, 18))
+            elif ht > 0.01:
+                c_hov = QColor(DARK_HOVER) if dark else QColor(0, 0, 0, 18)
+                p.fillPath(btn_path, QColor(c_hov.red(), c_hov.green(), c_hov.blue(), int(round(c_hov.alpha() * ht))))
 
         normal_ic = "#ffffff" if self.variant == "primary" else (HUD_ICON if dark else ICON_COLOR)
         hover_ic = "#ffffff" if dark else "#1D1D1F"
-        if self.variant == "danger" and self._hovered:
+        if self.variant == "danger" and ht > 0.35:
             icon_col = self._danger_col
         elif self.isChecked() and self.icon_name not in ("serial", "highlight", "pin", "copy", "close"):
             icon_col = "#ffffff" if self.variant == "primary" else accent_hex
-        elif self._hovered and self.variant != "primary":
+        elif ht > 0.35 and self.variant != "primary":
             icon_col = hover_ic
         else:
             icon_col = normal_ic
@@ -623,15 +635,15 @@ class PixToolButton(QToolButton):
             gap = float(S(5))
             total_w = isz + gap + tw
             start_x = (self.width() - total_w) * 0.5
-            iy = (self.height() - isz) * 0.5
+            iy = (self.height() - isz) * 0.5 + dy
             paint_vector_icon(p, self.icon_name, icon_col, QRectF(start_x, iy, isz, isz))
             lbl_col = "#ffffff" if self.variant == "primary" else (DARK_TEXT if dark else TEXT_MAIN)
             p.setPen(QColor(lbl_col))
-            text_rc = QRectF(start_x + isz + gap, 0.0, tw + S(4), float(self.height()))
+            text_rc = QRectF(start_x + isz + gap, dy, tw + S(4), float(self.height()))
             p.drawText(text_rc, Qt.AlignLeft | Qt.AlignVCenter, self.label_text)
         else:
             ix = (self.width() - isz) * 0.5
-            iy = (self.height() - isz) * 0.5
+            iy = (self.height() - isz) * 0.5 + dy
             paint_vector_icon(p, self.icon_name, icon_col, QRectF(ix, iy, isz, isz))
 
         if self.hasFocus():
@@ -641,7 +653,7 @@ class PixToolButton(QToolButton):
 
 
 class ColorSwatchButton(QPushButton):
-    """抗锯齿圆角高光色卡按钮（深浅双色自适应二级调色面板，100% 奇偶环填充消除描边毛刺）"""
+    """抗锯齿圆角高光色卡按钮（深浅双色自适应二级调色面板，100% 奇偶环填充消除描边毛刺，带悬停微缩放）"""
 
     def __init__(self, hex_code: str, is_rainbow: bool = False, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -649,23 +661,28 @@ class ColorSwatchButton(QPushButton):
         self.is_rainbow = is_rainbow
         self.is_selected = False
         self._hovered = False
+        self._anim = VectorMicroAnimator(self)
+        self.setAttribute(Qt.WA_Hover, True)
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedSize(S(24), S(24))
 
     def enterEvent(self, event) -> None:
         self._hovered = True
         self.update()
+        super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
         self._hovered = False
         self.update()
+        super().leaveEvent(event)
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         dark = is_dark_mode()
-        center = QPointF(self.width() * 0.5, self.height() * 0.5)
-        r = min(self.width(), self.height()) * 0.5 - SF(3.2)
+        ht = max(self._anim.hover_t, 1.0 if self._hovered else 0.0)
+        center = QPointF(self.width() * 0.5, self.height() * 0.5 + self._anim.y_offset() * 0.5)
+        r = min(self.width(), self.height()) * 0.5 - SF(3.2) + SF(0.55) * ht
 
         if self.is_selected:
             sel_ring = QColor("#ffffff") if dark else QColor(ACCENT)
@@ -676,8 +693,8 @@ class ColorSwatchButton(QPushButton):
             in_rc = outer_rc.adjusted(SF(1.7), SF(1.7), -SF(1.7), -SF(1.7))
             ring_path.addRoundedRect(in_rc, max(1.0, SF(6.0) - SF(1.7)), max(1.0, SF(6.0) - SF(1.7)))
             p.fillPath(ring_path, sel_ring)
-        elif self._hovered:
-            hov_ring = QColor(255, 255, 255, 130) if dark else QColor(0, 0, 0, 95)
+        elif ht > 0.01:
+            hov_ring = QColor(255, 255, 255, int(round(130 * ht))) if dark else QColor(0, 0, 0, int(round(95 * ht)))
             outer_rc = QRectF(SF(1.6), SF(1.6), self.width() - SF(3.2), self.height() - SF(3.2))
             ring_path = QPainterPath()
             ring_path.setFillRule(Qt.OddEvenFill)
@@ -719,13 +736,15 @@ class ColorSwatchButton(QPushButton):
 
 
 class SizeDotButton(QPushButton):
-    """抗锯齿画笔粗细档位圆点按钮（深浅双色自适应 HUD 面板，100% 奇偶环填充）"""
+    """抗锯齿画笔粗细档位圆点按钮（深浅双色自适应 HUD 面板，100% 奇偶环填充 + 微交互动效）"""
 
     def __init__(self, width_val: int, dot_radius: float, tip: str, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.width_val = width_val
         self.dot_radius = SF(dot_radius)
         self._hovered = False
+        self._anim = VectorMicroAnimator(self)
+        self.setAttribute(Qt.WA_Hover, True)
         self.setCheckable(True)
         self.setToolTip(tip)
         self.setCursor(Qt.PointingHandCursor)
@@ -734,16 +753,19 @@ class SizeDotButton(QPushButton):
     def enterEvent(self, event) -> None:
         self._hovered = True
         self.update()
+        super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
         self._hovered = False
         self.update()
+        super().leaveEvent(event)
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         dark = is_dark_mode()
         accent_c = QColor(HUD_ACCENT if dark else ACCENT)
+        ht = max(self._anim.hover_t, 1.0 if self._hovered else 0.0)
         pad = SF(1.5)
         rc = QRectF(self.rect()).adjusted(pad, pad, -pad, -pad)
         rad = SF(6.0)
@@ -757,8 +779,9 @@ class SizeDotButton(QPushButton):
             in_rc = rc.adjusted(1.0, 1.0, -1.0, -1.0)
             ring.addRoundedRect(in_rc, max(0.5, rad - 1.0), max(0.5, rad - 1.0))
             p.fillPath(ring, accent_c)
-        elif self._hovered:
-            p.fillPath(btn_path, QColor(DARK_HOVER) if dark else QColor(0, 0, 0, 18))
+        elif ht > 0.01:
+            c_hov = QColor(DARK_HOVER) if dark else QColor(0, 0, 0, 18)
+            p.fillPath(btn_path, QColor(c_hov.red(), c_hov.green(), c_hov.blue(), int(round(c_hov.alpha() * ht))))
 
         p.setPen(Qt.NoPen)
         if self.isChecked():
@@ -766,7 +789,8 @@ class SizeDotButton(QPushButton):
         else:
             dot_c = QColor(HUD_ICON if dark else ICON_COLOR)
         p.setBrush(dot_c)
-        p.drawEllipse(rc.center(), self.dot_radius, self.dot_radius)
+        dr = self.dot_radius + SF(0.35) * ht
+        p.drawEllipse(rc.center(), dr, dr)
 
 
 class PaletteWidthBadge(QWidget):
@@ -817,7 +841,7 @@ class PaletteWidthBadge(QWidget):
 class PalettePillButton(QPushButton):
     """
     二级调色板纯矢量特效/子模式胶囊按钮：
-    - 彻底移除 QSS border-radius，改用 QPainterPath 奇偶环填充与 TextAntialiasing 矢量文本；
+    - 彻底移除 QSS border-radius，改用 QPainterPath 奇偶环填充与 TextAntialiasing 矢量文本 + 微交互动效；
     - 支持左侧内嵌纯矢量特效图标（如 pixelate / blur / smart_erase / rect / line / watermark）。
     """
 
@@ -825,6 +849,8 @@ class PalettePillButton(QPushButton):
         super().__init__(text, parent)
         self._icon_name = icon_name
         self._hovered = False
+        self._anim = VectorMicroAnimator(self)
+        self.setAttribute(Qt.WA_Hover, True)
         self._font = make_font(12, bold=False)
         self.setCheckable(True)
         self.setFixedHeight(S(26))
@@ -855,7 +881,9 @@ class PalettePillButton(QPushButton):
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
         dark = is_dark_mode()
-        rc = QRectF(self.rect()).adjusted(0.8, 0.8, -0.8, -0.8)
+        ht = max(self._anim.hover_t, 1.0 if self._hovered else 0.0)
+        dy = self._anim.y_offset() * 0.5
+        rc = QRectF(self.rect()).adjusted(0.8, 0.8 + dy, -0.8, -0.8 + dy)
         r = SF(6.5)
 
         if self.isChecked():
@@ -863,16 +891,15 @@ class PalettePillButton(QPushButton):
             bd_c = QColor(HUD_ACCENT if dark else ACCENT)
             fg_hex = "#FFFFFF" if dark else "#0051A8"
             ic_hex = "#64D2FF" if dark else "#0066CC"
-        elif self._hovered:
-            bg_c = QColor(DARK_HOVER) if dark else QColor("#E2E2E8")
-            bd_c = QColor("#52525b" if dark else "#B8B8BF")
-            fg_hex = DARK_TEXT if dark else TEXT_MAIN
-            ic_hex = fg_hex
         else:
-            bg_c = QColor(DARK_SURFACE) if dark else QColor("#ECECF1")
-            bd_c = QColor(DARK_BORDER) if dark else QColor("#D2D2D7")
+            bg_norm = QColor(DARK_SURFACE) if dark else QColor("#ECECF1")
+            bg_hov = QColor(DARK_HOVER) if dark else QColor("#E2E2E8")
+            bd_norm = QColor(DARK_BORDER) if dark else QColor("#D2D2D7")
+            bd_hov = QColor("#52525b" if dark else "#B8B8BF")
+            bg_c = lerp_color(bg_norm, bg_hov, ht)
+            bd_c = lerp_color(bd_norm, bd_hov, ht)
             fg_hex = DARK_TEXT if dark else TEXT_MAIN
-            ic_hex = HUD_ICON if dark else ICON_COLOR
+            ic_hex = fg_hex if ht > 0.35 else (HUD_ICON if dark else ICON_COLOR)
 
         path = QPainterPath()
         path.addRoundedRect(rc, r, r)
@@ -946,6 +973,10 @@ class MacVectorMenu(QMenu):
             }}
             """
         )
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        animate_window_entrance(self, slide_dy=S(6), duration_ms=160, spring=False)
 
     def add_vector_action(
         self,
@@ -1169,6 +1200,7 @@ class PixColorPalette(QWidget):
         if self._last_dark != is_dark_mode():
             self.apply_theme()
         super().showEvent(event)
+        animate_window_entrance(self, slide_dy=S(6), duration_ms=160, spring=False)
 
     def _init_ui(self) -> None:
         self.apply_theme()
@@ -1386,6 +1418,7 @@ class ActionsBar(QWidget):
         if self._last_dark != is_dark_mode():
             self.apply_theme()
         super().showEvent(event)
+        animate_window_entrance(self, slide_dy=S(6), duration_ms=165, spring=False)
 
     def _init_ui(self) -> None:
         self.setStyleSheet(get_adaptive_tooltip_qss())

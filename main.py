@@ -91,7 +91,7 @@ try:
 except Exception:
     pass
 
-from PyQt5.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer
+from PyQt5.QtCore import QEasingCurve, QPoint, QPointF, QRect, QRectF, Qt, QTimer, QVariantAnimation
 from PyQt5.QtNetwork import QHostAddress, QTcpServer
 from PyQt5.QtGui import (
     QColor,
@@ -131,9 +131,13 @@ from ui_theme import (
     SF,
     Theme,
     MacToggleSwitch,
+    VectorMicroAnimator,
+    animate_window_entrance,
+    animate_window_exit,
     apply_app_theme,
     get_adaptive_tooltip_qss,
     is_dark_mode,
+    lerp_color,
     make_font,
     paint_hud_card,
     set_theme_mode,
@@ -222,6 +226,10 @@ class MacVectorMenu(QMenu):
             }}
             """
         )
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        animate_window_entrance(self, slide_dy=S(6), duration_ms=160, spring=False)
 
     def add_vector_action(
         self,
@@ -543,7 +551,7 @@ class SettingsBrandWidget(QWidget):
 class SettingsNavButton(QPushButton):
     """
     设置中心左侧纯矢量分类导航按钮（自动适配深浅色模式）：
-    - 选中态/悬停态采用 QPainterPath 单路径圆角胶囊填充；
+    - 选中态/悬停态采用 QPainterPath 单路径圆角胶囊填充，支持 OutCubic 微交互过渡；
     - 左侧彩色圆角图标徽章与内部矢量图标直接通过 QPainter 渲染，拒绝 QPixmap 位图锯齿。
     """
 
@@ -558,6 +566,7 @@ class SettingsNavButton(QPushButton):
         self._icon_name = icon_name
         self._badge_color = QColor(badge_color)
         self._hovered = False
+        self._anim = VectorMicroAnimator(self)
         self.setCheckable(True)
         self.setAttribute(Qt.WA_Hover, True)
         self.setCursor(Qt.PointingHandCursor)
@@ -579,9 +588,11 @@ class SettingsNavButton(QPushButton):
         p.setRenderHint(QPainter.TextAntialiasing, True)
 
         dark = is_dark_mode()
-        rc = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        dy = self._anim.y_offset() * 0.45
+        rc = QRectF(self.rect()).adjusted(0.5, 0.5 + dy, -0.5, -0.5 + dy)
         r = min(SF(8.5), rc.height() * 0.5)
         checked = self.isChecked()
+        ht = self._anim.hover_t
 
         if checked:
             bg_path = QPainterPath()
@@ -595,10 +606,11 @@ class SettingsNavButton(QPushButton):
             if in_rc.width() > 2.0 and in_rc.height() > 2.0:
                 ring_path.addRoundedRect(in_rc, max(0.5, r - 1.0), max(0.5, r - 1.0))
             p.fillPath(ring_path, QColor(255, 255, 255, 42))
-        elif self._hovered:
+        elif ht > 0.01 or self._hovered:
+            alpha = int(round((18 if dark else 15) * max(ht, 1.0 if self._hovered else 0.0)))
             bg_path = QPainterPath()
             bg_path.addRoundedRect(rc, r, r)
-            p.fillPath(bg_path, QColor(255, 255, 255, 16) if dark else QColor(0, 0, 0, 14))
+            p.fillPath(bg_path, QColor(255, 255, 255, alpha) if dark else QColor(0, 0, 0, alpha))
 
         # 左侧圆角彩色矢量徽章
         badge_sz = SF(22.0)
@@ -643,6 +655,10 @@ class DarkHudDialog(QDialog):
             | Qt.WindowStaysOnTopHint
         )
         self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        animate_window_entrance(self, slide_dy=S(10), duration_ms=195, spring=False)
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
@@ -1069,7 +1085,7 @@ class LauncherBrandBadge(QWidget):
 class LauncherActionButton(QPushButton):
     """
     悬浮工作台自绘胶囊按钮 (支持深浅色双主题自适应)：
-    100% 纯矢量渲染：左侧矢量图标 + 中间抗锯齿文字 + 右侧矢量键帽角标（如 F1 / F2）。
+    100% 纯矢量渲染：左侧矢量图标 + 中间抗锯齿文字 + 右侧矢量键帽角标（如 F1 / F2），支持微交互动效。
     """
 
     def __init__(
@@ -1085,6 +1101,8 @@ class LauncherActionButton(QPushButton):
         self.label_text = label_text
         self.shortcut_badge = shortcut_badge
         self.is_primary = is_primary
+        self._anim = VectorMicroAnimator(self)
+        self.setAttribute(Qt.WA_Hover, True)
         self.setCursor(Qt.PointingHandCursor)
 
         self.font_label = make_font(12, bold=is_primary)
@@ -1109,35 +1127,41 @@ class LauncherActionButton(QPushButton):
         dark = is_dark_mode()
         hovered = self.underMouse()
         pressed = self.isDown()
-        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        ht = max(self._anim.hover_t, 1.0 if hovered else 0.0)
+        pt = max(self._anim.press_t, 1.0 if pressed else 0.0)
+        dy = self._anim.y_offset()
+        rect = QRectF(0.5, 0.5 + dy, self.width() - 1.0, self.height() - 1.0)
         radius = SF(8.5)  # 同心圆角: 外框 R=14.5, 按钮 R=8.5
         btn_path = QPainterPath()
         btn_path.addRoundedRect(rect, radius, radius)
 
         if self.is_primary:
-            bg = QColor("#007AFF" if (hovered or pressed) else Theme.HUD_ACCENT)
+            base_c = QColor(Theme.HUD_ACCENT)
+            hover_c = QColor("#2997FF" if dark else "#007AFF")
+            press_c = QColor("#0066CC")
+            bg = lerp_color(lerp_color(base_c, hover_c, ht), press_c, pt)
             p.fillPath(btn_path, bg)
             icon_c = "#FFFFFF"
             text_c = QColor("#FFFFFF")
         elif dark:
-            if pressed:
-                p.fillPath(btn_path, QColor(Theme.DARK_HOVER))
-            elif hovered:
-                p.fillPath(btn_path, QColor(Theme.DARK_SURFACE))
-            icon_c = "#FFFFFF" if hovered else Theme.HUD_ICON
+            if ht > 0.01 or pt > 0.01:
+                c_surf = QColor(Theme.DARK_SURFACE)
+                c_hov = QColor(Theme.DARK_HOVER)
+                bg = lerp_color(QColor(c_surf.red(), c_surf.green(), c_surf.blue(), 0), lerp_color(c_surf, c_hov, pt), max(ht, pt))
+                p.fillPath(btn_path, bg)
+            icon_c = "#FFFFFF" if ht > 0.35 else Theme.HUD_ICON
             text_c = QColor(Theme.DARK_TEXT)
         else:
-            if pressed:
-                p.fillPath(btn_path, QColor(0, 0, 0, 26))
-            elif hovered:
-                p.fillPath(btn_path, QColor(0, 0, 0, 14))
-            icon_c = "#1D1D1F" if hovered else "#3A3A3C"
+            if ht > 0.01 or pt > 0.01:
+                alpha = int(round(14 * ht + 12 * pt))
+                p.fillPath(btn_path, QColor(0, 0, 0, alpha))
+            icon_c = "#1D1D1F" if ht > 0.35 else "#3A3A3C"
             text_c = QColor("#1D1D1F")
 
         # 1. 直接在 QPainter 上绘制纯矢量图标（零位图光栅化失真）
         icon_sz = float(S(16))
         ix = float(S(11))
-        iy = (self.height() - icon_sz) * 0.5
+        iy = (self.height() - icon_sz) * 0.5 + dy
         paint_vector_icon(p, self.icon_name, icon_c, QRectF(ix, iy, icon_sz, icon_sz))
 
         # 2. 绘制按钮主文案
@@ -1146,7 +1170,7 @@ class LauncherActionButton(QPushButton):
         fm_lbl = QFontMetrics(self.font_label)
         tx = ix + icon_sz + float(S(7))
         tw = float(fm_lbl.horizontalAdvance(self.label_text))
-        p.drawText(QRectF(tx, 0.0, tw + S(2), float(self.height())), Qt.AlignLeft | Qt.AlignVCenter, self.label_text)
+        p.drawText(QRectF(tx, dy, tw + S(2), float(self.height())), Qt.AlignLeft | Qt.AlignVCenter, self.label_text)
 
         # 3. 绘制纯矢量键帽角标 (如 F1 / F2)
         if self.shortcut_badge:
@@ -1155,19 +1179,19 @@ class LauncherActionButton(QPushButton):
             bw = float(fm_bdg.horizontalAdvance(self.shortcut_badge) + S(10))
             bh = float(S(19))
             bx = self.width() - bw - float(S(8))
-            by = (self.height() - bh) * 0.5
+            by = (self.height() - bh) * 0.5 + dy
             badge_rect = QRectF(bx, by, bw, bh)
             badge_path = QPainterPath()
             badge_path.addRoundedRect(badge_rect, SF(5.0), SF(5.0))
             if self.is_primary:
-                p.fillPath(badge_path, QColor(255, 255, 255, 52))
+                p.fillPath(badge_path, QColor(255, 255, 255, int(round(52 + 18 * ht))))
                 p.setPen(QColor("#FFFFFF"))
             elif dark:
-                p.fillPath(badge_path, QColor(Theme.DARK_HOVER if hovered else Theme.DARK_SURFACE))
-                p.setPen(QColor(Theme.DARK_TEXT if hovered else Theme.DARK_MUTED))
+                p.fillPath(badge_path, lerp_color(QColor(Theme.DARK_SURFACE), QColor(Theme.DARK_HOVER), ht))
+                p.setPen(lerp_color(QColor(Theme.DARK_MUTED), QColor(Theme.DARK_TEXT), ht))
             else:
-                p.fillPath(badge_path, QColor(0, 0, 0, 22 if hovered else 14))
-                p.setPen(QColor("#1D1D1F" if hovered else "#6E6E73"))
+                p.fillPath(badge_path, QColor(0, 0, 0, int(round(14 + 8 * ht))))
+                p.setPen(lerp_color(QColor("#6E6E73"), QColor("#1D1D1F"), ht))
             p.drawText(badge_rect, Qt.AlignCenter, self.shortcut_badge)
 
 
@@ -1188,12 +1212,14 @@ class LauncherSeparator(QWidget):
 
 
 class LauncherIconButton(QPushButton):
-    """悬浮工作台右侧纯矢量图标按钮（设置 / 折叠 / 隐藏，自动适配深浅色模式）"""
+    """悬浮工作台右侧纯矢量图标按钮（设置 / 折叠 / 隐藏，自动适配深浅色模式与微交互动效）"""
 
     def __init__(self, icon_name: str, is_danger_hover: bool = False, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.icon_name = icon_name
         self.is_danger_hover = is_danger_hover
+        self._anim = VectorMicroAnimator(self)
+        self.setAttribute(Qt.WA_Hover, True)
         self.setFixedSize(S(32), S(34))
         self.setCursor(Qt.PointingHandCursor)
 
@@ -1209,27 +1235,30 @@ class LauncherIconButton(QPushButton):
 
         dark = is_dark_mode()
         hovered = self.underMouse()
-        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        ht = max(self._anim.hover_t, 1.0 if hovered else 0.0)
+        dy = self._anim.y_offset()
+        rect = QRectF(0.5, 0.5 + dy, self.width() - 1.0, self.height() - 1.0)
         radius = SF(8.5)
 
-        if hovered:
+        if ht > 0.01:
             btn_path = QPainterPath()
             btn_path.addRoundedRect(rect, radius, radius)
             if self.is_danger_hover:
-                p.fillPath(btn_path, QColor(255, 69, 58, 46 if dark else 34))
-                icon_c = Theme.HUD_DANGER
+                p.fillPath(btn_path, QColor(255, 69, 58, int(round((46 if dark else 34) * ht))))
+                icon_c = Theme.HUD_DANGER if ht > 0.35 else (Theme.DARK_MUTED if dark else "#6E6E73")
             elif dark:
-                p.fillPath(btn_path, QColor(Theme.DARK_SURFACE))
-                icon_c = "#FFFFFF"
+                c_surf = QColor(Theme.DARK_SURFACE)
+                p.fillPath(btn_path, QColor(c_surf.red(), c_surf.green(), c_surf.blue(), int(round(c_surf.alpha() * ht))))
+                icon_c = "#FFFFFF" if ht > 0.35 else Theme.DARK_MUTED
             else:
-                p.fillPath(btn_path, QColor(0, 0, 0, 16))
-                icon_c = "#1D1D1F"
+                p.fillPath(btn_path, QColor(0, 0, 0, int(round(16 * ht))))
+                icon_c = "#1D1D1F" if ht > 0.35 else "#6E6E73"
         else:
             icon_c = Theme.DARK_MUTED if dark else "#6E6E73"
 
         icon_sz = float(S(16))
         ix = (self.width() - icon_sz) * 0.5
-        iy = (self.height() - icon_sz) * 0.5
+        iy = (self.height() - icon_sz) * 0.5 + dy
         paint_vector_icon(p, self.icon_name, icon_c, QRectF(ix, iy, icon_sz, icon_sz))
 
 
@@ -1237,7 +1266,8 @@ class HudToastWidget(QWidget):
     """
     100% 纯矢量绘制的 Apple HUD 灵动悬浮胶囊通知组件（自适应深浅色模式）：
     - 替代 QSystemTrayIcon.showMessage（避免 Windows 10/11 原生气泡通知顶部显示「python.exe」宿主进程名）；
-    - 左侧 26×26 纯矢量品牌徽标 (paint_brand_logo_vector) + 右侧粗体主标题与副标题，支持不抢焦点渐隐消失。
+    - 左侧 30×30 纯矢量品牌徽标 (paint_brand_logo_vector) + 弹簧缩放状态角标 + 右侧粗体主标题与副标题；
+    - 支持灵动岛弹簧滑入（OutBack）与丝滑上滑渐隐退场（OutCubic）。
     """
 
     def __init__(self, parent: Optional[QWidget] = None):
@@ -1247,6 +1277,7 @@ class HudToastWidget(QWidget):
         self._subtitle = ""
         self._icon_name = "check"
         self._badge_color = "#30D158"
+        self._badge_scale = 1.0
         self.setWindowFlags(
             Qt.Tool
             | Qt.FramelessWindowHint
@@ -1256,9 +1287,25 @@ class HudToastWidget(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
 
+        self._badge_anim = QVariantAnimation(self)
+        self._badge_anim.setDuration(280)
+        self._badge_anim.setEasingCurve(QEasingCurve.OutBack)
+        self._badge_anim.valueChanged.connect(self._on_badge_scale_changed)
+
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
-        self._hide_timer.timeout.connect(self.hide)
+        self._hide_timer.timeout.connect(self._dismiss_toast)
+
+    def _on_badge_scale_changed(self, val) -> None:
+        self._badge_scale = float(val)
+        self.update()
+
+    def _dismiss_toast(self) -> None:
+        animate_window_exit(self, slide_dy=-S(12), duration_ms=175)
+
+    def hideEvent(self, event) -> None:
+        self._hide_timer.stop()
+        super().hideEvent(event)
 
     def show_toast(
         self,
@@ -1292,8 +1339,14 @@ class HudToastWidget(QWidget):
         x = mon_rc.x() + (mon_rc.width() - self.width()) // 2
         y = mon_rc.y() + S(32)
         self.move(x, y)
+        self._badge_scale = 1.0
         self.show()
         self.raise_()
+        animate_window_entrance(self, slide_dy=-S(16), duration_ms=250, spring=True)
+        self._badge_anim.stop()
+        self._badge_anim.setStartValue(0.35)
+        self._badge_anim.setEndValue(1.0)
+        self._badge_anim.start()
         self.update()
         self._hide_timer.start(max(600, int(duration_ms)))
 
@@ -1307,18 +1360,23 @@ class HudToastWidget(QWidget):
         card_rc = QRectF(pad, pad, self.width() - pad * 2.0, self.height() - pad * 2.0)
         paint_hud_card(p, card_rc, SF(14.0), shadow=True, alpha=246 if dark else 252, dark=dark)
 
-        # 左侧绘制 LumiPin 纯矢量品牌徽标 + 右下角完成状态小圆标
+        # 左侧绘制 LumiPin 纯矢量品牌徽标 + 右下角完成状态弹簧小圆标
         logo_sz = float(S(30))
         lx = card_rc.left() + float(S(14))
         ly = card_rc.center().y() - logo_sz * 0.5
         paint_brand_logo_vector(p, QRectF(lx, ly, logo_sz, logo_sz))
 
-        dot_sz = float(S(13))
-        dot_rc = QRectF(lx + logo_sz - dot_sz * 0.65, ly + logo_sz - dot_sz * 0.65, dot_sz, dot_sz)
+        base_dot = float(S(13))
+        sc = max(0.35, float(self._badge_scale))
+        dot_sz = base_dot * sc
+        cx = lx + logo_sz - base_dot * 0.15
+        cy = ly + logo_sz - base_dot * 0.15
+        dot_rc = QRectF(cx - dot_sz * 0.5, cy - dot_sz * 0.5, dot_sz, dot_sz)
         dot_path = QPainterPath()
         dot_path.addEllipse(dot_rc)
         p.fillPath(dot_path, QColor(self._badge_color))
-        paint_vector_icon(p, self._icon_name, "#FFFFFF", dot_rc.adjusted(SF(2.2), SF(2.2), -SF(2.2), -SF(2.2)))
+        inset = SF(2.2) * sc
+        paint_vector_icon(p, self._icon_name, "#FFFFFF", dot_rc.adjusted(inset, inset, -inset, -inset))
 
         tx = lx + logo_sz + float(S(12))
         tw = max(20.0, card_rc.right() - tx - float(S(14)))
@@ -1352,7 +1410,7 @@ class FloatingLauncherDock(QWidget):
     """
     LumiPin (流光贴) 桌面悬浮快捷工作台 (Apple 灵动岛胶囊栏，支持深色/浅色双主题自适应)
     遵循同心圆角公式 (R_outer = 14.5px, R_inner = 8.5px, Padding = 6px)，
-    1px 内侧高光微光边缘 + 全矢量图标 + 独立键帽徽章设计。
+    1px 内侧高光微光边缘 + 全矢量图标 + 独立键帽徽章设计 + 弹簧入场动效。
     """
 
     def __init__(self, app_ctrl: "PixPinController"):
@@ -1433,6 +1491,10 @@ class FloatingLauncherDock(QWidget):
         mon_rc = get_monitor_rect_at(pt.x(), pt.y(), work_area=True)
         self.move(mon_rc.x() + mon_rc.width() - self.width() - S(32), mon_rc.y() + S(28))
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        animate_window_entrance(self, slide_dy=-S(10), duration_ms=220, spring=True)
+
     def _toggle_collapse(self) -> None:
         self._collapsed = not self._collapsed
         right_edge = self.x() + self.width()
@@ -1442,6 +1504,7 @@ class FloatingLauncherDock(QWidget):
         self.btn_collapse.set_icon_name("chevron_right" if self._collapsed else "chevron_left")
         self.adjustSize()
         self.move(right_edge - self.width(), top_y)
+        animate_window_entrance(self, slide_dy=0, duration_ms=145, spring=False)
         self.update()
 
     def paintEvent(self, event) -> None:
