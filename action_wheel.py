@@ -1,0 +1,244 @@
+"""双圈八方向动作轮盘；绘制和命中共用几何，中心与扇区间隙不会执行动作。"""
+import math
+from PyQt5.QtCore import Qt, QPointF, QRectF, QSize, pyqtSignal, QVariantAnimation, QEasingCurve
+from PyQt5.QtGui import QColor, QPainter, QPainterPath, QPen
+from PyQt5.QtWidgets import QWidget
+from actions_bar import paint_vector_icon
+from ui_theme import S, make_font, is_dark_mode
+
+
+class ActionWheel(QWidget):
+    activated = pyqtSignal(int)
+    selected = pyqtSignal(int)
+    pageChanged = pyqtSignal(int, int)
+    cancelled = pyqtSignal()
+    PAGE_SIZE = 16
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.items = []
+        self.favorites = []
+        self.page = 0
+        self.hovered = -1
+        self.reveal = 1.0
+        self.highlight = 1.0
+        self.motion_enabled = True
+        # 跟随 Windows“动画效果”偏好；读取失败时仍可正常使用轮盘。
+        try:
+            import ctypes
+            enabled = ctypes.c_int(1)
+            if ctypes.WinDLL("user32").SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0):
+                self.motion_enabled = bool(enabled.value)
+        except (AttributeError, OSError):
+            pass
+        self.open_animation = QVariantAnimation(self)
+        self.open_animation.setEasingCurve(QEasingCurve.OutBack)
+        self.open_animation.valueChanged.connect(self._reveal_changed)
+        self.hover_animation = QVariantAnimation(self)
+        self.hover_animation.setDuration(120)
+        self.hover_animation.setEasingCurve(QEasingCurve.OutCubic)
+        self.hover_animation.valueChanged.connect(self._highlight_changed)
+        self.setMouseTracking(True)
+        self.setMinimumSize(120, 120)
+
+    def _reveal_changed(self, value):
+        self.reveal = float(value)
+        self.update()
+
+    def _highlight_changed(self, value):
+        self.highlight = float(value)
+        self.update()
+
+    def animate_open(self, page_change=False):
+        self.open_animation.stop()
+        self.reveal = 1.0
+        if self.motion_enabled:
+            self.reveal = .35 if page_change else 0.0
+            self.open_animation.setDuration(160 if page_change else 220)
+            self.open_animation.setStartValue(self.reveal)
+            self.open_animation.setEndValue(1.0)
+            self.open_animation.start()
+        self.update()
+
+    def _animate_hover(self):
+        self.hover_animation.stop()
+        self.highlight = 1.0
+        if self.motion_enabled and self.hovered >= 0:
+            self.highlight = 0.0
+            self.hover_animation.setStartValue(0.0)
+            self.hover_animation.setEndValue(1.0)
+            self.hover_animation.start()
+        self.update()
+
+    def display_scale(self):
+        return .90 + .10 * self.reveal
+
+    def _logical_point(self, point):
+        center, _, _ = self.geometry_values()
+        return center + (QPointF(point)-center) / self.display_scale()
+
+    def sizeHint(self):
+        return QSize(S(500), S(500))
+
+    @property
+    def pages(self):
+        return max(1, math.ceil(len(self.items) / self.PAGE_SIZE))
+
+    def set_items(self, items, favorites):
+        self.items, self.favorites = list(items), list(favorites)
+        self.page = min(self.page, self.pages - 1)
+        self.hovered = -1
+        self.pageChanged.emit(self.page, self.pages)
+        self.update()
+
+    def geometry_values(self):
+        outer = max(1, min(self.width(), self.height()) / 2 - S(8))
+        return QPointF(self.width() / 2, self.height() / 2), outer, outer * .24
+
+    def ring_radii(self, slot):
+        _, outer, inner = self.geometry_values()
+        split = outer * .59
+        gap = outer * .014
+        return (inner, split-gap) if slot < 8 else (split+gap, outer)
+
+    def sector(self, slot):
+        center, _, _ = self.geometry_values()
+        inner, outer = self.ring_radii(slot)
+        start, span = 90 - (slot % 8) * 45 + 21, -42
+        rect = QRectF(center.x()-outer, center.y()-outer, outer*2, outer*2)
+        inside = QRectF(center.x()-inner, center.y()-inner, inner*2, inner*2)
+        path = QPainterPath()
+        path.arcMoveTo(rect, start)
+        path.arcTo(rect, start, span)
+        path.arcTo(inside, start+span, -span)
+        path.closeSubpath()
+        return path
+
+    def slot_point(self, slot):
+        center, _, _ = self.geometry_values()
+        inner, outer = self.ring_radii(slot)
+        angle = math.radians((slot % 8) * 45 - 90)
+        radius = (outer + inner) / 2
+        return QPointF(center.x()+math.cos(angle)*radius,
+                       center.y()+math.sin(angle)*radius).toPoint()
+
+    def index_at(self, point):
+        if not self.isEnabled():
+            return -1
+        point = self._logical_point(point)
+        for slot in range(self.PAGE_SIZE):
+            index = self.page * self.PAGE_SIZE + slot
+            if index < len(self.items) and self.sector(slot).contains(QPointF(point)):
+                return index
+        return -1
+
+    def in_center(self, point):
+        point = self._logical_point(point)
+        center, _, inner = self.geometry_values()
+        return math.hypot(point.x()-center.x(), point.y()-center.y()) < inner-S(5)
+
+    def turn_page(self, step):
+        if not self.isEnabled() or self.pages < 2:
+            return
+        self.page = (self.page + step) % self.pages
+        self.hovered = -1
+        self.selected.emit(-1)
+        self.pageChanged.emit(self.page, self.pages)
+        self.animate_open(page_change=True)
+
+    def select_index(self, index):
+        if 0 <= index < len(self.items):
+            self.page = index // self.PAGE_SIZE
+            self.pageChanged.emit(self.page, self.pages)
+        self.hovered = index
+        self._animate_hover()
+
+    def mouseMoveEvent(self, event):
+        index = self.index_at(event.pos())
+        if index != self.hovered:
+            self.hovered = index
+            self.selected.emit(index)
+            self._animate_hover()
+
+    def leaveEvent(self, event):
+        self.hovered = -1
+        self.selected.emit(-1)
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.isEnabled():
+            index = self.index_at(event.pos())
+            if index >= 0:
+                self.activated.emit(index)
+            elif self.in_center(event.pos()):
+                self.cancelled.emit()
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if delta:
+            self.turn_page(-1 if delta > 0 else 1)
+        event.accept()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        dark = is_dark_mode()
+        fg, muted = ("#f5f5f7", "#aaaab4") if dark else ("#202633", "#747d8c")
+        surface, border = ("#292d36", "#3b414d") if dark else ("#f2f5f9", "#e0e6ef")
+        blue = "#65b3ff" if dark else "#0071e3"
+        center, outer, inner = self.geometry_values()
+        painter.translate(center)
+        painter.scale(self.display_scale(), self.display_scale())
+        painter.translate(-center)
+        # 字号与实际可用直径同步，保证高缩放下的小屏窗口仍能容纳轮盘。
+        factor = min(1, outer / max(1, S(242)))
+        opacity = min(1, .25 + self.reveal) * (1 if self.isEnabled() else .45)
+        painter.setOpacity(opacity)
+        for slot in range(self.PAGE_SIZE):
+            index = self.page*self.PAGE_SIZE+slot
+            if index >= len(self.items):
+                painter.setOpacity(opacity*.28)
+                painter.setBrush(QColor(surface))
+                painter.setPen(QPen(QColor(border), 1))
+                painter.drawPath(self.sector(slot))
+                continue
+            painter.setOpacity(opacity)
+            action = self.items[index]
+            active = index == self.hovered
+            fill = QColor(surface)
+            if active:
+                target = QColor("#173f64" if dark else "#e2efff")
+                fill = QColor(*(round(a+(b-a)*self.highlight) for a, b in
+                                zip(fill.getRgb()[:3], target.getRgb()[:3])))
+            painter.setBrush(fill)
+            painter.setPen(QPen(QColor(blue if active else border), 1.5 if active else 1))
+            painter.drawPath(self.sector(slot))
+            point = self.slot_point(slot)
+            icon_size = S(24)*factor*(1+.10*self.highlight if active else 1)
+            paint_vector_icon(painter, action.icon, blue,
+                              QRectF(point.x()-icon_size/2, point.y()-S(23)*factor, icon_size, icon_size))
+            painter.setFont(make_font(11*factor, True))
+            painter.setPen(QColor(fg))
+            width = S(88 if slot < 8 else 112)*factor
+            text = painter.fontMetrics().elidedText(action.title, Qt.ElideRight, int(width))
+            painter.drawText(QRectF(point.x()-width/2, point.y()+S(7)*factor, width, S(22)*factor),
+                             Qt.AlignHCenter | Qt.AlignTop, text)
+            if action.id in self.favorites:
+                painter.setPen(QColor(blue))
+                painter.setFont(make_font(9*factor))
+                painter.drawText(QRectF(point.x()+S(17)*factor, point.y()-S(25)*factor,
+                                       S(18)*factor, S(18)*factor), Qt.AlignCenter, "★")
+        painter.setOpacity(opacity)
+        painter.setBrush(QColor("#232731" if dark else "#ffffff"))
+        painter.setPen(QPen(QColor(border), 1))
+        painter.drawEllipse(center, inner-S(5), inner-S(5))
+        active = self.items[self.hovered] if 0 <= self.hovered < len(self.items) else None
+        painter.setPen(QColor(fg))
+        painter.setFont(make_font(12*factor, True))
+        title = active.title if active else "快捷轮盘"
+        box = QRectF(center.x()-inner+S(10), center.y()-S(25)*factor, inner*2-S(20), S(45)*factor)
+        painter.drawText(box, Qt.AlignCenter | Qt.TextWordWrap, title)
+        painter.setPen(QColor(muted))
+        painter.setFont(make_font(10*factor))
+        painter.drawText(QRectF(center.x()-inner, center.y()+S(25)*factor, inner*2, S(20)*factor),
+                         Qt.AlignCenter, "点击取消")

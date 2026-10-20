@@ -102,7 +102,7 @@ class ActionHub(QObject):
         # 唤出不读取可能昂贵的延迟渲染剪贴板；选择相关动作时再取快照。
         self.context = ActionContext(self.source)
         self.last_action = None
-        self.panel.set_busy(False, "右键收藏 / 调整位置 · 拖动排序 · Esc 收起")
+        self.panel.set_busy(False, "移动选择 · 点击执行 · 滚轮翻页 · Esc 收起")
         self._present(point, mouse)
         self.last_show_ms = (time.perf_counter()-start)*1000
 
@@ -121,12 +121,11 @@ class ActionHub(QObject):
 
     def _mouse_release(self, point):
         if self.settings["release_to_run"] and self.panel.isVisible() and not self.panel.busy:
-            local = self.panel.list.viewport().mapFromGlobal(QPoint(*point))
-            self.panel.run(self.panel.list.itemAt(local))
+            self.panel.release_at(QPoint(*point))
 
     def _outside_clicked(self, point):
         if (self.panel.isVisible() and not self.panel.busy and not self.panel._menu_open and
-                not self.panel.geometry().contains(QPoint(*point))):
+                not self.panel.contains_global(QPoint(*point))):
             self.panel.dismiss(False)
 
     def _dismissed(self, restore):

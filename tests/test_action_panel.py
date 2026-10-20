@@ -13,8 +13,8 @@ import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from PyQt5.QtCore import Qt, QPoint, QRect, QMimeData, QUrl
-from PyQt5.QtGui import QImage, QColor
+from PyQt5.QtCore import Qt, QPoint, QPointF, QRect, QMimeData, QUrl, QEvent
+from PyQt5.QtGui import QImage, QColor, QMouseEvent
 from PyQt5.QtWidgets import QApplication, QWidget, QPushButton
 from PyQt5.QtTest import QTest
 from config_manager import ConfigManager
@@ -297,9 +297,9 @@ class PanelTests(unittest.TestCase):
     def test_arrow_keys_and_escape_restore_source_without_execution(self):
         self.show()
         panel = self.hub.panel
-        QTest.keyClick(panel.query, Qt.Key_Down)
-        self.assertEqual(panel.list.currentRow(), 1)
-        QTest.keyClick(panel.query, Qt.Key_Escape)
+        QTest.keyClick(panel, Qt.Key_Down)
+        self.assertEqual(panel.list.currentRow(), 0)
+        QTest.keyClick(panel, Qt.Key_Escape)
         self.assertFalse(panel.isVisible())
         self.assertEqual(self.native.restores[-1], 101)
         self.controller.execute_command.assert_not_called()
@@ -307,12 +307,12 @@ class PanelTests(unittest.TestCase):
     def test_mouse_click_runs_single_action_and_release_can_run_hovered_action(self):
         self.show()
         panel = self.hub.panel
-        target = panel.list.visualItemRect(panel.list.item(0)).center()
-        QTest.mouseClick(panel.list.viewport(), Qt.LeftButton, pos=target)
+        target = panel.wheel.slot_point(0)
+        QTest.mouseClick(panel.wheel, Qt.LeftButton, pos=target)
         self.controller.execute_command.assert_called_once_with("capture")
         self.show()
         self.hub.settings["release_to_run"] = True
-        point = panel.list.viewport().mapToGlobal(target)
+        point = panel.wheel.mapToGlobal(target)
         self.hub._mouse_release((point.x(), point.y()))
         self.assertEqual(self.controller.execute_command.call_count, 2)
 
@@ -330,6 +330,113 @@ class PanelTests(unittest.TestCase):
         previous = list(self.hub.settings["order"])
         panel._reordered()
         self.assertEqual(self.hub.settings["order"], previous)
+
+    def test_wheel_pages_center_gaps_and_release_guard(self):
+        self.hub.show(point=QPoint(700, 700), mouse=True)
+        APP.processEvents()
+        panel = self.hub.panel
+        wheel = panel.wheel
+        center = wheel.geometry_values()[0].toPoint()
+        self.assertEqual(wheel.index_at(center), -1)
+        QApplication.sendEvent(wheel, QMouseEvent(QEvent.MouseMove, QPointF(wheel.slot_point(2)),
+                                                Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+        self.assertEqual(wheel.hovered, 2)
+        self.assertEqual(panel.list.currentRow(), 2)
+        self.assertLess((wheel.mapToGlobal(center)-QPoint(700, 700)).manhattanLength(), 3)
+        self.hub.settings["release_to_run"] = True
+        self.hub._mouse_release((700, 700))
+        self.controller.execute_command.assert_not_called()
+        self.assertTrue(panel.isVisible())
+        self.assertEqual(wheel.pages, 1)
+        self.assertEqual(wheel.index_at(wheel.slot_point(9)), 9)
+        self.assertEqual(wheel.index_at(wheel.slot_point(15)), -1)
+        point = wheel.mapToGlobal(wheel.slot_point(9))
+        self.hub._mouse_release((point.x(), point.y()))
+        self.assertEqual(self.native.sent, [(101, "Ctrl+S")])
+        self.show()
+        QTest.mouseClick(wheel, Qt.LeftButton, pos=wheel.geometry_values()[0].toPoint())
+        self.assertFalse(panel.isVisible())
+        # 模拟更多已注册动作，第二页仍按同样的双圈几何命中。
+        wheel.set_items(list(wheel.items) * 2, [])
+        wheel.turn_page(1)
+        self.assertEqual(wheel.page, 1)
+        self.assertEqual(wheel.index_at(wheel.slot_point(0)), 16)
+        self.assertEqual(wheel.index_at(wheel.slot_point(15)), -1)
+
+    def test_wheel_motion_restarts_and_can_be_disabled(self):
+        self.show()
+        wheel = self.hub.panel.wheel
+        wheel.motion_enabled = True
+        wheel.animate_open()
+        self.assertLess(wheel.reveal, 1)
+        self.assertEqual(wheel.index_at(wheel.slot_point(0)), 0)
+        QTest.qWait(70)
+        wheel.animate_open()
+        QTest.qWait(260)
+        self.assertAlmostEqual(wheel.reveal, 1)
+        wheel.motion_enabled = False
+        wheel.animate_open()
+        self.assertEqual(wheel.reveal, 1)
+        self.assertEqual(wheel.open_animation.state(), wheel.open_animation.Stopped)
+
+    def test_popup_is_only_a_transparent_wheel_and_corners_dismiss(self):
+        self.show()
+        panel = self.hub.panel
+        QTest.qWait(260)
+        self.assertFalse(panel.title.isVisible())
+        self.assertFalse(panel.query.isVisible())
+        self.assertFalse(panel.list.isVisible())
+        self.assertFalse(panel.settings_btn.isVisible())
+        self.assertEqual(panel.width(), panel.height())
+        image = panel.grab().toImage()
+        self.assertEqual(image.pixelColor(1, 1).alpha(), 0)
+        center = panel.wheel.mapTo(panel, panel.wheel.geometry_values()[0].toPoint())
+        self.assertGreater(image.pixelColor(center).alpha(), 220)
+        corner = panel.mapToGlobal(QPoint(1, 1))
+        self.assertFalse(panel.contains_global(corner))
+        self.hub._outside_clicked((corner.x(), corner.y()))
+        self.assertFalse(panel.isVisible())
+
+    def test_wheel_fits_small_work_area_at_200_percent(self):
+        from action_panel import ActionPanel
+        old = ui_theme._scale_cache
+        panel = None
+        try:
+            ui_theme._scale_cache = 2
+            panel = ActionPanel(ActionRegistry())
+            panel.setAttribute(Qt.WA_DontShowOnScreen)
+            area = QRect(0, 0, 1366, 728)
+            screen = SimpleNamespace(availableGeometry=lambda: area)
+            with patch("action_panel.QGuiApplication.screenAt", return_value=screen):
+                panel.present("photoshop", [], [], QPoint(1300, 700))
+            APP.processEvents()
+            QTest.qWait(260)
+            self.assertTrue(area.contains(panel.geometry()))
+            for button in panel.findChildren(QPushButton):
+                if button.isVisible():
+                    self.assertTrue(panel.rect().contains(QRect(button.mapTo(panel, QPoint()), button.size())))
+            panel.grab().save(str(OUTPUT / "wheel-small-200.png"))
+        finally:
+            if panel:
+                panel.hide()
+                panel.deleteLater()
+            ui_theme._scale_cache = old
+
+    def test_wheel_edge_release_and_management_do_not_run_actions(self):
+        self.hub.show(point=QPoint(99999, 99999), mouse=True)
+        panel = self.hub.panel
+        self.assertTrue(panel.screen().availableGeometry().contains(panel.geometry()))
+        panel.release_at(QPoint(99999, 99999))
+        self.controller.execute_command.assert_not_called()
+        panel.manage_btn.click()
+        self.assertTrue(panel.list.isVisible())
+        self.assertFalse(panel.wheel.isVisible())
+        self.hub.settings["release_to_run"] = True
+        point = panel.list.viewport().mapToGlobal(panel.list.visualItemRect(panel.list.item(0)).center())
+        self.hub._mouse_release((point.x(), point.y()))
+        self.controller.execute_command.assert_not_called()
+        panel.manage_btn.click()
+        self.assertTrue(panel.wheel.isVisible())
 
     def test_outside_click_dismisses_without_stealing_other_app_focus(self):
         self.show()
@@ -467,8 +574,9 @@ class PanelTests(unittest.TestCase):
                     panel.present("photoshop", [], ["capture"], QPoint(99999, 99999))
                     APP.processEvents()
                     self.assertTrue(panel.screen().availableGeometry().contains(panel.geometry()))
-                    self.assertEqual(panel.list.visualItemRect(panel.list.item(0)).top(),
-                                     panel.list.visualItemRect(panel.list.item(2)).top())
+                    QTest.qWait(260)
+                    for slot in range(12):
+                        self.assertEqual(panel.wheel.index_at(panel.wheel.slot_point(slot)), slot)
                     for button in panel.findChildren(QPushButton):
                         if button.isVisible():
                             bounds = QRect(button.mapTo(panel, QPoint()), button.size())
