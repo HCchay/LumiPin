@@ -1,10 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-PixPin 悬浮动作栏、二级调色板与全量 2x Retina 矢量图标引擎
-对应逆向出的核心动态库：
-- PixActionsBar.dll (ActionsBar, ActionsGapLine, MoveControl)
-- PixColorPalette.dll (PixColorPalette, initLinearDisplay, getMainColor)
-- PixPinIcon.dll (全矢量抗锯齿图标渲染，全面替代裸 Emoji，杜绝基线错位与文字重叠)
+LumiPin 悬浮动作栏、二级调色板与矢量图标。
+提供标注工具切换、参数调整和图标渲染。
 """
 
 import math
@@ -456,7 +453,7 @@ def paint_vector_icon(p: QPainter, icon_name: str, color_hex: str = ICON_COLOR, 
 
 
 class ActionsGapLine(QFrame):
-    """对应 PixActionsBar.dll!ActionsGapLine 垂直分割线（深浅双色自适应半透细线）"""
+    """垂直分割线（深浅双色自适应半透细线）"""
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -472,7 +469,7 @@ class ActionsGapLine(QFrame):
 
 
 class MoveGripHandle(QWidget):
-    """对应 PixActionsBar.dll!MoveControl 工具栏左侧可拖拽 6 点握把（深浅双色自适应）"""
+    """工具栏左侧可拖拽 6 点握把（深浅双色自适应）"""
 
     dragged = pyqtSignal(QPoint)
 
@@ -511,7 +508,7 @@ class MoveGripHandle(QWidget):
         self._drag_last_global = None
 
 
-class PixToolButton(QToolButton):
+class ToolButton(QToolButton):
     """
     Apple Sonoma 深浅双色自适应矢量工具按钮：
     支持纯图标按钮与带文案的胶囊按钮（variant: "default" | "primary" | "pill" | "danger"）。
@@ -1157,9 +1154,9 @@ class MacVectorMenu(QMenu):
         p.end()
 
 
-class PixColorPalette(QWidget):
+class ColorPalette(QWidget):
     """
-    对应 PixColorPalette.dll!PixColorPalette 二级属性与调色面板（深浅双色自适应 HUD 风格）
+    对应 ColorPalette.dll!ColorPalette 二级属性与调色面板（深浅双色自适应 HUD 风格）
     支持：画笔粗细三档切换、工具子模式切换（填充/箭头or直线/画笔or矩形打码/高斯模糊/改水印词）、9 色预设色板 + 自定义取色器。
     """
 
@@ -1384,7 +1381,7 @@ class PixColorPalette(QWidget):
 
 class ActionsBar(QWidget):
     """
-    对应 PixActionsBar.dll!ActionsBar 主悬浮标注动作栏（Apple Sonoma 深浅双色自适应 HUD 架构）
+    主悬浮标注动作栏（Apple Sonoma 深浅双色自适应 HUD 架构）
     - 第一组（高频核心标注）：矩形、椭圆、箭头、画笔、荧光笔、文字、序号、马赛克、橡皮擦（低频高亮框/放大镜/水印收纳至更多菜单，同时保留快捷键支持）
     - 第二组（历史控制）：撤销、重做
     - 第三组（高价值捕获与 AI 动作）：长截图、录屏、OCR 识字、翻译 + 更多菜单（表格/公式/扫码/放大镜/水印）
@@ -1400,7 +1397,7 @@ class ActionsBar(QWidget):
         self.shadow_pad = S(12)
         self.compact_mode = compact_mode
         self.active_tool: Optional[str] = None
-        self.tool_buttons: Dict[str, PixToolButton] = {}
+        self.tool_buttons: Dict[str, ToolButton] = {}
         self.advanced_menu: Optional[MacVectorMenu] = None
         self._last_dark: Optional[bool] = None
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -1427,7 +1424,7 @@ class ActionsBar(QWidget):
         layout.setContentsMargins(pad + S(7), pad + S(5), pad + S(7), pad + S(5))
         layout.setSpacing(S(3))
 
-        # 左侧拖拽握把 (对应 PixActionsBar.dll!MoveControl)
+        # 左侧拖拽握把
         grip = MoveGripHandle(self)
         grip.dragged.connect(self.barDragged.emit)
         layout.addWidget(grip)
@@ -1451,7 +1448,7 @@ class ActionsBar(QWidget):
         folded_tools = {"highlight", "magnifier", "watermark"}
 
         for name, tip in all_drawing_tools:
-            btn = PixToolButton(name, tip, checkable=True, parent=self)
+            btn = ToolButton(name, tip, checkable=True, parent=self)
             btn.clicked.connect(lambda checked, t=name: self._on_tool_clicked(t, checked))
             self.tool_buttons[name] = btn
             if name in folded_tools:
@@ -1463,7 +1460,7 @@ class ActionsBar(QWidget):
 
         # 撤销与重做
         for act_name, tip in [("undo", "撤销上一步标注 (Ctrl+Z)"), ("redo", "重做标注 (Ctrl+Y)")]:
-            btn = PixToolButton(act_name, tip, checkable=False, parent=self)
+            btn = ToolButton(act_name, tip, checkable=False, parent=self)
             btn.clicked.connect(lambda checked=False, a=act_name: self.actionTriggered.emit(a))
             layout.addWidget(btn)
 
@@ -1477,7 +1474,7 @@ class ActionsBar(QWidget):
                 ("translate", "图像/文本双语翻译 | 支持原位图片翻译 (Ctrl+Q)"),
             ]
             for act_name, tip in promoted_actions:
-                btn = PixToolButton(act_name, tip, checkable=False, parent=self)
+                btn = ToolButton(act_name, tip, checkable=False, parent=self)
                 btn.clicked.connect(lambda checked=False, a=act_name: self.actionTriggered.emit(a))
                 layout.addWidget(btn)
 
@@ -1502,7 +1499,7 @@ class ActionsBar(QWidget):
                 t_act.setData(t_name)
                 t_act.triggered.connect(lambda checked=False, tn=t_name: self.select_tool_programmatically(tn))
 
-            self.more_button = PixToolButton("more", "更多工具：表格识别、数学公式、扫码、放大镜、水印", parent=self)
+            self.more_button = ToolButton("more", "更多工具：表格识别、数学公式、扫码、放大镜、水印", parent=self)
             self.more_button.clicked.connect(self._open_advanced_menu)
             layout.addWidget(self.more_button)
 
@@ -1510,7 +1507,7 @@ class ActionsBar(QWidget):
 
         # 终结动作组：贴图 (次主胶囊)、保存、复制 (#0A84FF 主胶囊)、关闭
         if not self.compact_mode:
-            pin_btn = PixToolButton(
+            pin_btn = ToolButton(
                 "pin",
                 "贴图到屏幕置顶 (Ctrl+T / P)",
                 checkable=False,
@@ -1521,7 +1518,7 @@ class ActionsBar(QWidget):
             pin_btn.clicked.connect(lambda checked=False: self.actionTriggered.emit("pin"))
             layout.addWidget(pin_btn)
 
-        save_btn = PixToolButton(
+        save_btn = ToolButton(
             "save",
             "保存图片 (Ctrl+S) | 保存编码预览与 PDF 选项 (Ctrl+Shift+S)",
             checkable=False,
@@ -1530,7 +1527,7 @@ class ActionsBar(QWidget):
         save_btn.clicked.connect(lambda checked=False: self.actionTriggered.emit("save"))
         layout.addWidget(save_btn)
 
-        copy_btn = PixToolButton(
+        copy_btn = ToolButton(
             "copy",
             "复制到剪贴板并完成 (Enter / 双击选区)",
             checkable=False,
@@ -1541,7 +1538,7 @@ class ActionsBar(QWidget):
         copy_btn.clicked.connect(lambda checked=False: self.actionTriggered.emit("copy"))
         layout.addWidget(copy_btn)
 
-        close_btn = PixToolButton(
+        close_btn = ToolButton(
             "close",
             "取消并退出截图 (Esc / 右键)",
             checkable=False,

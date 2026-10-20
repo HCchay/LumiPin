@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-LumiPin (流光贴) · PixPin Pro 会员专属功能全量引擎与交互面板
-完整对应 https://pixpin.cn/docs/start/pro-features 官方文档中的全部 11 项会员特性：
+LumiPin (流光贴) · 图像识别、翻译、录制与导出面板
+主要功能：
 1. 图像翻译 / 文本翻译 (Ctrl + Q)：支持 17 种目标语言，「图片到文本」与「图片到图片（原位译文贴图）」双模式
 2. 表格识别 (Shift + Q)：智能行列聚类解析表格，支持可视化编辑并导出 Excel (.xlsx / .csv) 或 Markdown
 3. 屏幕录制记录键鼠操作 & 摄像头画中画 & 录屏后首尾端点剪辑
@@ -10,7 +10,7 @@ LumiPin (流光贴) · PixPin Pro 会员专属功能全量引擎与交互面板
 6. 智能擦除 (Smart Erase)：在马赛克工具中提供无痕背景平滑擦除模式，抹去隐私文字不留突兀感
 7. 保存编码预览与 PDF 分页/页边距选项 (Ctrl + Shift + S)：实时预览编码效果与精确文件大小
 8. 多语种文本识别 (Multilingual OCR)：支持中/英/日/韩/法/德/西/葡等语种切换与轻量极速模型
-9. 工业条码与二维码识别 (Shift + B)：支持 QR、Code128、EAN13、UPCA、Code39、DataMatrix、PDF417
+9. 条码与二维码识别 (Shift + B)：使用本机 OpenCV 解码器，具体类型取决于安装的组件
 10. 双击箭头标注添加标注文本 (Arrow Comment)
 11. 图像贴图标注时右键自动选择文本范围 (Right-Click Auto-Detect Text Range)
 """
@@ -26,18 +26,23 @@ import shutil
 import subprocess
 import tempfile
 import time
+import weakref
 import urllib.parse
 import urllib.request
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
+from recording_store import DiskFrameStore, FrameView, export_gif_stream
 
 # 必须在导入 PyQt5 之前优先加载 onnxruntime，避免 Windows 下 PyQt5 旧版 msvcp140.dll 引发 DLL 初始化冲突
 try:
     import onnxruntime  # noqa: F401
 except Exception:
     pass
+
+from background_tasks import LatestTask, check_cancelled, TaskCancelled
+from recognition_service import recognize_image, translate_text_cached, record_recognition
 
 from PyQt5.QtCore import QBuffer, QEvent, QIODevice, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
@@ -101,9 +106,9 @@ from ui_theme import (
     paint_glass_card,
     paint_hud_card,
 )
-from vision_engine import PixOcrEngine, pil_to_qimage, qimage_to_pil
+from vision_engine import OcrEngine, pil_to_qimage, qimage_to_pil
 from win_utils import (
-    PixSystemUtils,
+    WindowSystem,
     get_monitor_rect_at,
     get_virtual_desktop_rect,
     grab_screen_rect,
@@ -115,9 +120,9 @@ from win_utils import (
 # ============================================================================
 # 1. 智能擦除引擎 (Smart Erase Engine)
 # ============================================================================
-class PixSmartEraseEngine:
+class SmartEraseEngine:
     """
-    对应 PixPin 会员功能【智能擦除 (Smart Erase)】：
+    【智能擦除 (Smart Erase)】：
     将隐私文字或前景细节用周围背景色平滑内插融合抹去，避免传统马赛克方格的突兀感。
     """
 
@@ -147,7 +152,7 @@ class PixSmartEraseEngine:
         if src_qimg.isNull():
             return src_qimg
         out = src_qimg.copy()
-        erased_bg = PixSmartEraseEngine.build_smart_erase_cache(src_qimg, radius=radius)
+        erased_bg = SmartEraseEngine.build_smart_erase_cache(src_qimg, radius=radius)
         p = QPainter(out)
         p.setRenderHint(QPainter.Antialiasing)
         clip_rc = rect.intersected(out.rect())
@@ -160,7 +165,7 @@ class PixSmartEraseEngine:
 # ============================================================================
 # 2. 多语种坐标级 OCR、文本行检测、表格识别、公式识别、条码识别与翻译引擎
 # ============================================================================
-class PixProVisionEngine:
+class RecognitionEngine:
     """提供多语种 OCR 词块坐标检测、表格行列还原、LaTeX 公式转换、工业条码识别与图像翻译"""
 
     OCR_LANGUAGES: List[Tuple[str, str]] = [
@@ -212,7 +217,7 @@ class PixProVisionEngine:
 
         # 通道 1: 针对 auto / 中英文场景，优先调用高精度 RapidOCR 深度学习引擎（彻底解决符号吞字、横杠变“一”、竖线变“《”与乱拆行）
         if lang_tag in ("auto", "zh-Hans-CN", "zh-Hans-fast", "en-US"):
-            rapid_text, rapid_blocks = PixOcrEngine.recognize_with_layout_rapidocr(qimg)
+            rapid_text, rapid_blocks = OcrEngine.recognize_with_layout_rapidocr(qimg)
             if rapid_text and rapid_blocks:
                 return rapid_text, rapid_blocks
 
@@ -224,7 +229,7 @@ class PixProVisionEngine:
         actual_lang = "zh-Hans-CN" if lang_tag == "zh-Hans-fast" else lang_tag
 
         try:
-            padded_pil, pad, scale = PixOcrEngine.preprocess_for_ocr(qimg)
+            padded_pil, pad, scale = OcrEngine.preprocess_for_ocr(qimg)
             padded_pil.save(tmp_path, "PNG")
             lang_init_ps = (
                 "$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()"
@@ -336,7 +341,7 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
                     parsed = [parsed]
                 if isinstance(parsed, list):
                     for item in parsed:
-                        txt = PixOcrEngine.normalize_ocr_symbols(str(item.get("text", "")).strip())
+                        txt = OcrEngine.normalize_ocr_symbols(str(item.get("text", "")).strip())
                         if not txt:
                             continue
                         full_lines.append(txt)
@@ -380,7 +385,7 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
         qimg: QImage, pt: QPointF, cached_blocks: Optional[List[Dict]] = None
     ) -> QRectF:
         """
-        对应 PixPin 会员功能【图像贴图标注时右键选择文本范围】：
+        【图像贴图标注时右键选择文本范围】：
         1. 若已有 OCR 词块/行坐标缓存且命中，优先返回精确文本行范围；
         2. 同时提供基于局部梯度连通性的毫秒级视觉文本行自动框选算法（无需等待外部进程，零延迟响应右键点击）。
         """
@@ -460,16 +465,16 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
     @staticmethod
     def detect_word_rect_at(qimg: QImage, pt: QPoint, cached_blocks: Optional[List[Dict]] = None) -> QRect:
         """检测指定点处的文本行/词块范围并返回 QRect"""
-        rcf = PixProVisionEngine.detect_text_region_at_point(qimg, QPointF(pt), cached_blocks=cached_blocks)
+        rcf = RecognitionEngine.detect_text_region_at_point(qimg, QPointF(pt), cached_blocks=cached_blocks)
         return rcf.toRect()
 
     @staticmethod
     def recognize_table(qimg: QImage) -> List[List[str]]:
         """
-        对应 PixPin 会员功能【表格识别 (Shift + Q)】：
+        【表格识别 (Shift + Q)】：
         利用带坐标的词块与文本行，通过 Y 轴行聚类 + X 轴列边界聚类自动还原二维表格结构。
         """
-        _, blocks = PixProVisionEngine.recognize_with_layout(qimg)
+        _, blocks = RecognitionEngine.recognize_with_layout(qimg)
         if not blocks:
             return [["（未检测到表格文本，请确保选区包含清晰表格内容）"]]
 
@@ -590,16 +595,16 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
     @staticmethod
     def recognize_latex(qimg: QImage) -> str:
         """
-        对应 PixPin 会员功能【LaTeX 公式识别 (Shift + F)】：
+        【LaTeX 公式识别 (Shift + F)】：
         将截图中的数学公式、希腊字母、上下标、分式、根号、积分求和与矩阵符号转换为标准 LaTeX 代码。
         """
-        raw_text, _ = PixProVisionEngine.recognize_with_layout(qimg, "en-US")
-        if not raw_text.strip():
-            raw_text, _ = PixProVisionEngine.recognize_with_layout(qimg, "auto")
+        raw_text, _ = RecognitionEngine.recognize_with_layout(qimg, "en-US")
+        if OcrEngine.is_error_or_empty_text(raw_text):
+            raw_text, _ = RecognitionEngine.recognize_with_layout(qimg, "auto")
 
         txt = raw_text.strip()
-        if not txt:
-            return r"f(x) = \int_{-\infty}^{+\infty} \hat{f}(\xi)\,e^{2\pi i \xi x}\,d\xi"
+        if OcrEngine.is_error_or_empty_text(txt):
+            return ""
 
         # 数学符号到 LaTeX 宏映射表
         symbol_map = {
@@ -758,9 +763,8 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
     @staticmethod
     def recognize_barcodes(qimg: QImage) -> List[Dict[str, str]]:
         """
-        对应 PixPin 会员功能【工业条码识别 (Code128 / EAN13 / UPCA / Code39 / DataMatrix / PDF417 / QR)】：
-        1. 若安装了 cv2 / pyzbar 则直接调用解码；
-        2. 同时结合图像条码条纹密度特征分析 + 底部/周边配文 OCR 提取商品编码、快递单号、序列号等。
+        【工业条码识别 (Code128 / EAN13 / UPCA / Code39 / DataMatrix / PDF417 / QR)】：
+        使用本机 OpenCV 解码器；支持的条码类型取决于安装的解码组件。
         """
         results: List[Dict[str, str]] = []
         if qimg.isNull():
@@ -788,40 +792,7 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
         except Exception:
             pass
 
-        # 结合 OCR 与一维工业条码竖纹特征识别（快递单、EAN-13、Code128、UPC-A、设备铭牌 S/N 码）
-        ocr_text, _ = PixProVisionEngine.recognize_with_layout(qimg, "en-US")
-        if not ocr_text.strip():
-            ocr_text, _ = PixProVisionEngine.recognize_with_layout(qimg, "auto")
-
-        # 检测图像中是否存在典型一维工业条码的高频垂直黑白条纹特征
-        pil_gray = qimage_to_pil(qimg).convert("L")
-        arr_g = np.array(pil_gray, dtype=np.int16)
-        gx = np.mean(np.abs(np.diff(arr_g, axis=1)))
-        gy = np.mean(np.abs(np.diff(arr_g, axis=0)))
-        has_1d_bars = gx > (gy * 1.45) and gx > 14.0
-
-        # 提取符合 EAN-13 (13位)、UPC-A (12位)、Code128/Code39 工业序列号的编码串
-        compact_lines = [re.sub(r"\s+", "", ln) for ln in ocr_text.splitlines() if ln.strip()]
-        for ln in compact_lines:
-            if re.fullmatch(r"\d{13}", ln):
-                results.append({"type": "EAN-13 商品条码", "data": ln})
-            elif re.fullmatch(r"\d{12}", ln):
-                results.append({"type": "UPC-A 商品条码", "data": ln})
-            elif re.fullmatch(r"\d{8}", ln):
-                results.append({"type": "EAN-8 条码", "data": ln})
-            elif re.fullmatch(r"[A-Z0-9\-]{6,32}", ln, re.IGNORECASE) and any(ch.isdigit() for ch in ln):
-                btype = "Code128 / Code39 工业条码" if has_1d_bars else "设备铭牌 / 仓储编码"
-                results.append({"type": btype, "data": ln})
-
-        if not results and has_1d_bars:
-            # 基于扫描线黑白游程编码计算条码特征签名
-            mid_row = arr_g[arr_g.shape[0] // 2, :]
-            thresh = np.mean(mid_row)
-            bits = (mid_row < thresh).astype(int)
-            transitions = int(np.sum(np.abs(np.diff(bits))))
-            if transitions >= 16:
-                clean_ocr = re.sub(r"[^A-Za-z0-9\-]", "", ocr_text) or f"CODE128-{transitions}T"
-                results.append({"type": "Code128 工业一维码", "data": clean_ocr})
+        # 只接受解码器返回的数据；条纹特征和附近文字不能作为解码成功的依据。
 
         # 去重
         seen = set()
@@ -873,14 +844,14 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
         - 当 target_lang_code 为 "auto" 时：中文自动译为英文 ("en")，外文自动译为简体中文 ("zh-CN")
         - 当源文本已经是纯中文且 target_lang_code 仍为 "zh-CN" 时：自动切换为译成英文 ("en")，避免中文翻中文无变化
         """
-        src_lang = PixProVisionEngine.detect_source_lang(text)
+        src_lang = RecognitionEngine.detect_source_lang(text)
         if target_lang_code in ("auto", ""):
             resolved_target = "en" if src_lang == "zh-CN" else "zh-CN"
             return src_lang, resolved_target
         if src_lang == "zh-CN" and target_lang_code == "zh-CN":
             # 若仅含单行或所有非空行均为中文，自动互译为英文
             non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
-            has_foreign_line = any(PixProVisionEngine.detect_source_lang(ln) != "zh-CN" for ln in non_empty)
+            has_foreign_line = any(RecognitionEngine.detect_source_lang(ln) != "zh-CN" for ln in non_empty)
             if not has_foreign_line:
                 return src_lang, "en"
         return src_lang, target_lang_code
@@ -913,7 +884,7 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
             base_url = str(cfg.get("AI.BaseUrl", "https://api.deepseek.com/v1") or "https://api.deepseek.com/v1").strip().rstrip("/")
             model = str(cfg.get("AI.Model", "deepseek-chat") or "deepseek-chat").strip()
 
-            lang_name_map = dict(PixProVisionEngine.TRANSLATE_LANGUAGES)
+            lang_name_map = dict(RecognitionEngine.TRANSLATE_LANGUAGES)
             target_label = lang_name_map.get(target_lang_code, target_lang_code)
 
             endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
@@ -995,7 +966,7 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
                 if isinstance(data, list) and data and isinstance(data[0], list):
                     translated_parts = [seg[0] for seg in data[0] if isinstance(seg, list) and seg and seg[0]]
                     if translated_parts:
-                        return PixProVisionEngine._clean_translated_symbols("".join(translated_parts))
+                        return RecognitionEngine._clean_translated_symbols("".join(translated_parts))
         except Exception:
             pass
         return None
@@ -1015,13 +986,13 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
         # 单行直接指定显式源语言请求
         if len(non_empty_indices) == 1:
             sl = src_lang if src_lang != resolved_target else "auto"
-            return PixProVisionEngine._call_google_gtx_raw(text, sl, resolved_target)
+            return RecognitionEngine._call_google_gtx_raw(text, sl, resolved_target)
 
         # 多行场景：筛选需要翻译的行（若某行本身已是目标语言且不含待译外文词组，则原样保留，避免反向错译）
         indices_to_translate = []
         for idx in non_empty_indices:
             ln = lines[idx].strip()
-            ln_src = PixProVisionEngine.detect_source_lang(ln)
+            ln_src = RecognitionEngine.detect_source_lang(ln)
             if ln_src == resolved_target:
                 continue
             indices_to_translate.append(idx)
@@ -1031,7 +1002,7 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
 
         batch_sl = src_lang if src_lang != resolved_target else "auto"
         batch_input = "\n".join(lines[i].strip() for i in indices_to_translate)
-        batch_out = PixProVisionEngine._call_google_gtx_raw(batch_input, batch_sl, resolved_target)
+        batch_out = RecognitionEngine._call_google_gtx_raw(batch_input, batch_sl, resolved_target)
         if not batch_out:
             return None
 
@@ -1040,9 +1011,9 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
         if len(batch_out_lines) == len(indices_to_translate):
             for idx, trans_ln in zip(indices_to_translate, batch_out_lines):
                 # 若整批翻译中某一行因符号密集未被翻译，单独对该行补发一次显式语种翻译
-                if not PixProVisionEngine._has_meaningful_translation(lines[idx], trans_ln):
-                    ln_src = PixProVisionEngine.detect_source_lang(lines[idx])
-                    retry_ln = PixProVisionEngine._call_google_gtx_raw(
+                if not RecognitionEngine._has_meaningful_translation(lines[idx], trans_ln):
+                    ln_src = RecognitionEngine.detect_source_lang(lines[idx])
+                    retry_ln = RecognitionEngine._call_google_gtx_raw(
                         lines[idx].strip(), ln_src if ln_src != resolved_target else "auto", resolved_target
                     )
                     if retry_ln:
@@ -1083,7 +1054,7 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
 
             # 仅对非目标语种的行发起翻译，防止中英混排截图中已有的中文行被 EN2ZH_CN 强行乱译
             indices_to_translate = [
-                i for i in non_empty_indices if PixProVisionEngine.detect_source_lang(lines[i]) != target_lang_code
+                i for i in non_empty_indices if RecognitionEngine.detect_source_lang(lines[i]) != target_lang_code
             ]
             if not indices_to_translate:
                 indices_to_translate = non_empty_indices
@@ -1111,7 +1082,7 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
                     for item in re.findall(r"<li>(.*?)</li>", m_ul.group(1), re.S)
                 ]
                 trans_lines = [
-                    PixProVisionEngine._clean_translated_symbols(ln)
+                    RecognitionEngine._clean_translated_symbols(ln)
                     for raw_item in raw_li_list
                     for ln in raw_item.splitlines()
                     if ln.strip()
@@ -1142,7 +1113,7 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
             fanyi = data.get("fanyi")
             if isinstance(fanyi, dict) and fanyi.get("tran"):
-                return PixProVisionEngine._clean_translated_symbols(str(fanyi["tran"]).strip())
+                return RecognitionEngine._clean_translated_symbols(str(fanyi["tran"]).strip())
         except Exception:
             pass
         return None
@@ -1164,7 +1135,7 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
             resp_data = data.get("responseData")
             if isinstance(resp_data, dict):
-                translated = PixProVisionEngine._clean_translated_symbols(str(resp_data.get("translatedText") or "").strip())
+                translated = RecognitionEngine._clean_translated_symbols(str(resp_data.get("translatedText") or "").strip())
                 if translated and "MYMEMORY WARNING" not in translated.upper():
                     return translated
         except Exception:
@@ -1184,47 +1155,53 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
         return s
 
     @staticmethod
-    def translate_text(text: str, target_lang_code: str = "auto") -> str:
+    def translate_text(text: str, target_lang_code: str = "auto", cancel=None) -> str:
         """
         多通道 AI 智能翻译引擎：
         1. 自动识别源语言，解决中文默认翻中文无效果的问题（支持 `auto` 智能中英互译与 17 种目标语言）；
-        2. 翻译前先经过 `PixOcrEngine.normalize_ocr_symbols` 还原 OCR 符号粘连，翻译后经 `_clean_translated_symbols` 消除 HTML 实体转义污染；
+        2. 翻译前先经过 `OcrEngine.normalize_ocr_symbols` 还原 OCR 符号粘连，翻译后经 `_clean_translated_symbols` 消除 HTML 实体转义污染；
         3. 若配置了 AI 大模型 API Key（DeepSeek / 豆包 / 通义千问 / OpenAI），优先调用大模型精准翻译；
         4. 默认优先调用对符号、括号、尖括号与路径保留最完整的 Google GTX 神经网络通道，并配备有道 NMT / 有道 JSONAPI / MyMemory 多级热备；
         5. 纯内网离线环境自动回退到本地双语词典。
         """
-        clean = PixOcrEngine.normalize_ocr_symbols(text.strip())
-        if not clean or PixOcrEngine.is_error_or_empty_text(clean):
+        check_cancelled(cancel)
+        clean = OcrEngine.normalize_ocr_symbols(text.strip())
+        if not clean or OcrEngine.is_error_or_empty_text(clean):
             return ""
 
-        src_lang, resolved_target = PixProVisionEngine.resolve_target_lang(clean, target_lang_code)
+        src_lang, resolved_target = RecognitionEngine.resolve_target_lang(clean, target_lang_code)
 
         # 通道 1: OpenAI 兼容 AI 大模型翻译 (当用户配置了 API Key 时启用)
-        llm_res = PixProVisionEngine._translate_via_llm(clean, resolved_target)
-        if llm_res and PixProVisionEngine._has_meaningful_translation(clean, llm_res):
-            return PixProVisionEngine._clean_translated_symbols(llm_res)
+        llm_res = RecognitionEngine._translate_via_llm(clean, resolved_target)
+        if llm_res and RecognitionEngine._has_meaningful_translation(clean, llm_res):
+            return RecognitionEngine._clean_translated_symbols(llm_res)
 
         # 针对单个驼峰复合词（例如 MPower -> M Power，避免机器翻译将 MP+ower 误拆为“国会议员”）
-        neural_query = PixProVisionEngine._split_camelcase_identifier(clean)
+        check_cancelled(cancel)
+        neural_query = RecognitionEngine._split_camelcase_identifier(clean)
 
         # 通道 2: Google GTX 神经网络翻译 (对各种符号 `->`、`<tag>`、`!=`、`$19.99`、`*.*` 保留最完整精准)
-        gtx_res = PixProVisionEngine._translate_via_google_gtx(neural_query, src_lang, resolved_target)
-        if gtx_res and PixProVisionEngine._has_meaningful_translation(neural_query, gtx_res):
+        check_cancelled(cancel)
+        gtx_res = RecognitionEngine._translate_via_google_gtx(neural_query, src_lang, resolved_target)
+        if gtx_res and RecognitionEngine._has_meaningful_translation(neural_query, gtx_res):
             return gtx_res
 
         # 通道 3: 国内直连有道移动端神经网络翻译 (支持多行对齐、按行语种过滤与 HTML 实体分号污染净化)
-        yd_res = PixProVisionEngine._translate_via_youdao_m(neural_query, src_lang, resolved_target)
-        if yd_res and PixProVisionEngine._has_meaningful_translation(neural_query, yd_res):
+        check_cancelled(cancel)
+        yd_res = RecognitionEngine._translate_via_youdao_m(neural_query, src_lang, resolved_target)
+        if yd_res and RecognitionEngine._has_meaningful_translation(neural_query, yd_res):
             return yd_res
 
         # 通道 4: 国内直连有道 JSONAPI v4 神经网络翻译
-        yd_json_res = PixProVisionEngine._translate_via_youdao_jsonapi(neural_query, src_lang, resolved_target)
-        if yd_json_res and PixProVisionEngine._has_meaningful_translation(neural_query, yd_json_res):
+        check_cancelled(cancel)
+        yd_json_res = RecognitionEngine._translate_via_youdao_jsonapi(neural_query, src_lang, resolved_target)
+        if yd_json_res and RecognitionEngine._has_meaningful_translation(neural_query, yd_json_res):
             return yd_json_res
 
         # 通道 5: 国内直连 MyMemory 17 语种全覆盖翻译网关
-        mm_res = PixProVisionEngine._translate_via_mymemory(neural_query, src_lang, resolved_target)
-        if mm_res and PixProVisionEngine._has_meaningful_translation(neural_query, mm_res):
+        check_cancelled(cancel)
+        mm_res = RecognitionEngine._translate_via_mymemory(neural_query, src_lang, resolved_target)
+        if mm_res and RecognitionEngine._has_meaningful_translation(neural_query, mm_res):
             return mm_res
 
         # 若为单字母前缀驼峰词（如 MPower -> M Power），对核心词根二次求译组合
@@ -1232,13 +1209,14 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
             parts = neural_query.split()
             translated_parts = []
             for p_word in parts:
+                check_cancelled(cancel)
                 if len(p_word) == 1:
                     translated_parts.append(p_word)
                 else:
                     sub_t = (
-                        PixProVisionEngine._translate_via_google_gtx(p_word, src_lang, resolved_target)
-                        or PixProVisionEngine._translate_via_youdao_m(p_word, src_lang, resolved_target)
-                        or PixProVisionEngine._translate_via_mymemory(p_word, src_lang, resolved_target)
+                        RecognitionEngine._translate_via_google_gtx(p_word, src_lang, resolved_target)
+                        or RecognitionEngine._translate_via_youdao_m(p_word, src_lang, resolved_target)
+                        or RecognitionEngine._translate_via_mymemory(p_word, src_lang, resolved_target)
                         or p_word
                     )
                     translated_parts.append(sub_t)
@@ -1247,6 +1225,7 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
                 return f"{joined} ({neural_query})"
 
         # 通道 6: 纯离线内网环境回退词典
+        check_cancelled(cancel)
         offline_dict_en_to_zh = {
             "file": "文件",
             "edit": "编辑",
@@ -1280,26 +1259,26 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
             out = neural_query
             for en_w, zh_w in offline_dict_en_to_zh.items():
                 out = re.sub(rf"\b{en_w}\b", zh_w, out, flags=re.IGNORECASE)
-            return out if out != neural_query else f"【离线模式 · 请检查网络连接】\n{clean}"
+            return f"【离线词典，仅供参考】\n{out}" if out != neural_query else f"【离线模式 · 请检查网络连接】\n{clean}"
         else:
             out = clean
             for zh_w, en_w in offline_dict_zh_to_en.items():
                 out = out.replace(zh_w, en_w + " ")
-            return out.strip() if out != clean else f"[Offline Mode - Check Network]\n{clean}"
+            return f"【离线词典，仅供参考】\n{out.strip()}" if out != clean else f"[Offline Mode - Check Network]\n{clean}"
 
     @staticmethod
     def render_image_to_image_translation(
-        qimg: QImage, blocks: List[Dict], target_lang_code: str = "auto"
+        qimg: QImage, blocks: List[Dict], target_lang_code: str = "auto", translations=None, cancel=None
     ) -> Tuple[QImage, str]:
         """
-        对应 PixPin 3.0+ 会员功能【图片到图片翻译 (Image-to-Image In-Place Translation)】：
+        【图片到图片翻译 (Image-to-Image In-Place Translation)】：
         在原图上智能擦除原文字区块，并在原位自适应字号绘制翻译后的目标语言文字！
         同时返回 (translated_qimg, full_translated_text)。
         """
         if qimg.isNull():
             return qimg, ""
 
-        erased_bg = PixSmartEraseEngine.build_smart_erase_cache(qimg, radius=12)
+        erased_bg = SmartEraseEngine.build_smart_erase_cache(qimg, radius=12)
         out_img = qimg.copy()
         p = QPainter(out_img)
         p.setRenderHint(QPainter.Antialiasing, True)
@@ -1312,7 +1291,8 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
             if not src_txt or rc.isEmpty():
                 continue
 
-            dst_txt = PixProVisionEngine.translate_text(src_txt, target_lang_code)
+            check_cancelled(cancel)
+            dst_txt = translations.get(src_txt, "") if translations is not None else RecognitionEngine.translate_text(src_txt, target_lang_code, cancel=cancel)
             translated_lines.append(f"{src_txt}  →  {dst_txt}")
 
             # 1. 用智能擦除背景覆盖原文字区域
@@ -1344,7 +1324,7 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
 
 
 # ============================================================================
-# 3. 会员专属对话框组件簇 (Pro Feature Dialogs)
+# 3. 扩展功能对话框 (Pro Feature Dialogs)
 # ============================================================================
 class VectorCardFrame(QFrame):
     """纯矢量绘制的深浅双色自适应圆角卡片容器（消除 QSS border-radius 双重抗锯齿环造成的边缘锯齿）"""
@@ -1556,7 +1536,8 @@ class RecorderVectorButton(QPushButton):
         icon_name, label = self._resolve_icon_and_label()
         if icon_name and not label:
             return QSize(max(self.minimumWidth(), S(30)), max(self.minimumHeight(), S(30)))
-        fm = self.fontMetrics()
+        # 尺寸测量与 paintEvent 使用同一字号和字重，避免高 DPI 下文字被截断。
+        fm = QFontMetrics(make_font(12, bold=(self._primary or self._danger or self.isChecked())))
         tw = fm.horizontalAdvance(label) if label else 0
         iw = S(18) if icon_name else 0
         gap = S(6) if (icon_name and label) else 0
@@ -1819,6 +1800,8 @@ def _base_pro_dialog_qss() -> str:
             background: transparent;
             border: none;
             color: {txt_main};
+            font-family: "{Theme.FONT_UI}";
+            font-size: {FS(12)}px;
         }}
         QLabel#dlgTitle {{
             color: {txt_main};
@@ -2117,11 +2100,12 @@ class AiEngineConfigDialog(ProHudDialog):
 
 class TranslateDialog(ProHudDialog):
     """
-    对应 PixPin 会员功能【图像翻译 / 文本翻译 (Ctrl + Q)】：
+    【图像翻译 / 文本翻译 (Ctrl + Q)】：
     支持「图片到文本」与「图片到图片（原位译文覆盖）」双模式，支持智能中英互译、17 种目标语言与一键生成译文贴图。
     """
 
     pinTranslatedRequested = pyqtSignal(QImage)
+    historyUpdated = pyqtSignal(str)
 
     def __init__(
         self,
@@ -2130,14 +2114,23 @@ class TranslateDialog(ProHudDialog):
         parent: Optional[QWidget] = None,
         on_pin_callback: Optional[Callable[[QImage], None]] = None,
         on_pin_image: Optional[Callable[[QImage], None]] = None,
+        config=None,
+        history_path="",
     ):
         super().__init__(parent)
         self.src_qimg = src_qimg.copy() if not src_qimg.isNull() else QImage()
-        clean_init = "" if PixOcrEngine.is_error_or_empty_text(initial_text) else initial_text.strip()
+        clean_init = "" if OcrEngine.is_error_or_empty_text(initial_text) else initial_text.strip()
         self.initial_text = clean_init
         self.on_pin_callback = on_pin_image or on_pin_callback
         self.ocr_blocks: List[Dict] = []
         self.translated_qimg: QImage = self.src_qimg.copy()
+        self.config = config
+        self.history_path = history_path
+        self._valid_translation = False
+        self.task = LatestTask(self, "LumiTranslate")
+        self.task.succeeded.connect(self._translation_ready)
+        self.task.failed.connect(self._translation_failed)
+        self.task.busyChanged.connect(self._translation_busy)
 
         self.setWindowTitle("LumiPin (流光贴) · 图像与文本智能翻译 (Ctrl+Q)")
         pad = self._shadow_pad
@@ -2152,7 +2145,7 @@ class TranslateDialog(ProHudDialog):
         lbl_mode.setObjectName("dlgSubTitle")
         self.mode_combo = RecorderVectorComboBox(self)
         self.mode_combo.setMinimumWidth(S(165))
-        self.mode_combo.addItem("图片到文本 (双栏对照)", "img2text")
+        self.mode_combo.addItem("文字翻译", "img2text")
         self.mode_combo.addItem("图片到图片 (原位覆盖译文)", "img2img")
         self.mode_combo.currentIndexChanged.connect(self._run_translation)
 
@@ -2160,11 +2153,11 @@ class TranslateDialog(ProHudDialog):
         lbl_lang.setObjectName("dlgSubTitle")
         self.lang_combo = RecorderVectorComboBox(self)
         self.lang_combo.setMinimumWidth(S(145))
-        for code, label in PixProVisionEngine.TRANSLATE_LANGUAGES:
+        for code, label in RecognitionEngine.TRANSLATE_LANGUAGES:
             self.lang_combo.addItem(label, code)
         self.lang_combo.currentIndexChanged.connect(self._run_translation)
 
-        retrans_btn = RecorderVectorButton("立即翻译", self, icon_name="translate")
+        retrans_btn = self.retrans_btn = RecorderVectorButton("立即翻译", self, icon_name="translate")
         retrans_btn.setMinimumHeight(S(30))
         retrans_btn.clicked.connect(self._run_translation)
 
@@ -2176,11 +2169,18 @@ class TranslateDialog(ProHudDialog):
             self.build_hud_header(
                 "translate",
                 "#5E5CE6",
-                "AI 图像与文本翻译",
+                "翻译",
                 "支持 17 语种互译与原位贴图覆盖 (Ctrl+Q)",
-                right_widgets=[lbl_mode, self.mode_combo, lbl_lang, self.lang_combo, retrans_btn, ai_cfg_btn],
+                right_widgets=[ai_cfg_btn],
             )
         )
+        options_row = QHBoxLayout()
+        options_row.setSpacing(S(8))
+        for control in (lbl_mode, self.mode_combo, lbl_lang, self.lang_combo):
+            options_row.addWidget(control)
+        options_row.addStretch(1)
+        options_row.addWidget(retrans_btn)
+        root.addLayout(options_row)
 
         # 中部双栏：左侧纯矢量圆角画布预览，右侧上下双矢量卡片（原文编辑框 + 译文结果框）
         mid_row = QHBoxLayout()
@@ -2188,6 +2188,7 @@ class TranslateDialog(ProHudDialog):
 
         self.img_preview_lbl = RecorderPreviewCanvas("纯文本翻译模式", self)
         self.img_preview_lbl.setMinimumWidth(S(300))
+        self.img_preview_lbl.hide()
         mid_row.addWidget(self.img_preview_lbl, 4)
 
         right_col = QVBoxLayout()
@@ -2197,26 +2198,39 @@ class TranslateDialog(ProHudDialog):
         src_lay = QVBoxLayout(src_card)
         src_lay.setContentsMargins(S(12), S(10), S(12), S(10))
         src_lay.setSpacing(S(4))
-        src_hdr = QLabel("识别原文（可直接修改或粘贴任意文字后点击「立即翻译」）：", src_card)
-        src_hdr.setObjectName("dlgSubTitle")
-        src_lay.addWidget(src_hdr)
+        source_row = QHBoxLayout()
+        self.source_toggle = RecorderVectorButton("展开原文", src_card)
+        self.source_toggle.setCheckable(True)
+        self.source_toggle.setToolTip("查看、修改或粘贴原文")
+        source_row.addWidget(self.source_toggle)
+        source_row.addStretch(1)
+        source_tip = QLabel("可编辑后重新翻译", src_card)
+        source_tip.setObjectName("dlgSubTitle")
+        source_row.addWidget(source_tip)
+        src_lay.addLayout(source_row)
         self.src_edit = QPlainTextEdit(src_card)
         self.src_edit.setObjectName("borderlessEdit")
         self.src_edit.setPlaceholderText("正在识别图中文字，或直接在此输入/粘贴需要翻译的文本...")
         if self.initial_text:
             self.src_edit.setPlainText(self.initial_text)
+        self.src_edit.setFixedHeight(S(105))
+        self.src_edit.hide()
+        self.source_toggle.toggled.connect(self.src_edit.setVisible)
+        self.source_toggle.toggled.connect(
+            lambda checked: self.source_toggle.setText("收起原文" if checked else "展开原文"))
         src_lay.addWidget(self.src_edit, 1)
-        right_col.addWidget(src_card, 2)
+        right_col.addWidget(src_card, 0)
 
         dst_card = VectorCardFrame(self, radius=10.0)
         dst_lay = QVBoxLayout(dst_card)
         dst_lay.setContentsMargins(S(12), S(10), S(12), S(10))
         dst_lay.setSpacing(S(4))
-        self.dst_hdr = QLabel("AI 翻译结果：", dst_card)
+        self.dst_hdr = QLabel("译文", dst_card)
         self.dst_hdr.setObjectName("dlgSubTitle")
         dst_lay.addWidget(self.dst_hdr)
         self.dst_edit = QPlainTextEdit(dst_card)
         self.dst_edit.setObjectName("borderlessEdit")
+        self.dst_edit.setStyleSheet(f"font-family: '{Theme.FONT_UI}'; font-size: {S(16)}px;")
         self.dst_edit.setPlaceholderText("正在生成译文...")
         dst_lay.addWidget(self.dst_edit, 1)
         right_col.addWidget(dst_card, 3)
@@ -2234,20 +2248,32 @@ class TranslateDialog(ProHudDialog):
         self.status_lbl.setObjectName("dlgSubTitle")
         bot_row.addWidget(self.status_lbl, 1)
 
-        pin_img_btn = RecorderVectorButton("将译文图贴到屏幕", self, icon_name="pin")
+        pin_img_btn = self.pin_img_btn = RecorderVectorButton("贴出译文图", self, icon_name="pin")
         pin_img_btn.clicked.connect(self._pin_translated_image)
         bot_row.addWidget(pin_img_btn)
+        pin_img_btn.hide()
 
-        copy_btn = RecorderVectorButton("复制译文并关闭", self, primary=True, icon_name="copy")
+        copy_btn = self.copy_btn = RecorderVectorButton("复制译文并关闭", self, primary=True, icon_name="copy")
+        copy_btn.setEnabled(False)
         copy_btn.clicked.connect(self._copy_and_close)
         bot_row.addWidget(copy_btn)
 
         close_btn = RecorderVectorButton("关闭", self)
         close_btn.clicked.connect(self.reject)
         bot_row.addWidget(close_btn)
+        self.cancel_btn = RecorderVectorButton("取消", self)
+        self.cancel_btn.clicked.connect(self._cancel_translation)
+        self.cancel_btn.hide()
+        bot_row.addWidget(self.cancel_btn)
         root.addLayout(bot_row)
 
         QTimer.singleShot(30, self._init_ocr_and_translate)
+
+    def showEvent(self, event) -> None:
+        from window_layout import fit_dialog_to_screen
+        fit_dialog_to_screen(self, QSize(S(820) + self._shadow_pad * 2,
+                                        S(540) + self._shadow_pad * 2))
+        super().showEvent(event)
 
     def _open_ai_config(self) -> None:
         dlg = AiEngineConfigDialog(self)
@@ -2255,50 +2281,95 @@ class TranslateDialog(ProHudDialog):
             self._run_translation()
 
     def _init_ocr_and_translate(self) -> None:
-        cur_src = self.src_edit.toPlainText().strip()
-        if not self.src_qimg.isNull() and PixOcrEngine.is_error_or_empty_text(cur_src):
-            recognized, blocks = PixProVisionEngine.recognize_with_layout(self.src_qimg, "auto")
-            if not recognized.strip():
-                fallback_txt = PixOcrEngine.recognize_qimage(self.src_qimg)
-                if not PixOcrEngine.is_error_or_empty_text(fallback_txt):
-                    recognized = fallback_txt.strip()
-            self.initial_text = recognized
-            self.ocr_blocks = blocks
-            self.src_edit.setPlainText(recognized)
-        self._run_translation()
+        if self.task.future is None:
+            self._run_translation()
+
+    def _translation_busy(self, busy):
+        self.src_edit.setReadOnly(busy)
+        self.cancel_btn.setVisible(busy)
+        self.copy_btn.setEnabled(not busy and self._valid_translation)
+        self.pin_img_btn.setVisible(not busy and self._valid_translation and
+                                    self.mode_combo.currentData() == "img2img")
+
+    def _cancel_translation(self):
+        self.task.cancel()
+        self.status_lbl.setText("已取消；可以修改原文或语言后重新翻译")
+
+    def _translation_failed(self, message):
+        self._valid_translation = False
+        self.copy_btn.setEnabled(False)
+        self.pin_img_btn.hide()
+        self.status_lbl.setText(message)
+        self.dst_edit.setPlaceholderText("翻译未完成，请重试")
+        if not self.src_edit.toPlainText().strip():
+            self.source_toggle.setChecked(True)
+
+    def _translation_ready(self, result):
+        text, blocks, translated, image, path, target = result
+        self.initial_text = text
+        self.ocr_blocks = blocks
+        self.src_edit.setPlainText(text)
+        self.translated_qimg = image
+        self.dst_edit.setPlainText(translated)
+        self._valid_translation = bool(translated)
+        self.copy_btn.setEnabled(self._valid_translation)
+        self.pin_img_btn.setVisible(self._valid_translation and self.mode_combo.currentData() == "img2img")
+        self._update_image_preview(image)
+        self.dst_hdr.setText("译文 · " + dict(RecognitionEngine.TRANSLATE_LANGUAGES).get(target, target))
+        self.status_lbl.setText("离线词典结果，仅供参考" if translated.startswith("【离线词典") else "翻译完成")
+        if self.config and not path:
+            self.status_lbl.setText("翻译完成；历史未保存，可复制译文")
+        self.retrans_btn.setText("重新翻译")
+        if path:
+            self.history_path = path
+            self.historyUpdated.emit(path)
 
     def _run_translation(self) -> None:
-        target_code = self.lang_combo.currentData() or "auto"
+        target = self.lang_combo.currentData() or "auto"
         mode = self.mode_combo.currentData() or "img2text"
-        raw_src = self.src_edit.toPlainText().strip() or self.initial_text.strip()
-        src_txt = "" if PixOcrEngine.is_error_or_empty_text(raw_src) else raw_src
+        self.img_preview_lbl.setVisible(mode == "img2img")
+        raw = self.src_edit.toPlainText().strip()
+        source = "" if OcrEngine.is_error_or_empty_text(raw) else raw
+        image = self.src_qimg.copy()
+        blocks = list(self.ocr_blocks)
+        config, path = self.config, self.history_path
+        history = config.history_store if config else None
+        max_count = config.get("Pin.MaxHistoryCount", 25) if config else 25
+        settings = dict(config.get("AI", {})) if config else None
+        self._valid_translation = False
+        self.dst_edit.clear()
+        self.dst_edit.setPlaceholderText("正在生成译文…")
+        self.status_lbl.setText("正在识别并翻译…" if not source else "正在翻译…")
 
-        if mode == "img2img" and not self.src_qimg.isNull():
-            if not self.ocr_blocks:
-                _, self.ocr_blocks = PixProVisionEngine.recognize_with_layout(self.src_qimg, "auto")
-            self.translated_qimg, pair_text = PixProVisionEngine.render_image_to_image_translation(
-                self.src_qimg, self.ocr_blocks, target_code
-            )
-            self._update_image_preview(self.translated_qimg)
-            self.dst_edit.setPlainText(pair_text or "（未检测到可原位替换的文本块）")
-            self.status_lbl.setText("已生成「图片到图片」原位覆盖译文预览，可点击「将译文图贴到屏幕」")
-        else:
-            self.translated_qimg = self.src_qimg.copy()
-            self._update_image_preview(self.src_qimg)
-            if not src_txt:
-                self.dst_edit.setPlainText("（未识别到文字内容，您可以在上方输入框直接输入或粘贴要翻译的文字）")
-                return
-            src_lang, resolved_target = PixProVisionEngine.resolve_target_lang(src_txt, target_code)
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            try:
-                trans_txt = PixProVisionEngine.translate_text(src_txt, target_code)
-            finally:
-                QApplication.restoreOverrideCursor()
-            self.dst_edit.setPlainText(trans_txt)
-            lang_map = dict(PixProVisionEngine.TRANSLATE_LANGUAGES)
-            resolved_name = lang_map.get(resolved_target, resolved_target)
-            self.dst_hdr.setText(f"AI 翻译结果（{src_lang} → {resolved_name}）：")
-            self.status_lbl.setText(f"翻译完成：{src_lang} → {resolved_name}")
+        def work(cancel):
+            text, layout = source, blocks
+            if (not text or (mode == "img2img" and not layout)) and not image.isNull():
+                recognized, layout = recognize_image(image, cancel=cancel)
+                text = text or recognized
+            check_cancelled(cancel)
+            if not text:
+                raise ValueError("未识别到文字，可展开原文输入或粘贴内容。")
+            _, resolved_target = RecognitionEngine.resolve_target_lang(text, target)
+            if mode == "img2img":
+                if not layout:
+                    raise ValueError("未识别到文字位置，请切换为文字翻译。")
+                translations = {}
+                for block in layout:
+                    block_text = block.get("text", "").strip()
+                    if block_text and block_text not in translations:
+                        translations[block_text] = translate_text_cached(block_text, target, cancel, settings)
+                rendered, translated = RecognitionEngine.render_image_to_image_translation(
+                    image, layout, target, translations=translations, cancel=cancel)
+            else:
+                translated = translate_text_cached(text, target, cancel, settings)
+                rendered = image
+            saved = record_recognition(history, image, text, path, translated, max_count, cancel)
+            return text, layout, translated, rendered, saved, resolved_target
+        self.task.start(work)
+
+    def done(self, result):
+        self.task.close()
+        super().done(result)
 
     def _update_image_preview(self, qimg: QImage) -> None:
         if qimg.isNull():
@@ -2311,20 +2382,22 @@ class TranslateDialog(ProHudDialog):
         self.img_preview_lbl.setPixmap(pix)
 
     def _pin_translated_image(self) -> None:
-        if not self.translated_qimg.isNull():
+        if self._valid_translation and self.mode_combo.currentData() == "img2img" and not self.translated_qimg.isNull():
             self.pinTranslatedRequested.emit(self.translated_qimg)
             if self.on_pin_callback:
                 self.on_pin_callback(self.translated_qimg)
             self.accept()
 
     def _copy_and_close(self) -> None:
+        if not self._valid_translation or self.task.busy:
+            return
         QApplication.clipboard().setText(self.dst_edit.toPlainText().strip())
         self.accept()
 
 
 class TableRecognizeDialog(ProHudDialog):
     """
-    对应 PixPin 会员功能【表格识别 (Shift + Q)】：
+    【表格识别 (Shift + Q)】：
     识别图像中的表格行列结构，提供可编辑表格预览，支持一键导出 Excel (.csv / .xlsx) 或复制为 Excel / Markdown 格式。
     """
 
@@ -2388,11 +2461,11 @@ class TableRecognizeDialog(ProHudDialog):
         QTimer.singleShot(30, self._populate_table)
 
     def _populate_table(self) -> None:
-        raw_init = "" if PixOcrEngine.is_error_or_empty_text(self.initial_text) else self.initial_text
+        raw_init = "" if OcrEngine.is_error_or_empty_text(self.initial_text) else self.initial_text
         if raw_init and ("\t" in raw_init or "  " in raw_init):
             matrix = [re.split(r"\t|\s{2,}", line.strip()) for line in raw_init.splitlines() if line.strip()]
         else:
-            matrix = PixProVisionEngine.recognize_table(self.src_qimg)
+            matrix = RecognitionEngine.recognize_table(self.src_qimg)
         rows = len(matrix)
         cols = max(len(r) for r in matrix) if rows > 0 else 1
         self.table_widget.setRowCount(rows)
@@ -2454,7 +2527,7 @@ class TableRecognizeDialog(ProHudDialog):
 
 class LatexFormulaDialog(ProHudDialog):
     """
-    对应 PixPin 会员功能【LaTeX 公式识别 (Shift + F) 与公式贴图】：
+    【LaTeX 公式识别 (Shift + F) 与公式贴图】：
     识别图像中的数学公式为 LaTeX 代码，提供实时公式卡片渲染预览，支持一键复制或直接作为公式贴图钉在桌面。
     """
 
@@ -2532,15 +2605,17 @@ class LatexFormulaDialog(ProHudDialog):
         QTimer.singleShot(30, self._run_recognize)
 
     def _run_recognize(self) -> None:
-        latex_str = self.initial_text.strip() or PixProVisionEngine.recognize_latex(self.src_qimg)
+        latex_str = self.initial_text.strip() or RecognitionEngine.recognize_latex(self.src_qimg)
         self.code_edit.setPlainText(latex_str)
         self._update_formula_preview()
 
     def _update_formula_preview(self) -> None:
         code = self.code_edit.toPlainText().strip()
         if not code:
+            self.rendered_card = QImage()
+            self.preview_lbl.setText("未识别到公式，可在下方粘贴 LaTeX 源码。")
             return
-        self.rendered_card = PixProVisionEngine.render_latex_card(code)
+        self.rendered_card = RecognitionEngine.render_latex_card(code)
         pix = QPixmap.fromImage(self.rendered_card).scaled(
             QSize(S(620), S(135)), Qt.KeepAspectRatio, Qt.SmoothTransformation
         )
@@ -2558,7 +2633,7 @@ class LatexFormulaDialog(ProHudDialog):
 
 
 class BarcodeDialog(ProHudDialog):
-    """对应 PixPin 会员功能【工业条码与二维码识别 (Shift + B)】"""
+    """【工业条码与二维码识别 (Shift + B)】"""
 
     def __init__(self, src_qimg: QImage, initial_text_or_parent=None, parent: Optional[QWidget] = None):
         if isinstance(initial_text_or_parent, QWidget) and parent is None:
@@ -2581,7 +2656,7 @@ class BarcodeDialog(ProHudDialog):
                 "barcode",
                 "#64D2FF",
                 "工业条码与 QR 二维码识别",
-                "支持 Code128 / EAN13 / UPCA / QR / DataMatrix 多制式解码 (Shift+B)",
+                "仅展示成功解码的内容；条码类型取决于本机解码组件",
             )
         )
 
@@ -2607,7 +2682,7 @@ class BarcodeDialog(ProHudDialog):
         QTimer.singleShot(25, self._run_scan)
 
     def _run_scan(self) -> None:
-        items = PixProVisionEngine.recognize_barcodes(self.src_qimg)
+        items = RecognitionEngine.recognize_barcodes(self.src_qimg)
         if not items:
             self.result_edit.setPlainText("（未在当前选区检测到二维码或标准工业条码，请确保条码条纹清晰完整）")
             return
@@ -2617,6 +2692,8 @@ class BarcodeDialog(ProHudDialog):
         self.result_edit.setPlainText("\n\n".join(lines))
 
     def _copy_and_close(self) -> None:
+        if not self._valid_translation or self.task.busy:
+            return
         QApplication.clipboard().setText(self.result_edit.toPlainText().strip())
         self.accept()
 
@@ -2626,7 +2703,7 @@ class BarcodeDialog(ProHudDialog):
 # ============================================================================
 class SavePreviewDialog(ProHudDialog):
     """
-    对应 PixPin 3.0.8+ / 3.2.3+ 会员功能【保存编码预览与 PDF 选项 (Ctrl+Shift+S)】：
+    【保存编码预览与 PDF 选项 (Ctrl+Shift+S)】：
     - 导出前实时预览不同格式 (PNG / JPEG / WebP / PDF) 与质量参数转换后的画质效果及精确文件大小 (KB)；
     - 选择 PDF 时支持配置【页边距 (无边距/窄/标准/宽)】与【分页选项 (单页连续不分页 / A4 自动分页)】。
     """
@@ -2892,7 +2969,8 @@ class TrimRangeSlider(QWidget):
     # ---------------- 数据接口 ----------------
     def set_frames(self, frames: List[Image.Image]) -> None:
         """载入录制帧并默认保留全部；传入空列表则回到未录制的占位状态"""
-        self._frames = list(frames)
+        # 保留惰性帧序列；转成 list 会把整段磁盘缓存重新加载到内存。
+        self._frames = frames
         self._count = len(self._frames)
         self._start = 0
         self._end = max(0, self._count - 1)
@@ -3284,68 +3362,68 @@ def _find_ffmpeg() -> Optional[str]:
         return None
 
 
-def export_frames_to_video(frames: List[Image.Image], file_path: str, fps: float) -> str:
-    """
-    把录制帧编码为 MP4 视频，返回实际使用的编码器说明。
-    1. 优先调用 ffmpeg（libx264 + yuv420p + faststart），兼容性最好，系统播放器、微信、浏览器都能直接播放；
-    2. 找不到 ffmpeg 或编码失败时，回退到 OpenCV 的 mp4v 编码。
-    """
+def export_frames_to_video(frames, file_path: str, fps: float, cancel=None, progress=None) -> str:
+    """逐帧编码；取消时终止编码器，调用方负责原子发布目标文件。"""
     if not frames:
         raise ValueError("没有可导出的帧")
     w, h = frames[0].size
     fps = max(1.0, min(60.0, float(fps)))
 
-    def _rgb(img: Image.Image) -> Image.Image:
-        if img.mode != "RGB":
-            img = img.convert("RGB")
-        if img.size != (w, h):
-            img = img.resize((w, h), Image.Resampling.BILINEAR)
-        return img
+    def rgb(image):
+        image = image.convert("RGB") if image.mode != "RGB" else image
+        return image.resize((w, h), Image.Resampling.BILINEAR) if image.size != (w, h) else image
 
     ffmpeg = _find_ffmpeg()
     if ffmpeg:
-        # H.264 + yuv420p 要求宽高为偶数，奇数时在右 / 下补 1px 黑边
-        ew, eh = w + (w % 2), h + (h % 2)
-        cmd = [
-            ffmpeg, "-y", "-loglevel", "error",
-            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-framerate", f"{fps:.4f}", "-i", "-",
-            "-vf", f"pad={ew}:{eh}:0:0:color=black",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart",
-            file_path,
-        ]
+        proc = None
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
-            )
-            try:
-                for f in frames:
-                    proc.stdin.write(_rgb(f).tobytes())
-            except (BrokenPipeError, OSError):
-                pass
-            finally:
-                try:
-                    proc.stdin.close()
-                except Exception:
-                    pass
-            proc.stderr.read()
-            if proc.wait() == 0 and os.path.exists(file_path) and os.path.getsize(file_path) > 0:
-                return "H.264"
+            with tempfile.TemporaryFile() as errors:
+                cmd = [ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                       "-s", f"{w}x{h}", "-framerate", f"{fps:.4f}", "-i", "-",
+                       "-vf", f"pad={w + w % 2}:{h + h % 2}:0:0:color=black",
+                       "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
+                       "-movflags", "+faststart", file_path]
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors,
+                    creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0)
+                for i, frame in enumerate(frames):
+                    check_cancelled(cancel)
+                    proc.stdin.write(rgb(frame).tobytes())
+                    if progress:
+                        progress(i + 1, len(frames))
+                proc.stdin.close()
+                deadline = time.monotonic() + 60
+                while proc.poll() is None:
+                    check_cancelled(cancel)
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("视频编码器结束等待超时")
+                    try:
+                        proc.wait(timeout=.1)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if proc.returncode == 0 and os.path.exists(file_path) and os.path.getsize(file_path):
+                    return "H.264"
+        except TaskCancelled:
+            raise
         except Exception:
             pass
-
-    import cv2  # 延迟导入，仅在回退时加载
-
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+    check_cancelled(cancel)
+    import cv2
     writer = cv2.VideoWriter(file_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
     if not writer.isOpened():
-        raise RuntimeError("没有找到可用的视频编码器（ffmpeg / OpenCV 都无法写入 MP4）")
+        raise RuntimeError("没有找到可用的视频编码器")
     try:
-        for f in frames:
-            writer.write(cv2.cvtColor(np.asarray(_rgb(f)), cv2.COLOR_RGB2BGR))
+        for i, frame in enumerate(frames):
+            check_cancelled(cancel)
+            writer.write(cv2.cvtColor(np.asarray(rgb(frame)), cv2.COLOR_RGB2BGR))
+            if progress:
+                progress(i + 1, len(frames))
     finally:
         writer.release()
     return "MPEG-4"
@@ -3402,8 +3480,8 @@ class RecordRegionOverlay(QWidget):
         hwnd = int(self.winId())
         g = self.outer_geo
         set_window_virtual_geometry(hwnd, g.x(), g.y(), g.width(), g.height(), topmost=True)
-        PixSystemUtils.set_window_ignore_mouse(hwnd, True)
-        PixSystemUtils.set_window_not_record(hwnd, True)
+        WindowSystem.set_window_ignore_mouse(hwnd, True)
+        WindowSystem.set_window_not_record(hwnd, True)
 
     def set_state(self, state: int) -> None:
         self.state = state
@@ -3580,12 +3658,15 @@ def _dark_recorder_qss() -> str:
 
 class ScreenRecorderDialog(QDialog):
     """
-    对应 PixPin 会员功能【屏幕录制时记录鼠标/键盘操作 + 摄像头画中画 + 屏幕录制后剪辑】：
+    【屏幕录制时记录鼠标/键盘操作 + 摄像头画中画 + 屏幕录制后剪辑】：
     1. 支持开启【记录鼠标点击波纹】、【记录键盘操作提示】、【调整鼠标动画速率】、【摄像头画中画录制】；
     2. 停止录制后直接进入【首尾端点剪辑模式】，支持在窗口内直接播放预览剪辑区间，并在同一条帧缩略图轨道上拖动首帧 / 尾帧手柄或播放游标，导出 MP4 视频或 GIF 动图；
     3. 打开面板后在屏幕上用边框标出录制区域（准备 / 录制中 / 已停止 三种状态），边框与面板本身不会被录进画面；
     4. 全工作台壳体、预览画布、按钮、下拉框、剪辑轨道与录屏内嵌叠加层均为 100% 纯矢量渲染，支持黑白两套主题自适应。
     """
+
+    exportProgress = pyqtSignal(int, int)
+    exportStopped = pyqtSignal()
 
     CLIP_HINT_TEXT = "拖动两端手柄确认首帧 / 尾帧 · 点击「播放」或按空格键预览"
 
@@ -3598,7 +3679,15 @@ class ScreenRecorderDialog(QDialog):
         super().__init__(parent)
         self.target_rect = QRect(target_global_rect)
         self.on_pin_callback = on_pin_callback
-        self.recorded_frames: List[Image.Image] = []
+        self._export_running = False
+        self._export_task = LatestTask(self, "LumiExport")
+        self._export_task.succeeded.connect(lambda result: self._show_export_done(*result))
+        self._export_task.failed.connect(lambda message: self.clip_hint_lbl.setText("导出失败：" + message))
+        self._export_task.busyChanged.connect(self._export_busy)
+        self.exportProgress.connect(self._export_progress)
+        self.exportStopped.connect(self._export_stopped)
+        self.recorded_frames = DiskFrameStore()
+        self._frame_finalizer = weakref.finalize(self, self.recorded_frames.close)
         self.is_recording = False
         self.is_playing = False
         self.trim_start_idx = 0
@@ -3660,7 +3749,7 @@ class ScreenRecorderDialog(QDialog):
         top_row.addWidget(self.top_close_btn)
         root.addLayout(top_row)
 
-        # 会员录制特权开关行：1.记录鼠标 2.记录键盘 3.鼠标动画速率 4.摄像头画中画
+        # 录制选项：1.记录鼠标 2.记录键盘 3.鼠标动画速率 4.摄像头画中画
         opt_row = QHBoxLayout()
         opt_row.setSpacing(S(12))
         self.chk_mouse = MacToggleSwitch("记录鼠标与点击高亮", self, compact=True)
@@ -3767,6 +3856,10 @@ class ScreenRecorderDialog(QDialog):
         self.export_gif_btn.setToolTip("把首帧到尾帧之间的片段导出为循环播放的 GIF 动图")
         self.export_gif_btn.clicked.connect(self._export_trimmed_gif)
         bot_row.addWidget(self.export_gif_btn)
+        self.cancel_export_btn = RecorderVectorButton("取消导出", self)
+        self.cancel_export_btn.clicked.connect(self._cancel_export)
+        self.cancel_export_btn.hide()
+        bot_row.addWidget(self.cancel_export_btn)
 
         bot_row.addStretch(1)
         close_btn = RecorderVectorButton("关闭", self)
@@ -3872,7 +3965,7 @@ class ScreenRecorderDialog(QDialog):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         # 面板自身对屏幕采集隐身：即使和录制区域有重叠，也不会出现在录制画面里
-        PixSystemUtils.set_window_not_record(int(self.winId()), True)
+        WindowSystem.set_window_not_record(int(self.winId()), True)
         self.region_overlay.show()
         animate_window_entrance(self, dy=8, duration=175, spring=False)
 
@@ -3915,6 +4008,8 @@ class ScreenRecorderDialog(QDialog):
             self._start_playback()
 
     def _start_playback(self) -> None:
+        if self._export_running:
+            return
         if self.is_recording or not self.recorded_frames:
             return
         if self.playhead_idx < self.trim_start_idx or self.playhead_idx >= self.trim_end_idx:
@@ -3969,6 +4064,8 @@ class ScreenRecorderDialog(QDialog):
         self.play_timer.start(wait_ms)
 
     def _toggle_recording(self) -> None:
+        if self._export_running:
+            return
         self._stop_playback()
         if not self.is_recording:
             self._on_fps_changed()
@@ -3997,7 +4094,8 @@ class ScreenRecorderDialog(QDialog):
             self.update()
             # 点击开始时立即抓取第 1 帧，避免等待第一个定时器周期导致开头漏画面
             self._capture_tick()
-            self.rec_timer.start(self.frame_interval_ms)
+            if self.is_recording:
+                self.rec_timer.start(self.frame_interval_ms)
         else:
             self.is_recording = False
             self.rec_timer.stop()
@@ -4147,7 +4245,13 @@ class ScreenRecorderDialog(QDialog):
             pil_frame = self._paint_vector_frame_overlays(pil_frame, need_mouse, need_key, need_cam)
 
         now = time.perf_counter()
-        self.recorded_frames.append(pil_frame)
+        try:
+            self.recorded_frames.append(pil_frame)
+        except OSError as error:
+            # 保留已经写好的帧，停止采样后仍可预览和导出。
+            self._toggle_recording()
+            self.clip_info_lbl.setText(str(error))
+            return
         self.frame_times.append(now)
         elapsed = max(0.0, now - self._rec_started_at)
         count = len(self.recorded_frames)
@@ -4236,7 +4340,12 @@ class ScreenRecorderDialog(QDialog):
             pil_img = self.recorded_frames[idx]
             qimg = pil_to_qimage(pil_img)
             pix = QPixmap.fromImage(qimg).scaled(area, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            if len(self._preview_cache) < 600:
+            # 预览缓存限制为约 32 MiB，避免高 DPI 下数百张 QPixmap 占满内存。
+            budget = 32 * 1024 * 1024
+            cost = pix.width() * pix.height() * 4
+            while self._preview_cache and sum(p.width() * p.height() * 4 for p in self._preview_cache.values()) + cost > budget:
+                self._preview_cache.pop(next(iter(self._preview_cache)))
+            if cost <= budget:
                 self._preview_cache[idx] = pix
         self.preview_lbl.setPixmap(pix)
 
@@ -4275,16 +4384,16 @@ class ScreenRecorderDialog(QDialog):
         if len(self.frame_times) == len(self.recorded_frames) and e > s:
             sub_times = self.frame_times[s : e + 1]
             avg_s = avg_ms / 1000.0
-            out: List[Image.Image] = []
-            for i, frame in enumerate(sub_frames):
+            out = []
+            for i in range(len(sub_frames)):
                 if i < len(sub_frames) - 1:
                     dt = max(0.0, sub_times[i + 1] - sub_times[i])
                     rep = int(round(dt / avg_s)) if dt > avg_s * 1.75 else 1
                     rep = max(1, min(12, rep))
                 else:
                     rep = 1
-                out.extend([frame] * rep)
-            return out, fps
+                out.extend([i] * rep)
+            return FrameView(sub_frames, out), fps
         return sub_frames, fps
 
     def _trimmed_gif_durations_ms(self, count: int) -> Union[int, List[int]]:
@@ -4323,46 +4432,91 @@ class ScreenRecorderDialog(QDialog):
         self.clip_hint_lbl.setStyleSheet(f"color: #30D158; font-size: {FS(11)}px; font-weight: 600; border: none;")
         self.clip_hint_lbl.show()
 
+    def _export_busy(self, busy):
+        enabled = not self._export_running
+        self.rec_btn.setEnabled(enabled)
+        self.trim_slider.setEnabled(enabled)
+        self._set_export_enabled(enabled and bool(self.recorded_frames))
+        self.cancel_export_btn.setVisible(self._export_running)
+
+    def _export_stopped(self):
+        self._export_running = False
+        self._export_busy(False)
+        if self._export_task._cancel.is_set():
+            self.clip_hint_lbl.setText("已取消导出，录制片段仍保留")
+
+    def _cancel_export(self):
+        self._export_task.cancel()
+        self.clip_hint_lbl.setText("正在取消导出…")
+        self.cancel_export_btn.setEnabled(False)
+
+    def _export_progress(self, done, total):
+        if self._export_running and not self._export_task._cancel.is_set():
+            self.clip_hint_lbl.setText(f"正在导出 {done}/{total} 帧")
+
+    def _start_export(self, frames, file_path, fps=None, durations=None):
+        if self._export_running:
+            return
+        release = self.recorded_frames.retain_reader()
+        self._export_running = True
+        self.cancel_export_btn.setEnabled(True)
+        self.clip_hint_lbl.setText("正在准备导出…")
+        last = [-1]
+        def progress(done, total):
+            percent = done * 100 // max(1, total)
+            if percent != last[0]:
+                last[0] = percent
+                try:
+                    self.exportProgress.emit(done, total)
+                except RuntimeError:
+                    pass
+        def work(cancel):
+            folder = os.path.dirname(os.path.abspath(file_path))
+            fd, temporary = tempfile.mkstemp(prefix=".LumiPin-export-", suffix=os.path.splitext(file_path)[1], dir=folder)
+            os.close(fd)
+            try:
+                if durations is not None:
+                    export_gif_stream(frames, temporary, durations, cancel=cancel, progress=progress)
+                    description = "GIF 动图"
+                else:
+                    codec = export_frames_to_video(frames, temporary, fps, cancel=cancel, progress=progress)
+                    description = f"MP4 · {codec} · {fps:.1f} FPS"
+                check_cancelled(cancel)
+                os.replace(temporary, file_path)
+                return file_path, description
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+        self._export_task.start(work)
+        def finished(future):
+            release()
+            try:
+                self.exportStopped.emit()
+            except RuntimeError:
+                pass
+        self._export_task.future.add_done_callback(finished)
+
     def _export_trimmed_video(self) -> None:
+        if self._export_running:
+            return
         self._stop_playback()
-        video_frames, fps = self._trimmed_video_frames_and_fps()
-        if not video_frames:
+        frames, fps = self._trimmed_video_frames_and_fps()
+        if not frames:
             return
-        file_path = self._ask_export_path("导出剪辑后的 MP4 视频", "mp4", "MP4 视频 (*.mp4)")
-        if not file_path:
-            return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            codec = export_frames_to_video(video_frames, file_path, fps)
-        except Exception as ex:
-            QApplication.restoreOverrideCursor()
-            QMessageBox.warning(self, "导出视频没有成功", f"视频编码时出现问题：\n{ex}")
-            return
-        QApplication.restoreOverrideCursor()
-        self._show_export_done(file_path, f"MP4 · {codec} · {fps:.1f} FPS")
+        path = self._ask_export_path("导出剪辑后的 MP4 视频", "mp4", "MP4 视频 (*.mp4)")
+        if path:
+            self._start_export(frames, path, fps=fps)
 
     def _export_trimmed_gif(self) -> None:
+        if self._export_running:
+            return
         self._stop_playback()
-        sub_frames = self._trimmed_frames()
-        if not sub_frames:
+        frames = self._trimmed_frames()
+        if not frames:
             return
-        file_path = self._ask_export_path("导出剪辑后的 GIF 动图", "gif", "GIF 动图 (*.gif)")
-        if not file_path:
-            return
-        durations = self._trimmed_gif_durations_ms(len(sub_frames))
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            sub_frames[0].save(
-                file_path,
-                save_all=True,
-                append_images=sub_frames[1:],
-                duration=durations,
-                loop=0,
-                optimize=True,
-            )
-        finally:
-            QApplication.restoreOverrideCursor()
-        self._show_export_done(file_path, "GIF 动图")
+        path = self._ask_export_path("导出剪辑后的 GIF 动图", "gif", "GIF 动图 (*.gif)")
+        if path:
+            self._start_export(frames, path, durations=self._trimmed_gif_durations_ms(len(frames)))
 
     def done(self, result: int) -> None:
         """无论点「关闭」、按 Esc 还是右上角 ×，都先停止采样与预览播放，并收起录制区域指示框"""
@@ -4371,4 +4525,8 @@ class ScreenRecorderDialog(QDialog):
         self.is_recording = False
         self.region_overlay.hide()
         self.region_overlay.close()
+        self._export_task.close()
+        self.trim_slider.set_frames([])
+        self._frame_finalizer()
+        self._preview_cache.clear()
         super().done(result)

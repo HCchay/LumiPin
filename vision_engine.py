@@ -1,9 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-计算机视觉、图像滤镜、长截图拼接与离线 OCR 引擎
-对应 PixPin 逆向出的核心动态库：
-- PixVision.dll (BlurImage, DecodeQRCode, 长截图图像特征匹配拼接)
-- PixOCR2.dll (PixOcrObject, TextBlockList 离线文字识别)
+LumiPin 图像处理与识别引擎。
+提供滤镜、长截图特征拼接和本机离线 OCR。
 """
 
 import os
@@ -46,13 +44,13 @@ def pil_to_qimage(pil_img: Image.Image) -> QImage:
     return qimg.copy()
 
 
-class PixVisionEngine:
-    """对应 PixVision.dll 的马赛克/高斯模糊滤镜与图像特征拼接算法"""
+class ImageVisionEngine:
+    """马赛克/高斯模糊滤镜与图像特征拼接算法"""
 
     @staticmethod
     def build_mosaic_cache(src_qimg: QImage, block_size: int = 12, mode: str = "pixelate") -> QImage:
         """
-        对应 PixVision.dll!BlurImage
+        生成马赛克或模糊图像缓存
         预先生成整张选区图的像素化马赛克或高斯模糊图层，供马赛克画笔/矩形框实时采样（60FPS 零卡顿）。
         """
         if src_qimg.isNull() or src_qimg.width() <= 0 or src_qimg.height() <= 0:
@@ -173,9 +171,9 @@ class PixVisionEngine:
         return pil_to_qimage(res_pil)
 
 
-class PixOcrEngine:
+class OcrEngine:
     """
-    离线 OCR 文字识别引擎 (对应逆向模块: PixOCR2.dll)
+    离线 OCR 文字识别引擎
     调用 Windows 原生 WinRT Windows.Media.Ocr 引擎，无需联网即可识别中英文截图文本。
     针对小尺寸截图或紧贴边缘的单词截图（如 96×33 px 的 "MPower"），自动执行背景色留白扩边与双三次超分放大。
     """
@@ -206,7 +204,7 @@ class PixOcrEngine:
         if not s:
             return True
         return (
-            s == PixOcrEngine.EMPTY_HINT
+            s == OcrEngine.EMPTY_HINT
             or s.startswith("（未检测到可识别的文字")
             or s.startswith("（离线 OCR 识别异常")
             or s.startswith("（未识别到文字")
@@ -298,13 +296,13 @@ class PixOcrEngine:
         """
         if qimg.isNull() or qimg.width() <= 0 or qimg.height() <= 0:
             return "", []
-        ocr_engine = PixOcrEngine._get_rapid_ocr()
+        ocr_engine = OcrEngine._get_rapid_ocr()
         if ocr_engine is None:
             return "", []
 
         orig_w, orig_h = qimg.width(), qimg.height()
         try:
-            padded_pil, pad, scale = PixOcrEngine.preprocess_for_ocr(qimg)
+            padded_pil, pad, scale = OcrEngine.preprocess_for_ocr(qimg)
             img_np = np.array(padded_pil)
             res, _ = ocr_engine(img_np)
             if not res:
@@ -324,7 +322,7 @@ class PixOcrEngine:
                 box, txt = item[0], str(item[1] or "").strip()
                 if not txt:
                     continue
-                txt = PixOcrEngine.normalize_ocr_symbols(txt)
+                txt = OcrEngine.normalize_ocr_symbols(txt)
                 if not txt:
                     continue
                 xs = [ float(pt[0]) for pt in box ]
@@ -369,7 +367,7 @@ class PixOcrEngine:
                         joined_parts.append("   " + cur_g["text"])
                     else:
                         joined_parts.append(" " + cur_g["text"])
-                line_txt = PixOcrEngine.normalize_ocr_symbols("".join(joined_parts))
+                line_txt = OcrEngine.normalize_ocr_symbols("".join(joined_parts))
                 full_lines.append(line_txt)
                 blocks.append(
                     {
@@ -389,7 +387,7 @@ class PixOcrEngine:
             return ""
 
         # 通道 1: 优先使用进程内高精度 RapidOCR (PP-OCRv4 ONNX)，对代码符号、标点、中英混排识别率最高
-        rapid_txt, _ = PixOcrEngine.recognize_with_layout_rapidocr(qimg)
+        rapid_txt, _ = OcrEngine.recognize_with_layout_rapidocr(qimg)
         if rapid_txt.strip():
             return rapid_txt.strip()
 
@@ -399,7 +397,7 @@ class PixOcrEngine:
         tmp_file.close()
 
         try:
-            padded_pil, _, _ = PixOcrEngine.preprocess_for_ocr(qimg)
+            padded_pil, _, _ = OcrEngine.preprocess_for_ocr(qimg)
             padded_pil.save(tmp_path, "PNG")
             ps_script = f"""
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -460,9 +458,9 @@ $stream.Dispose()
                 timeout=12,
                 creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
             )
-            text = PixOcrEngine.normalize_ocr_symbols((proc.stdout or "").strip())
+            text = OcrEngine.normalize_ocr_symbols((proc.stdout or "").strip())
             if not text:
-                return PixOcrEngine.EMPTY_HINT
+                return OcrEngine.EMPTY_HINT
             return text
         except Exception as e:
             return f"（离线 OCR 识别异常: {e}）"

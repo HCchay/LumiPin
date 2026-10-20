@@ -1,15 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-PixPin 标注图元与渲染引擎
-对应逆向出的标注工具集 (PixPinConfig.json -> Mark.EditItemOrder):
-1. Geometry (矩形 / 椭圆) & HighLight (区域高亮框)
-2. Pencil (画笔) & Marker (荧光记号笔)
-3. Arrow (流线型箭头) / BrokenLine (折线) / Magnifier (局部放大镜标注)
-4. Text (文字输入) & Watermark (全图防伪斜向水印)
-5. Serial (自增序号圆标 1, 2, 3...)
-6. Mosaic (像素马赛克画笔 / 高斯模糊涂抹)
-7. Eraser (橡皮擦)
-支持完整的 Undo / Redo 历史栈与图元拖拽微调。
+LumiPin 标注图元与渲染引擎。
+支持几何图形、画笔、箭头、文字、序号、水印、马赛克与局部放大。
 """
 
 import copy
@@ -212,8 +204,8 @@ class AnnotationRenderer:
                 for it in all_to_draw
             )
             if has_smart_erase:
-                from pro_features import PixSmartEraseEngine
-                mosaic_erase_qimg = PixSmartEraseEngine.build_smart_erase_cache(base_crop_qimg)
+                from pro_features import SmartEraseEngine
+                mosaic_erase_qimg = SmartEraseEngine.build_smart_erase_cache(base_crop_qimg)
 
         # 第一遍：先绘制底层马赛克与水印，保证后续箭头/文字/序号覆盖在马赛克之上
         for item in all_to_draw:
@@ -324,7 +316,7 @@ class AnnotationRenderer:
             painter.drawLine(item.start, item.end)
 
         elif item.tool == "arrow":
-            AnnotationRenderer._draw_pixpin_arrow(painter, item.start, item.end, qcolor, item.width, item.text)
+            AnnotationRenderer._draw_tapered_arrow(painter, item.start, item.end, qcolor, item.width, item.text)
 
         elif item.tool == "magnifier":
             AnnotationRenderer._draw_magnifier_lens(painter, item, base_crop_qimg, qcolor)
@@ -354,7 +346,7 @@ class AnnotationRenderer:
             AnnotationRenderer._draw_watermark(
                 painter,
                 QRectF(0, 0, base_crop_qimg.width(), base_crop_qimg.height()),
-                item.text or "PixPin 保密水印",
+                item.text or "LumiPin 保密水印",
                 qcolor,
                 item.font_size,
             )
@@ -394,7 +386,7 @@ class AnnotationRenderer:
             painter.restore()
 
     @staticmethod
-    def _draw_pixpin_arrow(
+    def _draw_tapered_arrow(
         painter: QPainter,
         start: QPointF,
         end: QPointF,
@@ -402,7 +394,7 @@ class AnnotationRenderer:
         width: int,
         comment_text: str = "",
     ) -> None:
-        """绘制 PixPin 标志性的流线锥形箭头（尾部纤细，向箭头前端平滑加粗）+ Pro 双击箭头标注文字胶囊"""
+        """绘制流线锥形箭头（尾部纤细，向箭头前端平滑加粗）+ Pro 双击箭头标注文字胶囊"""
         dx = end.x() - start.x()
         dy = end.y() - start.y()
         length = math.hypot(dx, dy)
@@ -463,7 +455,7 @@ class AnnotationRenderer:
 
     @staticmethod
     def _draw_serial_badge(painter: QPainter, item: AnnotationItem, color: QColor) -> None:
-        """绘制 PixPin 序号标记 (带投影圆章 + 居中粗体数字 + 可选指示小箭头)"""
+        """绘制序号标记 (带投影圆章 + 居中粗体数字 + 可选指示小箭头)"""
         r = max(13.0, 9.0 + item.width * 1.2)
         center = item.start
         painter.save()
@@ -471,7 +463,7 @@ class AnnotationRenderer:
         # 如果拖拽了距离，先画从圆章指向 end 的引线箭头
         dist = math.hypot(item.end.x() - center.x(), item.end.y() - center.y())
         if dist > r + 8.0:
-            AnnotationRenderer._draw_pixpin_arrow(painter, center, item.end, color, max(3, item.width))
+            AnnotationRenderer._draw_tapered_arrow(painter, center, item.end, color, max(3, item.width))
 
         # 底部投影
         painter.setPen(Qt.NoPen)

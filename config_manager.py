@@ -1,19 +1,22 @@
 # -*- coding: utf-8 -*-
 """
-PixPin 配置与历史记录管理器 (对应逆向模块: PixConfiguration.dll & PixPinConfig.json)
-完全兼容原版 PixPinConfig.json 的键值结构与默认参数。
+LumiPin 配置与历史记录管理。
+配置使用 LumiPinConfig.json，旧版数据由迁移模块兼容读取。
 """
 
 import json
 import os
-import time
 from pathlib import Path
 from typing import Any, Dict, List
+from history_store import HistoryStore
+from legacy_import import config_source, migrate_brand_defaults
+import tempfile
+from contextlib import suppress
 
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "System": {
-        "Version": "2.5.0.0-REA-Clone",
+        "Version": "2.5.0.0",
         "Language": "zh_CN",
         "ShowTrayIcon": True,
         "ShowFloatingDock": True,
@@ -29,7 +32,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "TogglePinThrough": "Ctrl+Shift+M",
     },
     "Mark": {
-        # 与原版 PixPinConfig.json 完全一致的工具栏分组与顺序
+        # 工具栏分组与顺序
         "EditItemOrder": [
             ["Geometry", "HighLight"],
             ["Pencil", "Marker"],
@@ -41,7 +44,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         ],
         "DefaultColor": "#d84a2f",
         "PaletteColors": [
-            "#d84a2f",  # PixPin 经典朱红
+            "#d84a2f",  # 朱红
             "#f5a623",  # 琥珀橙
             "#f8e71c",  # 明黄
             "#52c41a",  # 翠绿
@@ -125,7 +128,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
 
 class ConfigManager:
-    """管理 PixPin 克隆版的 JSON 配置文件与历史截图记录 (_ScreenshotRecord)"""
+    """管理 LumiPin 配置与历史截图记录"""
 
     def __init__(self, base_dir: str | None = None):
         if base_dir is None:
@@ -133,33 +136,49 @@ class ConfigManager:
         self.base_dir = Path(base_dir)
         self.config_dir = self.base_dir / "Config"
         self.history_dir = self.base_dir / "History" / "_ScreenshotRecord"
-        self.config_path = self.config_dir / "PixPinConfig.json"
+        self.config_path = self.config_dir / "LumiPinConfig.json"
 
         self.config_dir.mkdir(parents=True, exist_ok=True)
         self.history_dir.mkdir(parents=True, exist_ok=True)
+
+        self.history_store = HistoryStore(self.history_dir)
 
         self.data: Dict[str, Any] = json.loads(json.dumps(DEFAULT_CONFIG))
         self.load()
 
     def load(self) -> None:
         """加载配置文件并合并默认值"""
-        if self.config_path.exists():
+        source = config_source(self.config_dir, self.config_path)
+        if source.exists():
             try:
-                with open(self.config_path, "r", encoding="utf-8") as f:
+                with open(source, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
+                if not isinstance(loaded, dict):
+                    raise ValueError("配置根节点需要是对象")
+                migrate_brand_defaults(loaded)
                 self._deep_Merge(self.data, loaded)
+                if source != self.config_path:
+                    self.save()
             except Exception as e:
                 print(f"[ConfigManager] 读取配置失败，使用默认配置: {e}")
         else:
             self.save()
 
     def save(self) -> None:
-        """持久化保存配置到 PixPinConfig.json"""
+        """原子保存到 LumiPinConfig.json，失败时保留上次配置。"""
+        temporary = None
         try:
-            with open(self.config_path, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.config_dir,
+                                             prefix="LumiPinConfig-", suffix=".tmp", delete=False) as f:
+                temporary = f.name
                 json.dump(self.data, f, ensure_ascii=False, indent=4)
+            os.replace(temporary, self.config_path)
         except Exception as e:
             print(f"[ConfigManager] 保存配置失败: {e}")
+        finally:
+            if temporary and os.path.exists(temporary):
+                with suppress(OSError):
+                    os.unlink(temporary)
 
     def get(self, key_path: str, default: Any = None) -> Any:
         """支持点分路径读取，例如 'Mark.DefaultColor'"""
@@ -185,58 +204,13 @@ class ConfigManager:
             self.save()
 
     def save_history_record(self, qimage, rect_tuple: tuple) -> str:
-        """保存截图记录到 History/_ScreenshotRecord 目录"""
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        ms = int((time.time() % 1) * 1000)
-        filename = f"LumiPin_{timestamp}_{ms:03d}.png"
-        filepath = self.history_dir / filename
-        qimage.save(str(filepath), "PNG", 100)
-
-        # 同时写入元数据索引
-        meta_path = self.history_dir / f"LumiPin_{timestamp}_{ms:03d}.his.json"
-        meta = {
-            "timestamp": time.time(),
-            "datetime": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "image_path": str(filepath),
-            "rect": list(rect_tuple),
-            "width": qimage.width(),
-            "height": qimage.height(),
-        }
-        try:
-            with open(meta_path, "w", encoding="utf-8") as f:
-                json.dump(meta, f, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
-
-        self._cleanup_old_history()
-        return str(filepath)
+        return self.history_store.save(qimage, rect_tuple, self.get("Pin.MaxHistoryCount", 25))
 
     def list_history_records(self) -> List[Dict[str, Any]]:
-        """获取最近的历史截图记录列表（按时间倒序）"""
-        records: List[Dict[str, Any]] = []
-        for meta_file in sorted(self.history_dir.glob("*.his.json"), reverse=True):
-            try:
-                with open(meta_file, "r", encoding="utf-8") as f:
-                    meta = json.load(f)
-                if os.path.exists(meta.get("image_path", "")):
-                    records.append(meta)
-            except Exception:
-                continue
-        return records
+        return self.history_store.records()
 
     def _cleanup_old_history(self) -> None:
-        max_count = int(self.get("Pin.MaxHistoryCount", 25))
-        metas = sorted(self.history_dir.glob("*.his.json"), reverse=True)
-        for old_meta in metas[max_count:]:
-            try:
-                with open(old_meta, "r", encoding="utf-8") as f:
-                    meta = json.load(f)
-                img_path = Path(meta.get("image_path", ""))
-                if img_path.exists():
-                    img_path.unlink()
-                old_meta.unlink()
-            except Exception:
-                pass
+        self.history_store.cleanup(self.get("Pin.MaxHistoryCount", 25))
 
     @staticmethod
     def _deep_Merge(target: dict, source: dict) -> None:

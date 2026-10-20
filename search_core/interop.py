@@ -1,0 +1,1274 @@
+# -*- coding: utf-8 -*-
+"""
+LumiPin Windows Shell 与文件管理器集成。
+提供资源管理器定位、窗口上下文、系统文件对话框联动和全局键盘钩子。
+"""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import os
+import subprocess
+import threading
+import time
+import urllib.parse
+import webbrowser
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+
+# ============================================================================
+# Win32 / Shell32 / Ole32 / OleAut32 / DwmApi Native CTypes 声明
+# (Windows API 与 COM 声明)
+# ============================================================================
+
+# 独立函数声明对象，避免与 LumiPin 的 win_utils 修改同一缓存函数的 argtypes。
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+ole32 = ctypes.WinDLL("ole32")
+oleaut32 = ctypes.WinDLL("oleaut32")
+dwmapi = ctypes.WinDLL("dwmapi")
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN = 0x0100
+WM_SYSKEYDOWN = 0x0104
+WM_KEYUP = 0x0101
+WM_SYSKEYUP = 0x0105
+WM_COMMAND = 0x0111
+WM_SETTEXT = 0x000C
+WM_GETTEXT = 0x000D
+WM_GETTEXTLENGTH = 0x000E
+
+# SHBrowseForFolder 旧版选择文件夹对话框消息 (BFFM_SETSELECTIONW = WM_USER + 103 = 0x0467)
+BFFM_SETSELECTIONW = 0x0467
+
+VK_CONTROL = 0x11
+VK_LCONTROL = 0xA2
+VK_RCONTROL = 0xA3
+VK_SHIFT = 0x10
+VK_LSHIFT = 0xA0
+VK_RSHIFT = 0xA1
+VK_MENU = 0x12
+VK_LMENU = 0xA4
+VK_RMENU = 0xA5
+VK_LWIN = 0x5B
+VK_RWIN = 0x5C
+VK_RETURN = 0x0D
+VK_G = 0x47
+
+SW_RESTORE = 9
+SW_SHOW = 5
+
+# DWM 窗口圆角与深色模式属性 (Windows 11 / 10 DwmSetWindowAttribute)
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+DWMWA_WINDOW_CORNER_PREFERENCE = 33
+DWMWCP_ROUND = 2
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wintypes.DWORD),
+        ("scanCode", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+    ]
+
+
+LowLevelKeyboardProc = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
+)
+
+user32.SetWindowsHookExW.argtypes = [
+    ctypes.c_int,
+    LowLevelKeyboardProc,
+    wintypes.HINSTANCE,
+    wintypes.DWORD,
+]
+user32.SetWindowsHookExW.restype = wintypes.HHOOK
+user32.CallNextHookEx.argtypes = [
+    wintypes.HHOOK,
+    ctypes.c_int,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+]
+user32.CallNextHookEx.restype = ctypes.c_ssize_t
+user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+
+user32.SendMessageW.argtypes = [
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+]
+user32.SendMessageW.restype = ctypes.c_ssize_t
+user32.PostMessageW.argtypes = [
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+]
+user32.PostMessageW.restype = wintypes.BOOL
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+user32.GetDlgCtrlID.argtypes = [wintypes.HWND]
+user32.GetDlgCtrlID.restype = ctypes.c_int
+user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetDlgItem.restype = wintypes.HWND
+
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+# Shell32 PIDL 导出声明
+shell32.ILCreateFromPathW.argtypes = [wintypes.LPCWSTR]
+shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+shell32.ILFree.argtypes = [ctypes.c_void_p]
+shell32.ILFree.restype = None
+shell32.SHOpenFolderAndSelectItems.argtypes = [
+    ctypes.c_void_p,
+    wintypes.UINT,
+    ctypes.POINTER(ctypes.c_void_p),
+    wintypes.DWORD,
+]
+shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+
+
+# ============================================================================
+# 原生 COM IDispatch (IShellWindows) 零依赖封装
+# 解决 Windows 11 多标签页 Explorer (DesktopWindowXamlSource) 无法通过旧版 ToolbarWindow32 读取路径的问题
+# ============================================================================
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+    def __init__(self, l: int, w1: int, w2: int, *b: int) -> None:
+        super().__init__(l, w1, w2, (ctypes.c_ubyte * 8)(*b))
+
+
+CLSID_ShellWindows = GUID(
+    0x9BA05972, 0xF6A8, 0x11CF, 0xA4, 0x42, 0x00, 0xA0, 0xC9, 0x0A, 0x8F, 0x39
+)
+IID_IDispatch = GUID(
+    0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+)
+IID_NULL = GUID(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+DISPATCH_METHOD = 1
+DISPATCH_PROPERTYGET = 2
+VT_I4 = 3
+VT_BSTR = 8
+VT_DISPATCH = 9
+VT_I8 = 20
+VT_UI4 = 19
+VT_UI8 = 21
+VT_INT = 22
+VT_UINT = 23
+
+
+class VARIANT(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [
+            ("lVal", ctypes.c_long),
+            ("llVal", ctypes.c_longlong),
+            ("bstrVal", ctypes.c_wchar_p),
+            ("pdispVal", ctypes.c_void_p),
+        ]
+
+    _fields_ = [
+        ("vt", wintypes.WORD),
+        ("wReserved1", wintypes.WORD),
+        ("wReserved2", wintypes.WORD),
+        ("wReserved3", wintypes.WORD),
+        ("u", _U),
+    ]
+
+
+class DISPPARAMS(ctypes.Structure):
+    _fields_ = [
+        ("rgvarg", ctypes.POINTER(VARIANT)),
+        ("rgdispidNamedArgs", ctypes.POINTER(ctypes.c_long)),
+        ("cArgs", wintypes.UINT),
+        ("cNamedArgs", wintypes.UINT),
+    ]
+
+
+def _com_vtable_func(ptr: int, index: int, restype, *argtypes):
+    vtable = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value
+    func_ptr = ctypes.cast(
+        vtable + index * ctypes.sizeof(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ).contents.value
+    prototype = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)
+    return prototype(func_ptr)
+
+
+def _com_release(ptr: Optional[int]) -> None:
+    if ptr:
+        try:
+            fn = _com_vtable_func(ptr, 2, wintypes.ULONG)
+            fn(ptr)
+        except Exception:
+            pass
+
+
+def _disp_invoke(
+    pdisp: int,
+    name: str,
+    flags: int = DISPATCH_PROPERTYGET | DISPATCH_METHOD,
+    *args: int,
+):
+    get_ids = _com_vtable_func(
+        pdisp,
+        5,
+        ctypes.c_long,
+        ctypes.POINTER(GUID),
+        ctypes.POINTER(wintypes.LPWSTR),
+        wintypes.UINT,
+        wintypes.LCID,
+        ctypes.POINTER(ctypes.c_long),
+    )
+    name_ptr = wintypes.LPWSTR(name)
+    dispid = ctypes.c_long(0)
+    hr = get_ids(
+        pdisp,
+        ctypes.byref(IID_NULL),
+        ctypes.byref(name_ptr),
+        1,
+        0,
+        ctypes.byref(dispid),
+    )
+    if hr < 0:
+        return None
+
+    c_args = len(args)
+    if c_args > 0:
+        var_args = (VARIANT * c_args)()
+        for idx, val in enumerate(reversed(args)):
+            var_args[idx].vt = VT_I4
+            var_args[idx].u.lVal = int(val)
+        dp = DISPPARAMS(var_args, None, c_args, 0)
+    else:
+        dp = DISPPARAMS(None, None, 0, 0)
+
+    res = VARIANT()
+    oleaut32.VariantInit(ctypes.byref(res))
+
+    invoke_fn = _com_vtable_func(
+        pdisp,
+        6,
+        ctypes.c_long,
+        ctypes.c_long,
+        ctypes.POINTER(GUID),
+        wintypes.LCID,
+        wintypes.WORD,
+        ctypes.POINTER(DISPPARAMS),
+        ctypes.POINTER(VARIANT),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    )
+    hr = invoke_fn(
+        pdisp,
+        dispid.value,
+        ctypes.byref(IID_NULL),
+        0,
+        flags,
+        ctypes.byref(dp),
+        ctypes.byref(res),
+        None,
+        None,
+    )
+    if hr < 0:
+        return None
+
+    if res.vt in (VT_I4, VT_UI4, VT_INT, VT_UINT):
+        return int(res.u.lVal)
+    if res.vt in (VT_I8, VT_UI8):
+        return int(res.u.llVal)
+    if res.vt == VT_BSTR:
+        s = res.u.bstrVal or ""
+        oleaut32.VariantClear(ctypes.byref(res))
+        return s
+    if res.vt == VT_DISPATCH:
+        return res.u.pdispVal
+    oleaut32.VariantClear(ctypes.byref(res))
+    return None
+
+
+# ============================================================================
+# 1. Shell Interop: 精准打开所在文件夹并高亮选中目标文件 (SHOpenFolderAndSelectItems)
+# ============================================================================
+
+class ShellInterop:
+    """
+    资源管理器定位与 Shell 操作
+    """
+
+    @staticmethod
+    def attach_to_default_desktop() -> bool:
+        """
+        确保当前线程绑定到用户真实的交互式桌面 (WinSta0\\Default)。
+        必须在创建任何窗口或调用 GetForegroundWindow / EnumWindows / SetWindowsHookExW 之前调用，
+        防止从沙盒终端启动时进程落入隔离虚拟桌面导致无法监测或显示在用户桌面上。
+        """
+        try:
+            h_desk = user32.OpenDesktopW("Default", 0, False, 0x01FF)
+            if h_desk:
+                ok = bool(user32.SetThreadDesktop(h_desk))
+                return ok
+        except Exception:
+            pass
+        return False
+
+    @staticmethod
+    def force_foreground_window(hwnd: int) -> None:
+        """
+        使用 AttachThreadInput 突破 Windows 前台激活锁，
+        使双击 Ctrl 呼出的悬浮搜索框立即获得系统键盘焦点。
+        """
+        if not hwnd:
+            return
+        try:
+            fg_hwnd = user32.GetForegroundWindow()
+            fg_tid = (
+                user32.GetWindowThreadProcessId(wintypes.HWND(fg_hwnd), None)
+                if fg_hwnd
+                else 0
+            )
+            cur_tid = kernel32.GetCurrentThreadId()
+            attached = False
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+            user32.ShowWindow(wintypes.HWND(hwnd), SW_SHOW)
+            user32.BringWindowToTop(wintypes.HWND(hwnd))
+            user32.SetForegroundWindow(wintypes.HWND(hwnd))
+            if attached:
+                user32.AttachThreadInput(fg_tid, cur_tid, False)
+        except Exception:
+            pass
+
+    @staticmethod
+    def is_mouse_clicked_outside(x: int, y: int, w: int, h: int) -> bool:
+        """
+        检测鼠标左键/右键/中键是否在指定屏幕矩形区域 (x, y, w, h) 之外按下。
+        即便悬浮窗为 overrideredirect 无边框且尚未被用户点击激活，点击外部任意位置也能可靠感知并自动收起。
+        """
+        try:
+            lmb = bool(user32.GetAsyncKeyState(0x01) & 0x8000)
+            rmb = bool(user32.GetAsyncKeyState(0x02) & 0x8000)
+            mmb = bool(user32.GetAsyncKeyState(0x04) & 0x8000)
+            if not (lmb or rmb or mmb):
+                return False
+            pt = wintypes.POINT()
+            if not user32.GetCursorPos(ctypes.byref(pt)):
+                return False
+            inside = (x <= pt.x <= x + w) and (y <= pt.y <= y + h)
+            return not inside
+        except Exception:
+            return False
+
+    @staticmethod
+    def apply_dwm_modern_frame(hwnd: int) -> None:
+        """
+        调用 dwmapi.dll!DwmSetWindowAttribute 启用沉浸式深色边框与原生圆角阴影
+        """
+        if not hwnd:
+            return
+        try:
+            dark_mode = ctypes.c_int(1)
+            dwmapi.DwmSetWindowAttribute(
+                wintypes.HWND(hwnd),
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                ctypes.byref(dark_mode),
+                ctypes.sizeof(dark_mode),
+            )
+            corner_pref = ctypes.c_int(DWMWCP_ROUND)
+            dwmapi.DwmSetWindowAttribute(
+                wintypes.HWND(hwnd),
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                ctypes.byref(corner_pref),
+                ctypes.sizeof(corner_pref),
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def open_folder_and_select_item(target_path: str) -> bool:
+        """
+        定位并选中文件：
+        通过 ILCreateFromPathW + SHOpenFolderAndSelectItems 在已有或新开的 Explorer 窗口中精准高亮文件。
+        """
+        norm_path = os.path.abspath(target_path)
+        if not os.path.exists(norm_path):
+            return False
+
+        ole32.CoInitialize(None)
+        pidl = shell32.ILCreateFromPathW(norm_path)
+        if not pidl:
+            try:
+                subprocess.Popen(["explorer.exe", f"/select,{norm_path}"])
+                return True
+            except Exception:
+                return False
+
+        try:
+            hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+            if hr != 0:
+                subprocess.Popen(["explorer.exe", f"/select,{norm_path}"])
+            return True
+        finally:
+            shell32.ILFree(pidl)
+
+    @staticmethod
+    def execute_item(path: str, action_type: str = "open_path") -> bool:
+        """执行打开文件、打开网页或启动系统命令"""
+        try:
+            if action_type == "open_url":
+                webbrowser.open(path)
+                return True
+            if action_type == "run_cmd":
+                subprocess.Popen(path, shell=True)
+                return True
+            if os.path.exists(path):
+                os.startfile(path)
+                return True
+            subprocess.Popen(path, shell=True)
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def open_terminal_at(target_path: str) -> bool:
+        """在目标目录（或文件所在目录）打开终端"""
+        folder = target_path if os.path.isdir(target_path) else os.path.dirname(target_path)
+        if not folder or not os.path.exists(folder):
+            folder = os.path.expanduser("~")
+        try:
+            subprocess.Popen(
+                ["powershell.exe", "-NoExit", "-Command", f"Set-Location -LiteralPath '{folder}'"],
+                cwd=folder,
+                creationflags=subprocess.CREATE_NEW_CONSOLE,
+            )
+            return True
+        except Exception:
+            return False
+
+
+# ============================================================================
+# 2. FileAppPlugin 架构: Explorer 实时目录读取与系统文件对话框 (#32770) 自动跟随与跳转
+# ============================================================================
+
+@dataclass
+class ForegroundWindowContext:
+    """
+    前台窗口上下文
+    记录呼出搜索窗口前的活动窗口上下文，用于判断当前是否处于文件对话框 (#32770) 或 Explorer 中
+    """
+    hwnd: int
+    class_name: str
+    title: str
+    is_file_dialog: bool
+    is_explorer: bool
+
+
+class FileAppPluginHost:
+    """
+    文件管理器与系统对话框集成：
+    - IGetFolder: 通过原生 COM IShellWindows 实时枚举当前打开的 Windows Explorer 窗口及其所有标签页的真实文件夹路径（支持 Win10/Win11）
+    - IOpenFolder: 支持现代 Common Item Dialog (Open/Save/Select Folder) 与传统 SHBrowseForFolder 对话框的一键无损跳转
+    """
+
+    # 记录最近激活过的 Explorer 文件夹路径，确保用户在 Explorer 切换到某个目录后，打开对话框时优先跳转到刚刚看过的那个目录
+    _last_active_explorer_hwnd: int = 0
+    _last_active_explorer_folder: Optional[str] = None
+    _last_active_explorer_title: Optional[str] = None
+
+    @staticmethod
+    def get_window_class(hwnd: int) -> str:
+        if not hwnd:
+            return ""
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(wintypes.HWND(hwnd), buf, 256)
+        return buf.value
+
+    @staticmethod
+    def get_window_title(hwnd: int) -> str:
+        if not hwnd:
+            return ""
+        length = user32.GetWindowTextLengthW(wintypes.HWND(hwnd))
+        if length <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(length + 2)
+        user32.GetWindowTextW(wintypes.HWND(hwnd), buf, length + 1)
+        return buf.value
+
+    @staticmethod
+    def get_window_rect(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
+        if not hwnd or not user32.IsWindow(wintypes.HWND(hwnd)):
+            return None
+        rc = RECT()
+        if user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rc)):
+            return (rc.left, rc.top, rc.right, rc.bottom)
+        return None
+
+    @classmethod
+    def capture_foreground_context(
+        cls, ignore_hwnds: Optional[set] = None
+    ) -> ForegroundWindowContext:
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        if ignore_hwnds and hwnd in ignore_hwnds:
+            return ForegroundWindowContext(0, "", "", False, False)
+
+        cls_name = cls.get_window_class(hwnd)
+        title = cls.get_window_title(hwnd)
+        is_explorer = cls_name in ("CabinetWClass", "ExploreWClass")
+        is_dialog = cls._check_is_file_dialog(hwnd, cls_name)
+        return ForegroundWindowContext(
+            hwnd=hwnd,
+            class_name=cls_name,
+            title=title,
+            is_file_dialog=is_dialog,
+            is_explorer=is_explorer,
+        )
+
+    @classmethod
+    def _check_is_file_dialog(cls, hwnd: int, cls_name: str) -> bool:
+        """
+        检测窗口是否为 Windows 标准打开/另存为/选择文件夹对话框 (#32770):
+        支持：
+        1. 现代 IFileDialog / IFileOpenDialog / IFileSaveDialog / PickFolders (含 DUIViewWndClassName / SHELLDLL_DefView + Edit)
+        2. 传统 SHBrowseForFolder 选择文件夹对话框 (含 SHBrowseForFolder ShellNameSpace Control / SysTreeView32 id=100)
+        """
+        if cls_name != "#32770":
+            return False
+
+        markers = {
+            "shell_view": False,
+            "edit": False,
+            "browse_for_folder": False,
+        }
+
+        def _enum_child(child_hwnd: int, _: int) -> bool:
+            c_cls = cls.get_window_class(child_hwnd)
+            if c_cls in ("DUIViewWndClassName", "SHELLDLL_DefView", "ToolbarWindow32"):
+                markers["shell_view"] = True
+            elif c_cls == "Edit":
+                markers["edit"] = True
+            elif c_cls == "SHBrowseForFolder ShellNameSpace Control":
+                markers["browse_for_folder"] = True
+            return True
+
+        cb = WNDENUMPROC(_enum_child)
+        user32.EnumChildWindows(wintypes.HWND(hwnd), cb, 0)
+        return (markers["shell_view"] and markers["edit"]) or markers["browse_for_folder"]
+
+    @classmethod
+    def query_opened_explorer_folders(
+        cls, preferred_explorer_hwnd: int = 0
+    ) -> List[Tuple[str, str]]:
+        """
+        查询已打开的资源管理器目录：
+        1. 通过原生 COM `CLSID_ShellWindows` (`IShellWindows`) 直接向 Explorer 读取所有已打开窗口/标签页的 `HWND` 与 `Document.Folder.Self.Path`（耗时 <15ms，完美兼容 Windows 11 多标签页资源管理器与包含中文字符的目录）。
+        2. 精准匹配 `preferred_explorer_hwnd` 或 Z-Order 最顶层的 Explorer 窗口及其当前激活标签页（通过比对窗口标题 / `ShellTabWindowClass` 标题），保证排在第一位的永远是用户当前正在看或刚刚点击过的那个文件夹！
+        """
+        if preferred_explorer_hwnd:
+            cls._last_active_explorer_hwnd = preferred_explorer_hwnd
+
+        # 收集当前桌面上所有可见 Explorer 窗口的 Z-order 顺序 (索引越小越靠前) 与窗口标题
+        explorer_z_order: Dict[int, int] = {}
+        explorer_win_titles: Dict[int, str] = {}
+
+        def _enum_explorers(hwnd: int, _: int) -> bool:
+            if user32.IsWindowVisible(wintypes.HWND(hwnd)):
+                if cls.get_window_class(hwnd) in ("CabinetWClass", "ExploreWClass"):
+                    idx = len(explorer_z_order)
+                    explorer_z_order[hwnd] = idx
+                    explorer_win_titles[hwnd] = cls.get_window_title(hwnd)
+            return True
+
+        cb_exp = WNDENUMPROC(_enum_explorers)
+        user32.EnumWindows(cb_exp, 0)
+
+        top_z_hwnd = next(iter(explorer_z_order.keys()), 0)
+        active_exp_hwnd = (
+            cls._last_active_explorer_hwnd
+            if cls._last_active_explorer_hwnd in explorer_z_order
+            else top_z_hwnd
+        )
+
+        # (tab_hwnd, tab_title, norm_path)
+        raw_tabs: List[Tuple[int, str, str]] = []
+
+        # 原生 COM IShellWindows 接口直接读取
+        ole32.CoInitialize(None)
+        p_shell_windows = ctypes.c_void_p()
+        hr = ole32.CoCreateInstance(
+            ctypes.byref(CLSID_ShellWindows),
+            None,
+            1 | 4,  # CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER
+            ctypes.byref(IID_IDispatch),
+            ctypes.byref(p_shell_windows),
+        )
+        if hr >= 0 and p_shell_windows.value:
+            try:
+                count = (
+                    _disp_invoke(p_shell_windows.value, "Count", DISPATCH_PROPERTYGET)
+                    or 0
+                )
+                for i in range(count):
+                    item = _disp_invoke(
+                        p_shell_windows.value,
+                        "Item",
+                        DISPATCH_METHOD | DISPATCH_PROPERTYGET,
+                        i,
+                    )
+                    if not item:
+                        continue
+                    try:
+                        tab_hwnd = int(
+                            _disp_invoke(item, "HWND", DISPATCH_PROPERTYGET) or 0
+                        )
+                        loc_name = (
+                            _disp_invoke(item, "LocationName", DISPATCH_PROPERTYGET)
+                            or ""
+                        )
+                        loc_url = (
+                            _disp_invoke(item, "LocationURL", DISPATCH_PROPERTYGET)
+                            or ""
+                        )
+                        folder_path = ""
+
+                        # 优先从 Document.Folder.Self.Path 获取真实文件系统路径
+                        doc = _disp_invoke(item, "Document", DISPATCH_PROPERTYGET)
+                        if doc:
+                            try:
+                                folder = _disp_invoke(
+                                    doc, "Folder", DISPATCH_PROPERTYGET
+                                )
+                                if folder:
+                                    try:
+                                        self_item = _disp_invoke(
+                                            folder, "Self", DISPATCH_PROPERTYGET
+                                        )
+                                        if self_item:
+                                            try:
+                                                folder_path = (
+                                                    _disp_invoke(
+                                                        self_item,
+                                                        "Path",
+                                                        DISPATCH_PROPERTYGET,
+                                                    )
+                                                    or ""
+                                                )
+                                            finally:
+                                                _com_release(self_item)
+                                    finally:
+                                        _com_release(folder)
+                            finally:
+                                _com_release(doc)
+
+                        # 若 LocationURL 是 file:/// 协议，也可解码作为兜底
+                        if not folder_path and loc_url.lower().startswith("file:///"):
+                            raw_p = urllib.parse.unquote(loc_url[8:]).replace("/", "\\")
+                            if os.path.isdir(raw_p):
+                                folder_path = raw_p
+
+                        if folder_path and os.path.isdir(folder_path):
+                            norm = os.path.normpath(folder_path)
+                            title = loc_name or os.path.basename(norm) or norm
+                            raw_tabs.append((tab_hwnd, title, norm))
+                    finally:
+                        _com_release(item)
+            finally:
+                _com_release(p_shell_windows.value)
+
+        def _is_active_tab_of_window(tab_hwnd: int, tab_title: str, tab_path: str) -> bool:
+            win_title = explorer_win_titles.get(tab_hwnd, "")
+            if not win_title:
+                return False
+            if tab_title and (
+                win_title.startswith(tab_title) or tab_title in win_title
+            ):
+                return True
+            base = os.path.basename(tab_path)
+            if base and (win_title.startswith(base) or base in win_title):
+                return True
+            return False
+
+        # 排序规则：
+        # 0: 用户最后激活的 Explorer 窗口 (active_exp_hwnd) 的当前激活标签页
+        # 1: Z-Order 最顶层 Explorer 窗口 (top_z_hwnd) 的当前激活标签页
+        # 2: active_exp_hwnd 的其他标签页
+        # 3: 其他 Explorer 窗口的激活标签页（按 Z-Order 排序）
+        # 4: 其余后台标签页
+        def _tab_rank(entry: Tuple[int, str, str]) -> Tuple[int, int]:
+            t_hwnd, t_title, t_path = entry
+            z_idx = explorer_z_order.get(t_hwnd, 999)
+            is_act_tab = _is_active_tab_of_window(t_hwnd, t_title, t_path)
+            if t_hwnd == active_exp_hwnd and is_act_tab:
+                return (0, z_idx)
+            if t_hwnd == top_z_hwnd and is_act_tab:
+                return (1, z_idx)
+            if t_hwnd == active_exp_hwnd:
+                return (2, z_idx)
+            if is_act_tab:
+                return (3, z_idx)
+            return (4, z_idx)
+
+        raw_tabs.sort(key=_tab_rank)
+
+        results: List[Tuple[str, str]] = []
+        seen_paths = set()
+        for _, title, norm in raw_tabs:
+            key = norm.lower()
+            if key not in seen_paths:
+                seen_paths.add(key)
+                results.append((title, norm))
+
+        if results:
+            cls._last_active_explorer_folder = results[0][1]
+            cls._last_active_explorer_title = results[0][0]
+
+        return results
+
+    @classmethod
+    def get_dialog_current_folder(cls, dialog_hwnd: int) -> str:
+        """读取文件对话框当前所在的地址栏目录文本（用于判断是否已经跳转成功）"""
+        if not dialog_hwnd or not user32.IsWindow(wintypes.HWND(dialog_hwnd)):
+            return ""
+        found_addr: List[str] = []
+
+        def _enum_c(ch: int, _: int) -> bool:
+            if (
+                cls.get_window_class(ch) == "ToolbarWindow32"
+                and user32.GetDlgCtrlID(wintypes.HWND(ch)) == 1001
+            ):
+                txt = cls.get_window_title(ch)
+                for prefix in ("地址: ", "Address: "):
+                    if txt.startswith(prefix):
+                        found_addr.append(txt[len(prefix) :].strip())
+                        return False
+                if txt:
+                    found_addr.append(txt.strip())
+                    return False
+            return True
+
+        cb = WNDENUMPROC(_enum_c)
+        user32.EnumChildWindows(wintypes.HWND(dialog_hwnd), cb, 0)
+        return found_addr[0] if found_addr else ""
+
+    @classmethod
+    def is_dialog_ready(cls, dialog_hwnd: int) -> bool:
+        """
+        判断对话框是否已完成自身的初始导航（可安全跳转）：
+        - 窗口可见；
+        - 现代对话框：地址栏 ToolbarWindow32(id=1001) 已有文本（说明默认目录已加载完毕）；
+        - 传统 SHBrowseForFolder：树控件存在即可。
+        若在对话框初始导航尚未结束时发起跳转，会被它自己的默认目录导航覆盖，表现为“偶尔不生效”。
+        """
+        if not dialog_hwnd or not user32.IsWindow(wintypes.HWND(dialog_hwnd)):
+            return False
+        if not user32.IsWindowVisible(wintypes.HWND(dialog_hwnd)):
+            return False
+        if cls.get_dialog_current_folder(dialog_hwnd):
+            return True
+        legacy = [False]
+
+        def _enum_c(ch: int, _: int) -> bool:
+            if cls.get_window_class(ch) == "SHBrowseForFolder ShellNameSpace Control":
+                legacy[0] = True
+                return False
+            return True
+
+        cb = WNDENUMPROC(_enum_c)
+        user32.EnumChildWindows(wintypes.HWND(dialog_hwnd), cb, 0)
+        return legacy[0]
+
+    @staticmethod
+    def get_shell_display_name(path: str) -> str:
+        """获取目录在资源管理器中的本地化显示名（如 Downloads -> 下载），用于比对地址栏文本"""
+        class SHFILEINFOW(ctypes.Structure):
+            _fields_ = [
+                ("hIcon", wintypes.HICON),
+                ("iIcon", ctypes.c_int),
+                ("dwAttributes", wintypes.DWORD),
+                ("szDisplayName", wintypes.WCHAR * 260),
+                ("szTypeName", wintypes.WCHAR * 80),
+            ]
+
+        info = SHFILEINFOW()
+        try:
+            ok = shell32.SHGetFileInfoW(
+                wintypes.LPCWSTR(path), 0, ctypes.byref(info), ctypes.sizeof(info), 0x200
+            )  # SHGFI_DISPLAYNAME
+            return info.szDisplayName if ok else ""
+        except Exception:
+            return ""
+
+    @classmethod
+    def dialog_folder_matches(cls, current_text: str, target_dir: str) -> bool:
+        """判断对话框地址栏显示的目录是否就是目标目录（兼容完整路径与“下载/桌面”等本地化显示名）"""
+        if not current_text or not target_dir:
+            return False
+        cur = current_text.strip().rstrip("\\").lower()
+        tgt = os.path.normpath(target_dir).rstrip("\\").lower()
+        if cur == tgt:
+            return True
+        if "\\" not in cur:
+            disp = cls.get_shell_display_name(target_dir).lower()
+            if cur in (disp, os.path.basename(tgt)):
+                return True
+        return False
+
+    @classmethod
+    def jump_file_dialog_to_path(cls, dialog_hwnd: int, target_path: str) -> bool:
+        """
+        【File Dialog 文件夹自动跟随 / Quick Switch】:
+        支持三种常见的 Windows 文件/文件夹选择对话框：
+        1. 标准打开/另存为对话框 (IFileOpenDialog / IFileSaveDialog, 包含 ComboBoxEx32/ComboBox 下的 Edit id=1148)
+        2. 现代“选择文件夹”对话框 (IFileOpenDialog + FOS_PICKFOLDERS, 包含直接挂在 #32770 下的可见 Edit id=1152，且内部还有隐藏的 Edit id=41477)
+        3. 传统“浏览文件夹”树形对话框 (SHBrowseForFolder, 包含 SHBrowseForFolder ShellNameSpace Control，响应 BFFM_SETSELECTIONW 消息)
+        """
+        if not dialog_hwnd or not user32.IsWindow(wintypes.HWND(dialog_hwnd)):
+            return False
+
+        target_dir = (
+            target_path if os.path.isdir(target_path) else os.path.dirname(target_path)
+        )
+        if not target_dir or not os.path.exists(target_dir):
+            return False
+        target_dir = os.path.normpath(target_dir)
+
+        # 如果对话框当前已经处于目标文件夹，则无需重复闪烁跳转
+        cur_dlg_dir = cls.get_dialog_current_folder(dialog_hwnd)
+        if cls.dialog_folder_matches(cur_dlg_dir, target_dir):
+            return True
+
+        # 检查是否为传统 SHBrowseForFolder 树形选择文件夹对话框
+        has_legacy_browse = [False]
+        edit_candidates: List[Tuple[int, int]] = []  # (priority, child_hwnd)
+
+        def _enum_child(child_hwnd: int, _: int) -> bool:
+            c_cls = cls.get_window_class(child_hwnd)
+            if c_cls == "SHBrowseForFolder ShellNameSpace Control":
+                has_legacy_browse[0] = True
+            elif c_cls == "Edit" and user32.IsWindowVisible(wintypes.HWND(child_hwnd)):
+                ctrl_id = user32.GetDlgCtrlID(wintypes.HWND(child_hwnd))
+                parent = user32.GetParent(wintypes.HWND(child_hwnd))
+                p_cls = cls.get_window_class(parent)
+                # 优先级 0: 标准文件名/文件夹名输入框 (ID 1148 为文件名框，ID 1152 为“选择文件夹”对话框的底部“文件夹:”框)
+                if ctrl_id in (1148, 1152):
+                    edit_candidates.append((0, child_hwnd))
+                elif p_cls in ("ComboBox", "ComboBoxEx32"):
+                    edit_candidates.append((1, child_hwnd))
+                else:
+                    edit_candidates.append((2, child_hwnd))
+            return True
+
+        cb = WNDENUMPROC(_enum_child)
+        user32.EnumChildWindows(wintypes.HWND(dialog_hwnd), cb, 0)
+
+        # 情况 A: 传统 SHBrowseForFolder 弹窗
+        if has_legacy_browse[0] and not edit_candidates:
+            path_buf = ctypes.create_unicode_buffer(target_dir)
+            user32.SendMessageW(
+                wintypes.HWND(dialog_hwnd),
+                BFFM_SETSELECTIONW,
+                1,
+                ctypes.addressof(path_buf),
+            )
+            return True
+
+        if not edit_candidates:
+            return False
+
+        edit_candidates.sort(key=lambda x: x[0])
+        filename_edit = edit_candidates[0][1]
+
+        # 读取原有输入框文本以便跳转目录后恢复（防止覆盖另存为对话框里的默认文件名）
+        orig_len = user32.SendMessageW(
+            wintypes.HWND(filename_edit), WM_GETTEXTLENGTH, 0, 0
+        )
+        orig_buf = ctypes.create_unicode_buffer(max(260, int(orig_len) + 2))
+        user32.SendMessageW(
+            wintypes.HWND(filename_edit),
+            WM_GETTEXT,
+            len(orig_buf),
+            ctypes.addressof(orig_buf),
+        )
+        original_text = orig_buf.value
+
+        # 写入目标目录路径（注意使用 ctypes.addressof 传递缓冲区首地址作为 LPARAM）
+        path_buf = ctypes.create_unicode_buffer(target_dir)
+        user32.SendMessageW(
+            wintypes.HWND(filename_edit),
+            WM_SETTEXT,
+            0,
+            ctypes.addressof(path_buf),
+        )
+
+        # 发送 IDOK (WM_COMMAND, wParam=1, lParam=hOkBtn) 触发对话框内部导航至该目录
+        ok_btn = user32.GetDlgItem(wintypes.HWND(dialog_hwnd), 1)
+        user32.PostMessageW(wintypes.HWND(dialog_hwnd), WM_COMMAND, 1, ok_btn or 0)
+
+        # 140ms 后恢复原文件名（或当用户直接选了具体文件时填入该文件名）
+        def _restore_text() -> None:
+            time.sleep(0.14)
+            if not user32.IsWindow(wintypes.HWND(filename_edit)):
+                return
+            restore_val = (
+                os.path.basename(target_path)
+                if os.path.isfile(target_path)
+                else original_text
+            )
+            # 若原文本恰好是上一次塞入的目录路径，则清空或仅保留文件夹名
+            if restore_val and os.path.normpath(restore_val).lower() == target_dir.lower():
+                restore_val = ""
+            r_buf = ctypes.create_unicode_buffer(restore_val)
+            user32.SendMessageW(
+                wintypes.HWND(filename_edit),
+                WM_SETTEXT,
+                0,
+                ctypes.addressof(r_buf),
+            )
+
+        threading.Thread(target=_restore_text, daemon=True).start()
+        return True
+
+
+# ============================================================================
+# 3. 文件对话框后台全自动静默监听器 (FileDialogAutoSwitchMonitor)
+# 后台跟随当前资源管理器目录：
+# - 无论悬浮窗是否弹出，常驻后台自动监测：
+#   1) 当用户在任意软件弹出「打开 / 另存为 / 选择文件夹」对话框 (#32770) 时，后台直接静默将其切到当前已打开的 Explorer 目录！
+#   2) 当文件对话框还开着时，用户去点击或切换任意一个已打开的 Explorer 窗口，对话框也会在后台立即实时同步跳转到该 Explorer 窗口的目录！
+# ============================================================================
+
+class FileDialogAutoSwitchMonitor:
+    """
+    后台全自动静默目录跟随监听器：
+    不需要弹出 搜索悬浮窗，完全在后台自动运行：
+    1. 实时监测用户在 Explorer (`CabinetWClass`) 中浏览或激活的文件夹/标签页。
+    2. 一旦检测到任何软件弹出标准文件/文件夹选择对话框 (`#32770`)，或者用户在对话框打开期间点击了某个 Explorer 窗口，
+       立即在后台静默将该 `#32770` 对话框切换到对应的 Explorer 目录，并自动校验跳转结果（防止应用初始化慢覆盖跳转）。
+    """
+
+    def __init__(
+        self,
+        on_dialog_detected: Optional[
+            Callable[[int, str, str, List[Tuple[str, str]]], None]
+        ] = None,
+        on_dialog_closed: Optional[Callable[[int], None]] = None,
+        auto_switch_on_open: bool = True,
+    ) -> None:
+        self.on_dialog_detected = on_dialog_detected
+        self.on_dialog_closed = on_dialog_closed
+        self.auto_switch_on_open = auto_switch_on_open
+        # LumiPin 已显式选定保存目录；自动跟随只作用于其他应用的对话框。
+        self.ignore_process_id = os.getpid()
+
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+        # 记录每个对话框 HWND 最近一次已确认成功同步的 Explorer 目录
+        self._switched_dialog_hwnds: Dict[int, str] = {}
+        # 记录 (dlg_hwnd, target_folder_lower) 的重试次数，避免宿主软件初始目录慢加载覆盖首次跳转
+        self._switch_attempts: Dict[Tuple[int, str], int] = {}
+        self._active_dialog_hwnd: int = 0
+        self._last_fg_was_explorer: bool = False
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._thread = threading.Thread(
+            target=self._poll_loop, name="LumiPinDialogAutoMonitor", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._running = False
+
+    def _poll_loop(self) -> None:
+        ShellInterop.attach_to_default_desktop()
+        ole32.CoInitialize(None)
+        while self._running:
+            try:
+                fg_hwnd = int(user32.GetForegroundWindow() or 0)
+                fg_cls = FileAppPluginHost.get_window_class(fg_hwnd) if fg_hwnd else ""
+
+                # 1. 若用户当前点击/激活了 Explorer 窗口，立即以该窗口为最高优先级刷新活跃文件夹
+                if fg_cls in ("CabinetWClass", "ExploreWClass"):
+                    self._last_fg_was_explorer = True
+                    FileAppPluginHost.query_opened_explorer_folders(
+                        preferred_explorer_hwnd=fg_hwnd
+                    )
+
+                # 2. 查找当前屏幕上打开的所有 #32770 文件/文件夹选择对话框
+                open_dialogs: List[int] = []
+                if (
+                    fg_hwnd
+                    and fg_cls == "#32770"
+                    and FileAppPluginHost._check_is_file_dialog(fg_hwnd, "#32770")
+                ):
+                    open_dialogs.append(fg_hwnd)
+
+                def _find_visible_dialogs(hwnd: int, _: int) -> bool:
+                    if hwnd not in open_dialogs and user32.IsWindowVisible(
+                        wintypes.HWND(hwnd)
+                    ):
+                        if FileAppPluginHost.get_window_class(hwnd) == "#32770":
+                            if FileAppPluginHost._check_is_file_dialog(hwnd, "#32770"):
+                                open_dialogs.append(hwnd)
+                    return True
+
+                cb_dlg = WNDENUMPROC(_find_visible_dialogs)
+                user32.EnumWindows(cb_dlg, 0)
+                external_dialogs = []
+                for dialog in open_dialogs:
+                    process_id = wintypes.DWORD()
+                    user32.GetWindowThreadProcessId(wintypes.HWND(dialog), ctypes.byref(process_id))
+                    if process_id.value != self.ignore_process_id:
+                        external_dialogs.append(dialog)
+                open_dialogs = external_dialogs
+
+                if open_dialogs:
+                    dlg_hwnd = open_dialogs[0]
+                    # 必须等待对话框完成初始控件与默认目录挂载后再执行跳转
+                    if FileAppPluginHost.is_dialog_ready(dlg_hwnd):
+                        opened_folders = FileAppPluginHost.query_opened_explorer_folders(
+                            preferred_explorer_hwnd=(
+                                fg_hwnd
+                                if fg_cls in ("CabinetWClass", "ExploreWClass")
+                                else 0
+                            )
+                        )
+                        target_folder = opened_folders[0][1] if opened_folders else ""
+
+                        # 若用户在对话框打开期间刚去点击过 Explorer 窗口，现在切回对话框，允许重新同步
+                        if self._last_fg_was_explorer and fg_hwnd == dlg_hwnd:
+                            self._last_fg_was_explorer = False
+                            self._switched_dialog_hwnds.pop(dlg_hwnd, None)
+                            if target_folder:
+                                self._switch_attempts.pop(
+                                    (dlg_hwnd, target_folder.lower()), None
+                                )
+
+                        prev_switched_folder = self._switched_dialog_hwnds.get(dlg_hwnd)
+                        is_new_dialog = dlg_hwnd not in self._switched_dialog_hwnds
+                        is_explorer_folder_changed = bool(
+                            target_folder
+                            and prev_switched_folder is not None
+                            and target_folder.lower() != prev_switched_folder.lower()
+                        )
+
+                        if is_new_dialog or is_explorer_folder_changed:
+                            dlg_title = FileAppPluginHost.get_window_title(dlg_hwnd)
+                            cur_dlg_dir = FileAppPluginHost.get_dialog_current_folder(
+                                dlg_hwnd
+                            )
+
+                            # 若对话框本身已处于目标目录，直接标记完成
+                            if target_folder and FileAppPluginHost.dialog_folder_matches(
+                                cur_dlg_dir, target_folder
+                            ):
+                                self._switched_dialog_hwnds[dlg_hwnd] = target_folder
+                            elif self.auto_switch_on_open and target_folder:
+                                attempt_key = (dlg_hwnd, target_folder.lower())
+                                attempts = self._switch_attempts.get(attempt_key, 0)
+                                if attempts < 6:
+                                    self._switch_attempts[attempt_key] = attempts + 1
+                                    FileAppPluginHost.jump_file_dialog_to_path(
+                                        dlg_hwnd, target_folder
+                                    )
+                                    # 等待 160ms 校验地址栏是否已真正切过去
+                                    time.sleep(0.16)
+                                    after_dir = (
+                                        FileAppPluginHost.get_dialog_current_folder(
+                                            dlg_hwnd
+                                        )
+                                    )
+                                    if (
+                                        FileAppPluginHost.dialog_folder_matches(
+                                            after_dir, target_folder
+                                        )
+                                        or not after_dir
+                                    ):
+                                        self._switched_dialog_hwnds[dlg_hwnd] = (
+                                            target_folder
+                                        )
+                                else:
+                                    self._switched_dialog_hwnds[dlg_hwnd] = (
+                                        target_folder
+                                    )
+                            else:
+                                self._switched_dialog_hwnds[dlg_hwnd] = target_folder
+
+                            self._active_dialog_hwnd = dlg_hwnd
+
+                            if self.on_dialog_detected:
+                                try:
+                                    self.on_dialog_detected(
+                                        dlg_hwnd,
+                                        dlg_title,
+                                        target_folder,
+                                        opened_folders,
+                                    )
+                                except Exception:
+                                    pass
+
+                # 清理已关闭的对话框 HWND
+                if self._active_dialog_hwnd and not user32.IsWindow(
+                    wintypes.HWND(self._active_dialog_hwnd)
+                ):
+                    closed_hwnd = self._active_dialog_hwnd
+                    self._active_dialog_hwnd = 0
+                    self._switched_dialog_hwnds.pop(closed_hwnd, None)
+                    if self.on_dialog_closed:
+                        try:
+                            self.on_dialog_closed(closed_hwnd)
+                        except Exception:
+                            pass
+
+                for old_hwnd in list(self._switched_dialog_hwnds.keys()):
+                    if not user32.IsWindow(wintypes.HWND(old_hwnd)):
+                        self._switched_dialog_hwnds.pop(old_hwnd, None)
+
+            except Exception:
+                pass
+
+            time.sleep(0.15)
+
+
+# ============================================================================
+# 4. Double-Ctrl 低级键盘钩子监听器 (WH_KEYBOARD_LL)
+# ============================================================================
+
+class DoubleCtrlHookListener:
+    """
+    全局双击 Ctrl 呼出检测器：
+    - 精准识别纯双击 Ctrl（排除 Ctrl+C / Ctrl+V 等组合键误触）
+    - 同时支持 Ctrl+G（在系统文件对话框中直接跳转到当前最前端的资源管理器目录）
+    """
+
+    def __init__(
+        self,
+        on_double_ctrl: Callable[[], None],
+        on_ctrl_g: Optional[Callable[[], None]] = None,
+        double_tap_interval_sec: float = 0.38,
+    ) -> None:
+        self.on_double_ctrl = on_double_ctrl
+        self.on_ctrl_g = on_ctrl_g
+        self.double_tap_interval_sec = double_tap_interval_sec
+
+        self._hook_id: Optional[int] = None
+        self._thread: Optional[threading.Thread] = None
+        self._thread_id: Optional[int] = None
+        self._running = False
+
+        self._ctrl_down = False
+        self._other_key_pressed_during_ctrl = False
+        self._last_clean_ctrl_release_time = 0.0
+        self._hook_proc_ref: Optional[LowLevelKeyboardProc] = None
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._thread = threading.Thread(
+            target=self._message_loop, name="LumiPinDoubleCtrlHook", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._running = False
+        if self._thread_id:
+            user32.PostThreadMessageW(self._thread_id, 0x0012, 0, 0)  # WM_QUIT
+
+    def _low_level_handler(
+        self, n_code: int, w_param: int, l_param: int
+    ) -> int:
+        if n_code >= 0 and l_param:
+            kb = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+            vk = kb.vkCode
+            is_keydown = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
+            is_keyup = w_param in (WM_KEYUP, WM_SYSKEYUP)
+            is_ctrl_vk = vk in (VK_CONTROL, VK_LCONTROL, VK_RCONTROL)
+
+            if is_ctrl_vk:
+                if is_keydown:
+                    if not self._ctrl_down:
+                        self._ctrl_down = True
+                        self._other_key_pressed_during_ctrl = False
+                elif is_keyup:
+                    was_clean = self._ctrl_down and not self._other_key_pressed_during_ctrl
+                    self._ctrl_down = False
+                    if was_clean:
+                        now = time.perf_counter()
+                        elapsed = now - self._last_clean_ctrl_release_time
+                        if 0.04 <= elapsed <= self.double_tap_interval_sec:
+                            self._last_clean_ctrl_release_time = 0.0
+                            try:
+                                self.on_double_ctrl()
+                            except Exception:
+                                pass
+                        else:
+                            self._last_clean_ctrl_release_time = now
+                    else:
+                        self._last_clean_ctrl_release_time = 0.0
+            else:
+                if is_keydown:
+                    self._other_key_pressed_during_ctrl = True
+                    self._last_clean_ctrl_release_time = 0.0
+                    # 检测 Ctrl + G (手动强制将对话框跳转到最新 Explorer 目录)
+                    if self._ctrl_down and vk == VK_G and self.on_ctrl_g:
+                        try:
+                            self.on_ctrl_g()
+                        except Exception:
+                            pass
+
+        return user32.CallNextHookEx(self._hook_id, n_code, w_param, l_param)
+
+    def _message_loop(self) -> None:
+        ShellInterop.attach_to_default_desktop()
+        self._thread_id = kernel32.GetCurrentThreadId()
+        self._hook_proc_ref = LowLevelKeyboardProc(self._low_level_handler)
+        h_mod = kernel32.GetModuleHandleW(None)
+        self._hook_id = user32.SetWindowsHookExW(
+            WH_KEYBOARD_LL, self._hook_proc_ref, wintypes.HINSTANCE(h_mod), 0
+        )
+
+        msg = wintypes.MSG()
+        while self._running:
+            b_ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if b_ret <= 0:
+                break
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+        if self._hook_id:
+            user32.UnhookWindowsHookEx(self._hook_id)
+            self._hook_id = None

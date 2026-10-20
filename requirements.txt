@@ -2,3 +2,6 @@ PyQt5>=5.15.0
 numpy>=1.24.0
 Pillow>=10.0.0
 opencv-python>=4.8.0
+# 高精度离线 OCR；未安装时仍可回退到 Windows OCR。
+rapidocr_onnxruntime>=1.4.4,<2
+onnxruntime>=1.17.0,<2

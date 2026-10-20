@@ -1,11 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-PixPin 桌面置顶贴图窗口与离线 OCR 弹窗组件
-对应逆向出的核心类簇 (PixPin.exe & PixSystemUtils.dll)：
-- PinWindow / PinWindowPixmap (图像贴图，支持滚轮无级缩放、Ctrl+滚轮透明度、双击缩略图、跨屏幕自由拖拽)
-- PinWindowMarkEdit (贴图上直接开启二次标注编辑、子工具切换、已绘标注选中拖拽与 Delete 删除)
-- PinWindowText / PinWindowColor (剪贴板纯文本卡片贴图 / 颜色色卡贴图)
-- SetWindowTopmost / SetWindowIgnoreMouse (硬件级鼠标穿透) / SetWindowNotRecord (防截屏录屏捕获)
+LumiPin 桌面置顶贴图与离线 OCR 弹窗。
+支持图像、文本和色卡贴图，以及缩放、透明度、二次标注和鼠标穿透。
 """
 
 import time
@@ -37,13 +33,13 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from actions_bar import ActionsBar, MacVectorMenu, PixColorPalette, paint_vector_icon
+from actions_bar import ActionsBar, MacVectorMenu, ColorPalette, paint_vector_icon
 from annotation_canvas import AnnotationItem, AnnotationRenderer, apply_shift_constraint
 from config_manager import ConfigManager
 from pro_features import (
     BarcodeDialog,
     LatexFormulaDialog,
-    PixProVisionEngine,
+    RecognitionEngine,
     ProHudDialog,
     RecorderPreviewCanvas,
     RecorderVectorButton,
@@ -63,16 +59,27 @@ from ui_theme import (
     make_font,
     paint_hud_card,
 )
-from vision_engine import PixOcrEngine, PixVisionEngine
-from win_utils import PixSystemUtils, get_monitor_rect_at
+from vision_engine import OcrEngine, ImageVisionEngine
+from win_utils import WindowSystem, get_monitor_rect_at
+from background_tasks import LatestTask
+from recognition_service import recognize_image, record_recognition
 
 
 class OcrResultDialog(ProHudDialog):
-    """对应 PixOCR2.dll 识别结果展示与多语种切换窗口（无边框 Apple HUD 纯矢量深浅双主题自适应风格）"""
+    """识别结果展示与多语种切换窗口（无边框 Apple HUD 纯矢量深浅双主题自适应风格）"""
 
-    def __init__(self, recognized_text: str, preview_qimg: Optional[QImage] = None, parent: Optional[QWidget] = None):
+    historyUpdated = pyqtSignal(str)
+
+    def __init__(self, recognized_text: str, preview_qimg: Optional[QImage] = None,
+                 parent: Optional[QWidget] = None, config=None, history_path="", auto_start=False):
         super().__init__(parent)
         self.preview_qimg = preview_qimg
+        self.config = config
+        self.history_path = history_path
+        self.task = LatestTask(self, "LumiOCR")
+        self.task.succeeded.connect(self._recognized)
+        self.task.failed.connect(lambda message: self.char_count_lbl.setText("识别失败，可重试：" + message))
+        self.task.busyChanged.connect(self._recognition_busy)
         self.setWindowTitle("LumiPin (流光贴) · 多语种离线 OCR 文字识别")
         pad = self._shadow_pad
         self.resize(S(720) + pad * 2, S(460) + pad * 2)
@@ -87,7 +94,7 @@ class OcrResultDialog(ProHudDialog):
 
         self.lang_combo = RecorderVectorComboBox(self)
         self.lang_combo.setMinimumWidth(S(175))
-        for code, label in PixProVisionEngine.OCR_LANGUAGES:
+        for code, label in RecognitionEngine.OCR_LANGUAGES:
             self.lang_combo.addItem(label, code)
         self.lang_combo.currentIndexChanged.connect(self._on_lang_changed)
 
@@ -95,8 +102,8 @@ class OcrResultDialog(ProHudDialog):
             self.build_hud_header(
                 "ocr",
                 "#0A84FF",
-                "多语种离线 OCR 文本提取",
-                "支持中/英/日/韩/法/德/西/葡多语种识别与 3.2 极速轻量模型切换 (Shift+C)",
+                "提取文字",
+                "识别结果可编辑、复制或继续翻译",
                 right_widgets=[lang_lbl, self.lang_combo],
             )
         )
@@ -134,19 +141,62 @@ class OcrResultDialog(ProHudDialog):
         self._update_stats()
         btn_row.addStretch(1)
 
-        trans_btn = RecorderVectorButton("翻译识别文本 (Ctrl+Q)", self, icon_name="translate")
+        trans_btn = self.trans_btn = RecorderVectorButton("翻译", self, icon_name="translate")
         trans_btn.clicked.connect(self._open_translate)
         btn_row.addWidget(trans_btn)
 
-        close_btn = RecorderVectorButton("关闭窗口", self)
+        close_btn = RecorderVectorButton("关闭", self)
         close_btn.clicked.connect(self.accept)
         btn_row.addWidget(close_btn)
 
-        copy_btn = RecorderVectorButton("复制全部文字", self, primary=True, icon_name="copy")
+        copy_btn = self.copy_btn = RecorderVectorButton("复制文字", self, primary=True, icon_name="copy")
         copy_btn.clicked.connect(self._copy_all)
         btn_row.addWidget(copy_btn)
+        self.retry_btn = RecorderVectorButton("重新识字", self)
+        self.retry_btn.clicked.connect(self._on_lang_changed)
+        btn_row.addWidget(self.retry_btn)
+        self.cancel_btn = RecorderVectorButton("取消识别", self)
+        self.cancel_btn.clicked.connect(self._cancel_recognition)
+        self.cancel_btn.hide()
+        btn_row.addWidget(self.cancel_btn)
 
         layout.addLayout(btn_row)
+        if auto_start:
+            QTimer.singleShot(0, self._on_lang_changed)
+
+    def showEvent(self, event):
+        from window_layout import fit_dialog_to_screen
+        fit_dialog_to_screen(self, QSize(S(720) + self._shadow_pad * 2,
+                                        S(460) + self._shadow_pad * 2))
+        super().showEvent(event)
+
+    def _recognition_busy(self, busy):
+        self.editor.setReadOnly(busy)
+        self.copy_btn.setEnabled(not busy)
+        self.trans_btn.setEnabled(not busy)
+        self.retry_btn.setVisible(not busy)
+        self.cancel_btn.setVisible(busy)
+        if busy:
+            self.char_count_lbl.setText("正在本机识别…")
+
+    def _cancel_recognition(self):
+        self.task.cancel()
+        self.char_count_lbl.setText("已取消识别")
+
+    def _recognized(self, result):
+        text, path = result
+        self.editor.setPlainText(text)
+        if path:
+            self.history_path = path
+            self.historyUpdated.emit(path)
+        if not text:
+            self.char_count_lbl.setText("未识别到文字，请调整选区后重试。")
+        elif self.config and not path:
+            self.char_count_lbl.setText("识别完成；历史未保存，可复制文字")
+
+    def done(self, result):
+        self.task.close()
+        super().done(result)
 
     def _update_stats(self) -> None:
         stripped = self.editor.toPlainText().strip()
@@ -157,8 +207,15 @@ class OcrResultDialog(ProHudDialog):
         if self.preview_qimg is None or self.preview_qimg.isNull():
             return
         lang_code = self.lang_combo.currentData() or "auto"
-        full_text, _ = PixProVisionEngine.recognize_with_layout(self.preview_qimg, lang_code)
-        self.editor.setPlainText(full_text)
+        image = self.preview_qimg.copy()
+        config, path = self.config, self.history_path
+        history = config.history_store if config else None
+        max_count = config.get("Pin.MaxHistoryCount", 25) if config else 25
+        def work(cancel):
+            text, _ = recognize_image(image, lang_code, cancel)
+            saved = record_recognition(history, image, text, path, max_count=max_count, cancel=cancel)
+            return text, saved
+        self.task.start(work)
 
     def _open_translate(self) -> None:
         qimg = (
@@ -166,7 +223,8 @@ class OcrResultDialog(ProHudDialog):
             if (self.preview_qimg is not None and not self.preview_qimg.isNull())
             else QImage(100, 40, QImage.Format_ARGB32)
         )
-        dlg = TranslateDialog(qimg, initial_text=self.editor.toPlainText(), parent=self)
+        dlg = TranslateDialog(qimg, initial_text=self.editor.toPlainText(), parent=self,
+                              config=self.config, history_path=self.history_path)
         dlg.exec_()
 
     def _copy_all(self) -> None:
@@ -176,7 +234,7 @@ class OcrResultDialog(ProHudDialog):
 
 class PinWindow(QWidget):
     """
-    对应 PixPin.exe 中的 PinWindow 贴图悬浮窗
+    桌面 贴图悬浮窗
     支持图像贴图、文本贴图、色卡贴图，以及二次标注 (PinWindowMarkEdit)、
     鼠标穿透、滚轮缩放、透明度控制、边框显隐 (B) 与水平镜像 (H)。
     """
@@ -194,6 +252,10 @@ class PinWindow(QWidget):
     ):
         super().__init__(None)
         self.config = config
+        self.source_path = ""
+        self.history_path = ""
+        self.save_as_handler = None
+        self.save_handler = None
         self.pin_type = pin_type
         self.raw_text = raw_text
         self.base_qimg = qimage.copy()
@@ -267,7 +329,7 @@ class PinWindow(QWidget):
 
         # 二次标注悬浮工具栏（独立无边框 Tool 子窗口，跟随贴图底部）
         self.actions_bar: Optional[ActionsBar] = None
-        self.palette_bar: Optional[PixColorPalette] = None
+        self.palette_bar: Optional[ColorPalette] = None
 
         self._update_window_geometry(anchor_global_pos=screen_pos)
         self.show()
@@ -286,8 +348,8 @@ class PinWindow(QWidget):
     def _ensure_mosaic_cache(self) -> None:
         if self.mosaic_pixel_qimg is None:
             block_sz = int(self.config.get("Mark.Mosaic.BlockSize", 12))
-            self.mosaic_pixel_qimg = PixVisionEngine.build_mosaic_cache(self.base_qimg, block_sz, "pixelate")
-            self.mosaic_blur_qimg = PixVisionEngine.build_mosaic_cache(self.base_qimg, block_sz, "blur")
+            self.mosaic_pixel_qimg = ImageVisionEngine.build_mosaic_cache(self.base_qimg, block_sz, "pixelate")
+            self.mosaic_blur_qimg = ImageVisionEngine.build_mosaic_cache(self.base_qimg, block_sz, "blur")
 
     def render_flattened_qimage(self, include_selection_highlight: bool = False) -> QImage:
         """将底图与当前所有二次标注合并输出为最终高清 QImage"""
@@ -360,7 +422,7 @@ class PinWindow(QWidget):
             new_x = anchor_global_pos.x() - self.shadow_pad
             new_y = anchor_global_pos.y() - self.shadow_pad
         elif zoom_pivot_global is not None and old_size is not None and old_size.width() > 0 and old_size.height() > 0:
-            # 以鼠标所在点为锚点平滑缩放（PixPin 核心手感）
+            # 以鼠标所在点为锚点平滑缩放
             old_top_left = self.pos() + QPoint(self.shadow_pad, self.shadow_pad)
             rel_x = (zoom_pivot_global.x() - old_top_left.x()) / float(old_size.width())
             rel_y = (zoom_pivot_global.y() - old_top_left.y()) / float(old_size.height())
@@ -624,7 +686,7 @@ class PinWindow(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MiddleButton:
-            # 鼠标中键一键关闭贴图（PixPin 经典快捷操作）
+            # 鼠标中键一键关闭贴图
             self.close_pin()
             return
 
@@ -780,7 +842,7 @@ class PinWindow(QWidget):
             and not (QApplication.keyboardModifiers() & Qt.ShiftModifier)
         ):
             img_pt = self._map_to_image_coords(event.pos())
-            box = PixProVisionEngine.detect_text_region_at_point(self.base_qimg, img_pt)
+            box = RecognitionEngine.detect_text_region_at_point(self.base_qimg, img_pt)
             if not box.isEmpty():
                 eff_tool = self._effective_tool_name()
                 if eff_tool in ("marker", "pencil"):
@@ -806,6 +868,11 @@ class PinWindow(QWidget):
                 return
 
         menu = MacVectorMenu(self)
+        if self.source_path:
+            from search_core.interop import ShellInterop
+            menu.add_vector_action("save", "定位来源文件", lambda: ShellInterop.open_folder_and_select_item(self.source_path))
+            menu.add_vector_action("copy", "复制文件路径", lambda: QApplication.clipboard().setText(self.source_path))
+            menu.addSeparator()
 
         act_edit = menu.add_vector_action(
             "pencil",
@@ -866,9 +933,10 @@ class PinWindow(QWidget):
 
         menu.add_vector_action(
             "save",
-            "另存为图片...\tCtrl+S",
+            "快速保存图片\tCtrl+S",
             self.save_to_file,
         )
+        menu.add_vector_action("save", "另存为图片（选择目录）...", self.save_as_file)
 
         menu.add_vector_action(
             "save",
@@ -1028,7 +1096,7 @@ class PinWindow(QWidget):
                 self.actions_bar.barDragged.connect(self._on_bar_dragged)
 
                 palette_colors = self.config.get("Mark.PaletteColors", Theme.PALETTE_COLORS)
-                self.palette_bar = PixColorPalette(palette_colors, self.current_color, None)
+                self.palette_bar = ColorPalette(palette_colors, self.current_color, None)
                 self.palette_bar.setWindowFlags(
                     Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
                 )
@@ -1246,7 +1314,7 @@ class PinWindow(QWidget):
 
     def toggle_topmost(self) -> None:
         self.is_topmost = not self.is_topmost
-        PixSystemUtils.set_window_topmost(int(self.winId()), self.is_topmost)
+        WindowSystem.set_window_topmost(int(self.winId()), self.is_topmost)
         self.show_hud("已置顶" if self.is_topmost else "取消置顶")
 
     def set_mouse_through(self, ignore: bool) -> None:
@@ -1255,13 +1323,13 @@ class PinWindow(QWidget):
             self.opacity_level = min(self.opacity_level, 0.72)
         else:
             self.opacity_level = 1.0
-        PixSystemUtils.set_window_ignore_mouse(int(self.winId()), ignore)
+        WindowSystem.set_window_ignore_mouse(int(self.winId()), ignore)
         self.show_hud("鼠标穿透已开启" if ignore else "鼠标穿透已关闭")
         self.update()
 
     def toggle_not_record(self) -> None:
         self.is_not_record = not self.is_not_record
-        ok = PixSystemUtils.set_window_not_record(int(self.winId()), self.is_not_record)
+        ok = WindowSystem.set_window_not_record(int(self.winId()), self.is_not_record)
         if ok:
             self.show_hud("防录屏已开启" if self.is_not_record else "防录屏已关闭")
         else:
@@ -1273,6 +1341,9 @@ class PinWindow(QWidget):
         self.show_hud("已复制到剪贴板")
 
     def save_to_file(self) -> None:
+        if self.save_handler:
+            self.save_handler(self.render_flattened_qimage(), self._on_saved_file)
+            return
         default_name = f"LumiPin_{time.strftime('%Y%m%d_%H%M%S')}.png"
         path, _ = QFileDialog.getSaveFileName(
             self,
@@ -1286,12 +1357,23 @@ class PinWindow(QWidget):
             flat.save(path, None, quality)
             self.show_hud("已保存成功")
 
+    def save_as_file(self):
+        if self.save_as_handler:
+            self.save_as_handler(self.render_flattened_qimage(), self._on_saved_file)
+        else:
+            self.save_to_file()
+
+    def _on_saved_file(self, path: str) -> None:
+        self.source_path = path
+        if self.history_path:
+            self.config.history_store.update(self.history_path, saved_path=path)
+        self.show_hud("已保存成功")
+
     def run_ocr(self) -> None:
-        self.show_hud("正在离线识别文字...", 2000)
-        QApplication.processEvents()
         flat = self.render_flattened_qimage()
-        text = PixOcrEngine.recognize_qimage(flat)
-        dlg = OcrResultDialog(text, flat, self)
+        dlg = OcrResultDialog("", flat, self, config=self.config,
+                              history_path=self.history_path, auto_start=True)
+        dlg.historyUpdated.connect(lambda path: setattr(self, "history_path", path))
         dlg.exec_()
 
     def _apply_pinned_pro_image(self, qimg: QImage, hud_msg: str = "已更新渲染贴图") -> None:
@@ -1315,7 +1397,9 @@ class PinWindow(QWidget):
             "",
             on_pin_image=lambda img: self._apply_pinned_pro_image(img, "已切换为原位译文贴图"),
             parent=self,
+            config=self.config, history_path=self.history_path,
         )
+        dlg.historyUpdated.connect(lambda path: setattr(self, "history_path", path))
         dlg.exec_()
 
     def run_table_recognize(self) -> None:
@@ -1360,7 +1444,7 @@ class PinWindow(QWidget):
 
     @staticmethod
     def create_from_text(text: str, pos: QPoint, config: ConfigManager) -> "PinWindow":
-        """对应 PixPin.exe!PinWindowText：当剪贴板为文本或颜色代码时，生成精美的文本/色卡贴图"""
+        """文本与色卡贴图：当剪贴板为文本或颜色代码时，生成精美的文本/色卡贴图"""
         stripped = text.strip()
         # 判断是否为 HEX 颜色值 (如 #1890ff) -> 生成 PinWindowColor 色卡贴图
         if stripped.startswith("#") and len(stripped) in (4, 7) and all(c in "0123456789abcdefABCDEF#" for c in stripped):

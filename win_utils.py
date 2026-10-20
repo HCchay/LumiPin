@@ -1,11 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Windows 底层原生能力封装模块
-对应 PixPin 逆向出的核心动态库：
-- UiRegionDetector.dll (SnapshotAllWinRect, WinGetChildWinRect, WinGetParantWinRect)
-- PixSystemUtils.dll (SetWindowTopmost, SetWindowIgnoreMouse, SetWindowNotRecord)
-- PixKeyMouse.dll (AdjustMouseByKey)
-- qxtglobalshortcut.dll (RegisterHotKey 全局快捷键)
+Windows 原生能力封装。
+提供窗口与控件区域探测、置顶、鼠标穿透、录屏排除和全局快捷键。
 """
 
 import ctypes
@@ -234,7 +230,7 @@ def enable_dpi_awareness() -> None:
 
 class UiRegionDetector:
     """
-    智能窗口与子控件区域探测器 (对应逆向模块: UiRegionDetector.dll)
+    智能窗口与子控件区域探测器
     性能优化版：
     1. 进入截图瞬间仅快照可见顶层窗口矩形 (< 2ms)，不在启动阶段递归遍历全系统数千个子句柄；
     2. 鼠标悬停到某个顶层窗口时，按需懒加载该窗口的子控件列表与窗口标题并做字典缓存，实现 0 卡顿丝滑探测。
@@ -399,15 +395,15 @@ class UiRegionDetector:
         return None, ""
 
 
-class PixSystemUtils:
+class WindowSystem:
     """
-    系统窗口属性工具类 (对应逆向模块: PixSystemUtils.dll)
+    系统窗口属性工具类
     包含窗口置顶、鼠标穿透、防录屏截屏捕获、光标键盘微调等底层操作。
     """
 
     @staticmethod
     def set_window_topmost(hwnd: int, topmost: bool) -> None:
-        """对应 PixSystemUtils.dll!SetWindowTopmost"""
+        """设置窗口置顶状态"""
         try:
             flag = HWND_TOPMOST if topmost else HWND_NOTOPMOST
             user32.SetWindowPos(
@@ -425,7 +421,7 @@ class PixSystemUtils:
     @staticmethod
     def set_window_ignore_mouse(hwnd: int, ignore: bool) -> None:
         """
-        对应 PixSystemUtils.dll!SetWindowIgnoreMouse
+        设置窗口鼠标穿透
         开启后鼠标点击与滚轮直接穿透窗口落到底层软件上，且不抢占焦点。
         """
         try:
@@ -489,7 +485,7 @@ class PixSystemUtils:
             else:
                 user32.SetCursorPos(int(x), int(y))
 
-            PixSystemUtils.focus_window_at_point(int(x), int(y), exclude_hwnds=exclude_hwnds)
+            WindowSystem.focus_window_at_point(int(x), int(y), exclude_hwnds=exclude_hwnds)
             wheel_dword = ctypes.c_ulong(int(delta) & 0xFFFFFFFF).value
             user32.mouse_event(0x0800, 0, 0, wheel_dword, 0)
         except Exception:
@@ -498,7 +494,7 @@ class PixSystemUtils:
     @staticmethod
     def set_window_not_record(hwnd: int, exclude: bool) -> bool:
         """
-        对应 PixSystemUtils.dll!SetWindowNotRecord
+        设置窗口不参与屏幕录制
         开启后该贴图窗口在系统截图或录屏软件中自动隐身。
         """
         try:
@@ -511,7 +507,7 @@ class PixSystemUtils:
     @staticmethod
     def adjust_mouse_by_key(dx: int, dy: int) -> None:
         """
-        对应 PixKeyMouse.dll!AdjustMouseByKey
+        按像素偏移移动鼠标
         在截图选区阶段使用方向键 1px 像素级微调鼠标指针位置。
         """
         pt = POINT()
@@ -542,7 +538,7 @@ for c in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ":
 
 class GlobalShortcutManager(QAbstractNativeEventFilter):
     """
-    Windows 全局热键管理器 (对应逆向模块: qxtglobalshortcut.dll)
+    Windows 全局热键管理器
     通过 RegisterHotKey 注册系统级全局快捷键，即使窗口最小化到托盘也能毫秒级响应。
     """
 

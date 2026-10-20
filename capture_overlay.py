@@ -1,11 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-PixPin 全屏跨显示器智能框选截屏遮罩、放大镜取色器与长截图组件
-对应逆向出的核心模块：
-- PixWinCapture.dll / PixScreenManager.dll (多显示器虚拟桌面全屏无损抓图，支持自由跨屏框选与平移)
-- UiRegionDetector.dll (鼠标悬停自动吸附窗口与子控件边界)
-- Magnifier 取色放大镜 (15x11 像素网格、坐标尺寸显示、Shift 切换 RGB/HEX、C 键一键复制色号)
-- LongShotWidget (滚动长截图实时采样与特征拼接)
+LumiPin 跨显示器截图遮罩、取色放大镜与长截图组件。
+支持窗口吸附、自由选区、跨屏移动和滚动截图预览。
 """
 
 import math
@@ -35,7 +31,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from actions_bar import ActionsBar, PixColorPalette
+from actions_bar import ActionsBar, ColorPalette
 from annotation_canvas import AnnotationItem, AnnotationRenderer, apply_shift_constraint
 from config_manager import ConfigManager
 from pin_window import OcrResultDialog
@@ -69,9 +65,9 @@ from ui_theme import (
     paint_glass_card,
     paint_hud_card,
 )
-from vision_engine import PixOcrEngine, PixVisionEngine
+from vision_engine import OcrEngine, ImageVisionEngine
 from win_utils import (
-    PixSystemUtils,
+    WindowSystem,
     UiRegionDetector,
     get_monitor_rect_at,
     grab_screen_rect,
@@ -122,8 +118,8 @@ class LongShotBorderOverlay(QWidget):
             self.outer_geo.height(),
             topmost=True,
         )
-        PixSystemUtils.set_window_ignore_mouse(hwnd, True)
-        PixSystemUtils.set_window_not_record(hwnd, True)
+        WindowSystem.set_window_ignore_mouse(hwnd, True)
+        WindowSystem.set_window_not_record(hwnd, True)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -172,7 +168,7 @@ class LongShotBorderOverlay(QWidget):
 
 class LongShotDialog(QDialog):
     """
-    对应 PixPin.exe!LongShotWidget 纵向滚动长截图控制器与实时预览面板（自适应深浅主题 HUD 风格）
+    纵向滚动长截图控制器与实时预览面板（自适应深浅主题 HUD 风格）
     支持任意显示器（或跨屏区域）的纵向滚动采样、Win32 自动向下滚屏、实时特征拼接与反向滚动自动裁剪。
     """
 
@@ -357,17 +353,17 @@ class LongShotDialog(QDialog):
     def _restore_target_focus(self) -> None:
         """将焦点交还给采样区中心点底下的浏览器/文档窗口，使鼠标滚轮无需先点击即可直接滚动网页"""
         cx, cy = self.target_rect.center().x(), self.target_rect.center().y()
-        PixSystemUtils.focus_window_at_point(cx, cy, exclude_hwnds=self._own_hwnds())
-        PixSystemUtils.set_window_topmost(int(self.winId()), True)
+        WindowSystem.focus_window_at_point(cx, cy, exclude_hwnds=self._own_hwnds())
+        WindowSystem.set_window_topmost(int(self.winId()), True)
         if self.border_overlay is not None:
-            PixSystemUtils.set_window_topmost(int(self.border_overlay.winId()), True)
+            WindowSystem.set_window_topmost(int(self.border_overlay.winId()), True)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         hwnd = int(self.winId())
         # 开启防截屏隐身：即使目标选区是全屏、控制面板压在选区之上，GDI 抓图也会自动穿透面板
-        PixSystemUtils.set_window_not_record(hwnd, True)
-        PixSystemUtils.set_window_no_activate(hwnd, True)
+        WindowSystem.set_window_not_record(hwnd, True)
+        WindowSystem.set_window_no_activate(hwnd, True)
         self.border_overlay.show()
         QTimer.singleShot(0, self._update_preview)
         QTimer.singleShot(50, self._restore_target_focus)
@@ -427,7 +423,7 @@ class LongShotDialog(QDialog):
         delta = event.angleDelta().y()
         if delta != 0:
             cx, cy = self.target_rect.center().x(), self.target_rect.center().y()
-            PixSystemUtils.send_mouse_wheel_at(
+            WindowSystem.send_mouse_wheel_at(
                 cx,
                 cy,
                 delta=delta,
@@ -459,7 +455,7 @@ class LongShotDialog(QDialog):
     def _perform_auto_scroll_step(self) -> None:
         cx, cy = self.target_rect.center().x(), self.target_rect.center().y()
         prev_h = self.stitched_qimg.height()
-        PixSystemUtils.send_mouse_wheel_at(
+        WindowSystem.send_mouse_wheel_at(
             cx,
             cy,
             delta=-260,
@@ -501,7 +497,7 @@ class LongShotDialog(QDialog):
         """长截图回退并裁剪末尾多余帧"""
         if len(self.frames) > 1:
             self.frames.pop()
-            self.stitched_qimg = PixVisionEngine.stitch_vertical_frames(self.frames)
+            self.stitched_qimg = ImageVisionEngine.stitch_vertical_frames(self.frames)
             self.size_badge.setText(
                 f"已回退至 {len(self.frames)} 帧   ·   {self.stitched_qimg.width()} × {self.stitched_qimg.height()} px"
             )
@@ -544,7 +540,7 @@ class LongShotDialog(QDialog):
                 return
 
         self.frames.append(new_qimg)
-        new_stitched = PixVisionEngine.stitch_vertical_frames(self.frames)
+        new_stitched = ImageVisionEngine.stitch_vertical_frames(self.frames)
         if new_stitched.height() > self.stitched_qimg.height():
             self.stitched_qimg = new_stitched
             self.size_badge.setText(
@@ -575,7 +571,7 @@ class LongShotDialog(QDialog):
 
 class CaptureOverlay(QWidget):
     """
-    对应 PixPin 核心全屏跨显示器截屏与智能框选组件
+    LumiPin全屏跨显示器截屏与智能框选组件
     工作流阶段：
     - STATE_HOVER (0): 移动鼠标时由 UiRegionDetector 自动高亮窗口/子控件，伴随放大镜取色器；单击直接锁定该窗口，或拖拽自定义框选。
     - STATE_SELECTING (1): 正在拖拽框选新区域（支持直接横跨多块显示器框选）。
@@ -664,7 +660,7 @@ class CaptureOverlay(QWidget):
         self.actions_bar.barDragged.connect(self._on_toolbar_dragged)
 
         palette_colors = self.config.get("Mark.PaletteColors", ["#d84a2f", "#1890ff", "#52c41a"])
-        self.palette_bar = PixColorPalette(palette_colors, self.current_color, self)
+        self.palette_bar = ColorPalette(palette_colors, self.current_color, self)
         self.palette_bar.hide()
         self.palette_bar.colorChanged.connect(self._on_color_changed)
         self.palette_bar.widthChanged.connect(self._on_width_changed)
@@ -736,10 +732,10 @@ class CaptureOverlay(QWidget):
 
         if force_mosaic and self.mosaic_pixel_qimg is None and not self.crop_base_qimg.isNull():
             block_sz = int(self.config.get("Mark.Mosaic.BlockSize", 12))
-            self.mosaic_pixel_qimg = PixVisionEngine.build_mosaic_cache(
+            self.mosaic_pixel_qimg = ImageVisionEngine.build_mosaic_cache(
                 self.crop_base_qimg, block_sz, "pixelate"
             )
-            self.mosaic_blur_qimg = PixVisionEngine.build_mosaic_cache(
+            self.mosaic_blur_qimg = ImageVisionEngine.build_mosaic_cache(
                 self.crop_base_qimg, block_sz, "blur"
             )
 
@@ -1374,7 +1370,7 @@ class CaptureOverlay(QWidget):
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.LeftButton and self.state == self.STATE_LOCKED:
-            # 会员专属功能：双击箭头标注添加标注说明文字 (Arrow Comment)
+            # 标注功能：双击箭头标注添加标注说明文字 (Arrow Comment)
             if self.selection_rect.contains(event.pos()):
                 local_annot_pt = QPointF(event.pos() - self.selection_rect.topLeft())
                 for ann in reversed(self.annotations):
@@ -1495,7 +1491,7 @@ class CaptureOverlay(QWidget):
                 self._on_action_triggered("save")
             return
 
-        # 会员专属功能快捷键：Ctrl+Q 翻译 / Shift+Q 表格识别 / Shift+F 公式识别 / Shift+B 条码识别 / R 屏幕录制
+        # 扩展功能快捷键：Ctrl+Q 翻译 / Shift+Q 表格识别 / Shift+F 公式识别 / Shift+B 条码识别 / R 屏幕录制
         if self.state == self.STATE_LOCKED and not self.inline_text_edit.isVisible():
             if key == Qt.Key_Q and (mods & Qt.ControlModifier):
                 self._on_action_triggered("translate")
@@ -1529,7 +1525,7 @@ class CaptureOverlay(QWidget):
             self._on_action_triggered("long_shot")
             return
 
-        # 方向键 1px (按住 Shift 10px) 像素级微调光标或选区 (对应 PixKeyMouse.dll!AdjustMouseByKey)
+        # 方向键 1px (按住 Shift 10px) 像素级微调光标或选区
         step = 10 if (mods & Qt.ShiftModifier) else 1
         dx, dy = 0, 0
         if key == Qt.Key_Left:
@@ -1543,7 +1539,7 @@ class CaptureOverlay(QWidget):
 
         if dx != 0 or dy != 0:
             if self.state == self.STATE_HOVER:
-                PixSystemUtils.adjust_mouse_by_key(dx, dy)
+                WindowSystem.adjust_mouse_by_key(dx, dy)
             elif self.state == self.STATE_LOCKED:
                 if self.selected_annotation is not None:
                     self.selected_annotation.translate(dx, dy)
@@ -1804,7 +1800,7 @@ class CaptureOverlay(QWidget):
                 self.update()
         elif action_name == "ocr":
             flat_img = self.render_final_crop()
-            text = PixOcrEngine.recognize_qimage(flat_img)
+            text = OcrEngine.recognize_qimage(flat_img)
             dlg = OcrResultDialog(text, flat_img, self)
             dlg.exec_()
         elif action_name == "translate":

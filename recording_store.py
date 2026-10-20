@@ -1,0 +1,148 @@
+# -*- coding: utf-8 -*-
+"""录屏原始帧的磁盘暂存与惰性剪辑视图，不在列表中保留整段像素。"""
+import os
+import shutil
+import tempfile
+import threading
+from task_control import check_cancelled
+from collections.abc import Sequence
+from PIL import Image, GifImagePlugin
+
+
+class FrameView(Sequence):
+    def __init__(self, source, indices):
+        self.source = source
+        self.indices = indices
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return FrameView(self.source, self.indices[index])
+        return self.source[self.indices[index]]
+
+
+class DiskFrameStore(Sequence):
+    """顺序写入、按索引读取无损 RGB/RGBA 像素；关闭时自动删除临时文件。"""
+    def __init__(self, directory=None, reserve_bytes=512 * 1024 * 1024):
+        self.directory = directory or tempfile.gettempdir()
+        self.reserve_bytes = reserve_bytes
+        self._file = None
+        self._entries = []
+        self.disk_bytes = 0
+        self.closed = False
+        self._lock = threading.RLock()
+        self._readers = 0
+
+    def __len__(self):
+        return len(self._entries)
+
+    def append(self, image):
+        with self._lock:
+            if self.closed:
+                raise OSError("录制缓存已关闭")
+            if image.mode not in ("RGB", "RGBA"):
+                image = image.convert("RGB")
+            length = image.width * image.height * len(image.getbands())
+            if shutil.disk_usage(self.directory).free < self.reserve_bytes + length:
+                raise OSError("临时磁盘剩余空间不足，已停止录制；已录制内容仍可导出。")
+            if self._file is None:
+                self._file = tempfile.TemporaryFile(prefix="LumiPin-record-", suffix=".raw", dir=self.directory, buffering=0)
+            payload = image.tobytes()
+            self._file.seek(self.disk_bytes)
+            try:
+                remaining = memoryview(payload)
+                while remaining:
+                    written = self._file.write(remaining)
+                    if not written:
+                        raise OSError("无法写入录制缓存")
+                    remaining = remaining[written:]
+            except OSError:
+                self._file.truncate(self.disk_bytes)
+                raise
+            self._entries.append((self.disk_bytes, length, image.size, image.mode))
+            self.disk_bytes += length
+
+    def __getitem__(self, index):
+        with self._lock:
+            if isinstance(index, slice):
+                return FrameView(self, range(len(self))[index])
+            offset, length, size, mode = self._entries[index]
+            self._file.seek(offset)
+            payload = self._file.read(length)
+            if len(payload) != length:
+                raise OSError("录制缓存不完整，无法读取这一帧")
+            return Image.frombytes(mode, size, payload)
+
+    def clear(self):
+        with self._lock:
+            if self._readers:
+                raise OSError("导出任务尚未结束，请稍候再录制")
+            if self._file is not None:
+                self._file.seek(0)
+                self._file.truncate(0)
+            self._entries.clear()
+            self.disk_bytes = 0
+            self.closed = False
+
+    def retain_reader(self):
+        with self._lock:
+            if self.closed:
+                raise OSError("录制缓存已关闭")
+            self._readers += 1
+        released = False
+        def release():
+            nonlocal released
+            with self._lock:
+                if released:
+                    return
+                released = True
+                self._readers -= 1
+                if self.closed and not self._readers:
+                    self._close_file()
+        return release
+
+    def _close_file(self):
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+        self._entries.clear()
+        self.disk_bytes = 0
+
+    def close(self):
+        with self._lock:
+            self.closed = True
+            if not self._readers:
+                self._close_file()
+
+    def __del__(self):
+        self.close()
+
+
+def export_gif_stream(frames, path, durations, cancel=None, progress=None):
+    """逐帧编码 GIF，避免 Pillow 的 save_all 在内部累积全部帧。"""
+    if not frames:
+        raise ValueError("没有可导出的帧")
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, temporary = tempfile.mkstemp(prefix=".LumiPin-gif-", suffix=".gif", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            for i, source in enumerate(frames):
+                check_cancelled(cancel)
+                frame = source.convert("RGB").quantize(colors=256)
+                if i == 0:
+                    blocks, _ = GifImagePlugin.getheader(frame, info={"loop": 0})
+                    for block in blocks:
+                        output.write(block)
+                duration = durations if isinstance(durations, int) else durations[i]
+                for block in GifImagePlugin.getdata(frame, duration=duration, disposal=2, include_color_table=True):
+                    output.write(block)
+                if progress:
+                    progress(i + 1, len(frames))
+            output.write(b";")
+        check_cancelled(cancel)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)

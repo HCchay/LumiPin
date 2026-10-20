@@ -14,7 +14,6 @@ if exist "%PYTHONW_PATH%" (
 )
 
 if "%~1"=="" (
-    "%PY_EXE%" "main.py" --quit >nul 2>&1
     start "" "%PY_EXE%" "main.py"
 ) else (
     start "" "%PY_EXE%" "main.py" %*

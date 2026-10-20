@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-界面主题、排版令牌与 DPI 缩放工具 (对应逆向模块: PixStyle.dll)
+界面主题、排版令牌与 DPI 缩放工具
 
 设计规范来源：
 - GitHub UI/UX Pro Max (nextlevelbuilder/ui-ux-pro-max-skill) Desktop Utility 设计系统
@@ -604,121 +604,93 @@ class VectorMicroAnimator:
         return SF(-0.85 * self.hover_t * (1.0 - self.press_t) + 0.85 * self.press_t)
 
 
-def animate_window_entrance(
-    widget,
-    slide_dy: int = 8,
-    duration_ms: int = 210,
-    spring: bool = False,
-    target_opacity: float = 1.0,
-    dy: int = None,
-    duration: int = None,
-) -> None:
-    """
-    为无边框 Apple HUD 窗口、菜单、工具栏或通知胶囊提供 100% 纯矢量入场动效：
-    - 仅驱动原生 windowOpacity 与窗口坐标，零位图重采样损耗
-    - spring=True 时采用 OutBack 弹簧物理曲线（适合顶部灵动胶囊与悬浮工作台）
-    """
-    from PyQt5.QtCore import QEasingCurve, QPoint, QVariantAnimation
+def _stop_window_motion(widget):
+    from PyQt5 import sip
+    for name in ("_lumipin_enter_anim", "_lumipin_exit_anim"):
+        previous = getattr(widget, name, None)
+        if previous is not None and not sip.isdeleted(previous):
+            previous.stop()
+            previous.deleteLater()
+        setattr(widget, name, None)
 
+
+def animate_window_entrance(
+    widget, slide_dy: int = 8, duration_ms: int = 210,
+    spring: bool = False, target_opacity: float = 1.0,
+    dy: int = None, duration: int = None,
+) -> None:
+    """使用 Qt 原生属性动画；窗口销毁时自动停止，不再逐帧回调 Python 窗口对象。"""
+    from PyQt5.QtCore import QEasingCurve, QPoint, QParallelAnimationGroup, QPropertyAnimation
     if dy is not None:
         slide_dy = dy
     if duration is not None:
         duration_ms = duration
-
-    if hasattr(widget, "_lumipin_exit_anim") and widget._lumipin_exit_anim is not None:
-        widget._lumipin_exit_anim.stop()
-    if hasattr(widget, "_lumipin_enter_anim") and widget._lumipin_enter_anim is not None:
-        widget._lumipin_enter_anim.stop()
-
+    _stop_window_motion(widget)
     end_pos = QPoint(widget.pos())
-    start_pos = QPoint(end_pos.x(), end_pos.y() + int(slide_dy))
     widget._lumipin_target_pos = end_pos
-
-    if slide_dy != 0:
-        widget.move(start_pos)
-    widget.setWindowOpacity(0.02)
-
-    anim = QVariantAnimation(widget)
-    anim.setDuration(max(60, int(duration_ms)))
-    anim.setStartValue(0.0)
-    anim.setEndValue(1.0)
-    curve = QEasingCurve(QEasingCurve.OutBack if spring else QEasingCurve.OutCubic)
-    if spring:
-        curve.setOvershoot(1.18)
-    anim.setEasingCurve(curve)
-
-    def _on_step(val):
-        t = float(val)
-        # OutBack 时 t 可能短暂超过 1.0，透明度严格钳制在 [0.0, target_opacity]
-        op = max(0.0, min(float(target_opacity), t * float(target_opacity)))
-        widget.setWindowOpacity(op)
-        if slide_dy != 0:
-            cur_y = int(round(start_pos.y() + (end_pos.y() - start_pos.y()) * t))
-            widget.move(end_pos.x(), cur_y)
-
-    def _on_done():
-        widget.setWindowOpacity(float(target_opacity))
-        if slide_dy != 0:
-            widget.move(end_pos)
-
-    anim.valueChanged.connect(_on_step)
-    anim.finished.connect(_on_done)
-    widget._lumipin_enter_anim = anim
-    anim.start()
+    group = QParallelAnimationGroup(widget)
+    opacity = QPropertyAnimation(widget, b"windowOpacity", group)
+    opacity.setDuration(max(60, int(duration_ms)))
+    opacity.setStartValue(0.02)
+    opacity.setEndValue(max(0.0, min(1.0, float(target_opacity))))
+    opacity.setEasingCurve(QEasingCurve.OutCubic)
+    group.addAnimation(opacity)
+    if slide_dy:
+        position = QPropertyAnimation(widget, b"pos", group)
+        position.setDuration(max(60, int(duration_ms)))
+        position.setStartValue(end_pos + QPoint(0, int(slide_dy)))
+        position.setEndValue(end_pos)
+        curve = QEasingCurve(QEasingCurve.OutBack if spring else QEasingCurve.OutCubic)
+        if spring:
+            curve.setOvershoot(1.18)
+        position.setEasingCurve(curve)
+        group.addAnimation(position)
+    widget._lumipin_enter_anim = group
+    group.start()
 
 
 def animate_window_exit(
-    widget,
-    slide_dy: int = -10,
-    duration_ms: int = 175,
-    on_finished=None,
-    dy: int = None,
-    duration: int = None,
+    widget, slide_dy: int = -10, duration_ms: int = 175,
+    on_finished=None, dy: int = None, duration: int = None,
 ) -> None:
-    """
-    为灵动通知胶囊、悬浮栏等提供丝滑退场动效（InCubic 上滑 + 渐隐，动画完毕后隐藏并恢复坐标与不透明度）。
-    """
-    from PyQt5.QtCore import QEasingCurve, QPoint, QVariantAnimation
-
+    """原生退场动画结束后隐藏窗口；回调只保留窗口弱引用。"""
+    import weakref
+    from PyQt5 import sip
+    from PyQt5.QtCore import QEasingCurve, QPoint, QParallelAnimationGroup, QPropertyAnimation
     if dy is not None:
         slide_dy = dy
     if duration is not None:
         duration_ms = duration
-
-    if hasattr(widget, "_lumipin_enter_anim") and widget._lumipin_enter_anim is not None:
-        widget._lumipin_enter_anim.stop()
-    if hasattr(widget, "_lumipin_exit_anim") and widget._lumipin_exit_anim is not None:
-        widget._lumipin_exit_anim.stop()
-
-    base_pos = getattr(widget, "_lumipin_target_pos", QPoint(widget.pos()))
+    _stop_window_motion(widget)
+    base_pos = QPoint(getattr(widget, "_lumipin_target_pos", widget.pos()))
     start_pos = QPoint(widget.pos())
-    end_pos = QPoint(start_pos.x(), start_pos.y() + int(slide_dy))
-    start_op = max(0.05, float(widget.windowOpacity()))
-
-    anim = QVariantAnimation(widget)
-    anim.setDuration(max(60, int(duration_ms)))
-    anim.setStartValue(0.0)
-    anim.setEndValue(1.0)
-    anim.setEasingCurve(QEasingCurve.InCubic)
-
-    def _on_step(val):
-        t = max(0.0, min(1.0, float(val)))
-        widget.setWindowOpacity(start_op * (1.0 - t))
-        if slide_dy != 0:
-            cur_y = int(round(start_pos.y() + (end_pos.y() - start_pos.y()) * t))
-            widget.move(start_pos.x(), cur_y)
-
-    def _on_done():
-        widget.hide()
-        widget.setWindowOpacity(1.0)
-        widget.move(base_pos)
+    group = QParallelAnimationGroup(widget)
+    opacity = QPropertyAnimation(widget, b"windowOpacity", group)
+    opacity.setDuration(max(60, int(duration_ms)))
+    opacity.setStartValue(max(0.05, float(widget.windowOpacity())))
+    opacity.setEndValue(0.0)
+    opacity.setEasingCurve(QEasingCurve.InCubic)
+    group.addAnimation(opacity)
+    if slide_dy:
+        position = QPropertyAnimation(widget, b"pos", group)
+        position.setDuration(max(60, int(duration_ms)))
+        position.setStartValue(start_pos)
+        position.setEndValue(start_pos + QPoint(0, int(slide_dy)))
+        position.setEasingCurve(QEasingCurve.InCubic)
+        group.addAnimation(position)
+    target_ref = weakref.ref(widget)
+    def finish():
+        target = target_ref()
+        if target is None or sip.isdeleted(target):
+            return
+        target.hide()
+        target.setWindowOpacity(1.0)
+        target.move(base_pos)
         if callable(on_finished):
             on_finished()
-
-    anim.valueChanged.connect(_on_step)
-    anim.finished.connect(_on_done)
-    widget._lumipin_exit_anim = anim
-    anim.start()
+    group.finished.connect(finish)
+    widget._lumipin_exit_anim = group
+    group.start()
 
 
 class MacToggleSwitch(_QCheckBox):
