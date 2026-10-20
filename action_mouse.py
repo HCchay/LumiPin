@@ -1,0 +1,134 @@
+"""侧键按下 / 右键划动唤出；状态机可隔离测试，原始输入仅由钩子线程处理。"""
+import ctypes
+from ctypes import wintypes
+import os
+import threading
+import logging
+from action_context import WindowsInput, INPUT, MOUSEINPUT
+
+
+class MouseGesture:
+    def __init__(self):
+        self.side = None
+        self.right = None
+
+    def feed(self, event, point, button, settings, allowed=True, drag_allowed=True):
+        """返回 (是否吞掉事件, 信号列表)。信号为 open / release / replay_right。"""
+        signals = []
+        if event == "side_down" and allowed and button == settings.get("mouse_button"):
+            self.side = button
+            return True, ["open"]
+        if event == "side_up" and self.side == button:
+            self.side = None
+            return True, ["release"]
+        if event == "right_down" and allowed and drag_allowed and settings.get("right_drag"):
+            self.right = (point, False, max(8, int(settings.get("drag_distance", 24))))
+            return True, []
+        if self.right:
+            start, triggered, threshold = self.right
+            if event == "move":
+                if allowed and not triggered and (point[0]-start[0])**2 + (point[1]-start[1])**2 >= threshold**2:
+                    self.right = (start, True, threshold)
+                    signals.append("open")
+                return False, signals
+            if event == "right_up":
+                self.right = None
+                return True, ["release"] if triggered else ["replay_right"]
+        return False, []
+
+
+class PanelMouseHook:
+    def __init__(self, opened, released, failed, outside=lambda point: None):
+        self.opened, self.released, self.failed = opened, released, failed
+        self.outside = outside
+        self.settings = {}
+        self.enabled = True
+        self.panel_visible = False
+        self.stopped = threading.Event()
+        self.ready = threading.Event()
+        self.thread_id = 0
+        self.thread = None
+        self.gesture = MouseGesture()
+        self.source = None
+
+    def start(self):
+        if self.thread:
+            return
+        self.thread = threading.Thread(target=self._run, daemon=True, name="LumiActionMouse")
+        self.thread.start()
+
+    def _run(self):
+        native = WindowsInput()
+        user, kernel = native.user, native.kernel
+        self.thread_id = kernel.GetCurrentThreadId()
+        proc_type = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        class MOUSE(ctypes.Structure):
+            _fields_ = [("point", wintypes.POINT), ("data", wintypes.DWORD), ("flags", wintypes.DWORD),
+                        ("time", wintypes.DWORD), ("extra", ctypes.c_size_t)]
+        user.SetWindowsHookExW.argtypes = [ctypes.c_int, proc_type, wintypes.HINSTANCE, wintypes.DWORD]
+        user.SetWindowsHookExW.restype = wintypes.HHOOK
+        user.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+        user.CallNextHookEx.restype = ctypes.c_ssize_t
+        user.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+        hook = None
+        def replay_right():
+            events = (INPUT * 2)(INPUT(type=0, mouse=MOUSEINPUT(flags=0x8)),
+                                 INPUT(type=0, mouse=MOUSEINPUT(flags=0x10)))
+            user.SendInput(2, events, ctypes.sizeof(INPUT))
+        def callback(code, message, pointer):
+            if code >= 0:
+                event = ctypes.cast(pointer, ctypes.POINTER(MOUSE)).contents
+                if not event.flags & 1:  # 合成输入（包括补发普通右键）不再参与识别。
+                    names = {0x200: "move", 0x204: "right_down", 0x205: "right_up",
+                             0x207: "side_down", 0x208: "side_up",
+                             0x20B: "side_down", 0x20C: "side_up"}
+                    name = names.get(message, "")
+                    button = "middle" if message in (0x207, 0x208) else ("x1" if event.data >> 16 == 1 else "x2")
+                    point = (event.point.x, event.point.y)
+                    if self.panel_visible and message in (0x201, 0x204):
+                        self.outside(point)
+                    allowed, drag_allowed = self.enabled, True
+                    if name.endswith("_down"):
+                        self.source = native.snapshot()
+                        allowed = allowed and (self.source.pid != os.getpid() or self.panel_visible)
+                        drag_allowed = (self.source.pid != os.getpid() and not native.modifiers_down()
+                                        and self.source.executable not in self.settings.get("drag_exclude", ()))
+                    swallow, signals = self.gesture.feed(name, point, button, self.settings, allowed, drag_allowed)
+                    for signal in signals:
+                        if signal == "open":
+                            self.opened(self.source, point)
+                        elif signal == "release":
+                            self.released(point)
+                        else:
+                            replay_right()
+                    if swallow:
+                        return 1
+            return user.CallNextHookEx(hook, code, message, pointer)
+        def guarded(code, message, pointer):
+            try:
+                return callback(code, message, pointer)
+            except Exception:
+                logging.exception("动作台鼠标事件处理失败")
+                return user.CallNextHookEx(hook, code, message, pointer)
+        self.proc = proc_type(guarded)
+        message = wintypes.MSG()
+        user.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)
+        hook = user.SetWindowsHookExW(14, self.proc, None, 0)
+        self.ready.set()
+        if not hook:
+            self.failed("鼠标入口注册失败，可先使用快捷键或工作台按钮")
+            return
+        try:
+            while not self.stopped.is_set() and user.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
+                user.TranslateMessage(ctypes.byref(message))
+                user.DispatchMessageW(ctypes.byref(message))
+        finally:
+            user.UnhookWindowsHookEx(hook)
+            if self.gesture.right and not self.gesture.right[1]:
+                replay_right()
+            self.gesture.right = None
+
+    def stop(self):
+        self.stopped.set()
+        if self.thread_id:
+            ctypes.WinDLL("user32").PostThreadMessageW(self.thread_id, 0x12, 0, 0)

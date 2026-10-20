@@ -82,6 +82,7 @@ class ExplorerGesture:
     def __init__(self, callback):
         self.callback = callback
         self.enabled = True
+        self.middle_enabled = True
         self.events = queue.Queue(maxsize=4)
         self.stop_event = threading.Event()
         self.thread_id = 0
@@ -113,7 +114,7 @@ class ExplorerGesture:
         hook = None
         def handler(code, wp, lp):
             try:
-                if code >= 0 and self.enabled and wp in (0x201, 0x207):
+                if code >= 0 and self.enabled and (wp == 0x201 or (wp == 0x207 and self.middle_enabled)):
                     event = ctypes.cast(lp, ctypes.POINTER(MOUSE)).contents
                     if not event.flags & 2:
                         point = event.pt

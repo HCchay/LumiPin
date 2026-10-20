@@ -1,0 +1,497 @@
+"""动作台：隐藏 Qt 窗口、虚拟前台输入和真实只读 Win32 ABI 检查，不触碰用户窗口。"""
+import os
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import main
+import ctypes
+import json
+import statistics
+import tempfile
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from PyQt5.QtCore import Qt, QPoint, QRect, QMimeData, QUrl
+from PyQt5.QtGui import QImage, QColor
+from PyQt5.QtWidgets import QApplication, QWidget, QPushButton
+from PyQt5.QtTest import QTest
+from config_manager import ConfigManager
+from action_context import WindowContext, ActionContext, SelectionCapture, WindowsInput, INPUT, parse_shortcut
+from action_registry import ActionRegistry, DEFAULT_ACTION_SETTINGS, EXECUTABLES
+from action_mouse import MouseGesture, PanelMouseHook
+from action_hub import ActionHub
+from action_settings import ActionSettingsPage
+from task_control import check_cancelled
+import ui_theme
+
+APP = QApplication.instance() or QApplication([])
+APP.setQuitOnLastWindowClosed(False)
+OUTPUT = Path(os.environ.get("LUMIPIN_ACTION_ARTIFACTS", str(Path(tempfile.gettempdir()) / "LumiPin-action-checks")))
+OUTPUT.mkdir(parents=True, exist_ok=True)
+
+class IsolatedClipboard:
+    """不使用系统剪贴板，避免测试覆盖用户内容或受其他进程剪贴板锁影响。"""
+    def __init__(self):
+        self.mime = QMimeData()
+
+    def mimeData(self):
+        return self.mime
+
+    def setMimeData(self, mime):
+        self.mime = mime
+
+    def setText(self, text):
+        self.mime = QMimeData()
+        self.mime.setText(text)
+
+    def text(self):
+        return self.mime.text()
+
+    def image(self):
+        value = self.mime.imageData()
+        return value if isinstance(value, QImage) else QImage()
+
+    def setImage(self, image):
+        self.mime = QMimeData()
+        self.mime.setImageData(image)
+
+
+def wait_until(check, timeout=4):
+    end = time.monotonic() + timeout
+    while not check() and time.monotonic() < end:
+        QTest.qWait(10)
+    if not check():
+        raise AssertionError("等待动作超时")
+    APP.processEvents()
+
+
+class FakeNative:
+    def __init__(self):
+        self.window = WindowContext(101, 12345, "photoshop.exe", "测试文档")
+        self.current = self.window.hwnd
+        self.exists = True
+        self.allow_restore = True
+        self.mods = False
+        self.sent = []
+        self.restores = []
+        self.sequence = 1
+        self.owner = self.window.pid
+        self.copy_text = "选中的文字"
+        self.copy_files = ()
+        self.copy_changes = True
+
+    def snapshot(self):
+        return self.window
+
+    def valid(self, window):
+        return self.exists and window.hwnd == self.window.hwnd and window.pid == self.window.pid
+
+    def foreground(self):
+        return self.current
+
+    def restore(self, window):
+        self.restores.append(window.hwnd)
+        if self.valid(window) and self.allow_restore:
+            self.current = window.hwnd
+            return True
+        return False
+
+    def modifiers_down(self):
+        return self.mods
+
+    def send_shortcut(self, window, keys):
+        if not self.valid(window) or self.current != window.hwnd:
+            raise ValueError("测试焦点丢失")
+        self.sent.append((window.hwnd, keys))
+        if keys == "Ctrl+C" and self.copy_changes:
+            mime = QMimeData()
+            if self.copy_files:
+                mime.setUrls([QUrl.fromLocalFile(p) for p in self.copy_files])
+            else:
+                mime.setText(self.copy_text)
+            QApplication.clipboard().setMimeData(mime)
+            self.sequence += 1
+
+    def clipboard_sequence(self):
+        return self.sequence
+
+    def clipboard_owner_pid(self):
+        return self.owner
+
+
+class MouseTests(unittest.TestCase):
+    def setUp(self):
+        self.g = MouseGesture()
+        self.settings = dict(DEFAULT_ACTION_SETTINGS)
+
+    def feed(self, event, point=(100, 100), button="x1", **kwargs):
+        return self.g.feed(event, point, button, self.settings, **kwargs)
+
+    def test_side_key_is_immediate_and_both_edges_are_consumed(self):
+        self.assertEqual(self.feed("side_down"), (True, ["open"]))
+        self.assertEqual(self.feed("side_up"), (True, ["release"]))
+        self.assertEqual(self.feed("side_down", button="x2"), (False, []))
+
+    def test_disabled_mouse_and_inactive_key_pass_through(self):
+        self.assertEqual(self.feed("side_down", allowed=False), (False, []))
+        self.settings["mouse_button"] = "none"
+        self.assertEqual(self.feed("side_down"), (False, []))
+        self.assertEqual(self.feed("right_down", drag_allowed=False), (False, []))
+
+    def test_right_click_is_replayed_once_without_opening_panel(self):
+        self.assertEqual(self.feed("right_down"), (True, []))
+        self.assertEqual(self.feed("move", (105, 108)), (False, []))
+        self.assertEqual(self.feed("right_up"), (True, ["replay_right"]))
+        self.assertEqual(self.feed("right_up"), (False, []))
+
+    def test_right_drag_opens_before_release_and_never_replays_context_menu(self):
+        self.feed("right_down")
+        self.assertEqual(self.feed("move", (124, 100)), (False, ["open"]))
+        self.assertEqual(self.feed("move", (160, 100)), (False, []))
+        self.assertEqual(self.feed("right_up", (160, 100)), (True, ["release"]))
+
+    def test_disabling_during_press_still_consumes_matching_release(self):
+        self.feed("side_down")
+        self.settings["mouse_button"] = "none"
+        self.assertEqual(self.feed("side_up", allowed=False), (True, ["release"]))
+        self.feed("right_down")
+        self.assertEqual(self.feed("move", (160, 100), allowed=False), (False, []))
+        self.assertEqual(self.feed("right_up", allowed=False), (True, ["replay_right"]))
+
+    def test_native_hook_can_install_and_shutdown_without_intercepting_input(self):
+        errors = []
+        hook = PanelMouseHook(lambda *args: None, lambda *args: None, errors.append)
+        hook.enabled = False
+        hook.start()
+        try:
+            self.assertTrue(hook.ready.wait(2))
+            self.assertEqual(errors, [])
+        finally:
+            hook.stop()
+            hook.thread.join(2)
+        self.assertFalse(hook.thread.is_alive())
+
+    def test_win32_abi_and_invalid_window_fail_closed(self):
+        self.assertEqual(ctypes.sizeof(INPUT), 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28)
+        native = WindowsInput()
+        self.assertFalse(native.restore(WindowContext()))
+        with self.assertRaises(ValueError):
+            native.send_shortcut(WindowContext(), "Ctrl+S")
+        self.assertEqual(parse_shortcut("Shift+Ctrl+Q"), [0x10, 0x11, ord("Q")])
+        with self.assertRaises(ValueError):
+            parse_shortcut("Ctrl+BadKey")
+        from win_utils import VK_MAP
+        self.assertEqual(VK_MAP["F24"], parse_shortcut("F24")[-1])
+        releases = []
+        def partial_send(count, events, size):
+            releases.append([(events[i].keyboard.vk, events[i].keyboard.flags) for i in range(count)])
+            return 1 if len(releases) == 1 else count
+        with patch.object(native, "valid", return_value=True), \
+                patch.object(native, "foreground", return_value=101), \
+                patch.object(native, "modifiers_down", return_value=False), \
+                patch.object(native.user, "SendInput", side_effect=partial_send):
+            with self.assertRaises(ValueError):
+                native.send_shortcut(WindowContext(101, 1), "Ctrl+S")
+        self.assertEqual(releases[1], [(ord("S"), 2), (0x11, 2)])
+
+
+class ContextTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(QApplication, "clipboard", return_value=IsolatedClipboard()))
+        self.native = FakeNative()
+        self.capture = SelectionCapture(self.native)
+        self.results, self.errors = [], []
+        self.capture.ready.connect(self.results.append)
+        self.capture.failed.connect(self.errors.append)
+        QApplication.clipboard().setText("原剪贴板")
+
+    def tearDown(self):
+        self.capture.cancel()
+
+    def test_selected_text_is_returned_and_original_clipboard_restored(self):
+        self.capture.start(self.native.window, "selection_text")
+        self.assertEqual(self.results[0].text, "选中的文字")
+        self.assertEqual(self.results[0].source, "selection")
+        self.assertEqual(QApplication.clipboard().text(), "原剪贴板")
+
+    def test_file_selection_preserves_unicode_paths(self):
+        self.native.copy_files = (r"C:\素材\角色 图.png", r"C:\素材\背景.png")
+        self.capture.start(self.native.window, "selection_files")
+        self.assertEqual(self.results[0].files, self.native.copy_files)
+        self.assertEqual(QApplication.clipboard().text(), "原剪贴板")
+
+    def test_no_copy_change_never_uses_unrelated_old_clipboard(self):
+        self.native.copy_changes = False
+        self.capture.start(self.native.window, "selection_text")
+        self.capture.deadline = 0
+        self.capture._poll()
+        self.assertEqual(self.results, [])
+        self.assertTrue(self.errors)
+        self.assertEqual(QApplication.clipboard().text(), "原剪贴板")
+
+    def test_foreground_change_and_external_clipboard_write_abort(self):
+        self.native.copy_changes = False
+        self.capture.start(self.native.window, "selection_text")
+        self.native.sequence += 1
+        self.native.owner = 9999
+        QApplication.clipboard().setText("用户新复制")
+        self.capture._poll()
+        self.assertEqual(self.results, [])
+        self.assertEqual(QApplication.clipboard().text(), "用户新复制")
+        self.capture.start(self.native.window, "selection_text")
+        self.native.current = 999
+        self.capture._poll()
+        self.assertFalse(self.capture.active)
+
+    def test_terminal_never_receives_ctrl_c_and_held_modifiers_wait(self):
+        self.capture.start(WindowContext(101, 12345, "pwsh.exe"), "selection_text")
+        self.assertEqual(self.native.sent, [])
+        self.native.mods = True
+        self.capture.start(self.native.window, "selection_text")
+        self.assertEqual(self.native.sent, [])
+        self.native.mods = False
+        self.capture._poll()
+        self.assertEqual(self.native.sent, [(101, "Ctrl+C")])
+
+
+class PanelTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(QApplication, "clipboard", return_value=IsolatedClipboard()))
+        self.tmp = tempfile.TemporaryDirectory()
+        self.config = ConfigManager(self.tmp.name)
+        self.native = FakeNative()
+        self.controller = SimpleNamespace(config=self.config, active_overlay=None,
+            execute_command=Mock(), open_settings=Mock(), hud_toast=SimpleNamespace(show_toast=Mock()),
+            pin_from_file=Mock(return_value=True), create_pin_window=Mock(),
+            search=SimpleNamespace(gesture=SimpleNamespace(middle_enabled=True)))
+        self.hub = ActionHub(self.controller, start=False, native=self.native)
+        self.hub.panel.setAttribute(Qt.WA_DontShowOnScreen)
+
+    def tearDown(self):
+        self.hub.close()
+        self.hub.worker._pool.shutdown(wait=True)
+        self.hub.panel.deleteLater()
+        APP.processEvents()
+        self.tmp.cleanup()
+
+    def show(self):
+        self.hub.show(point=QPoint(200, 200))
+        APP.processEvents()
+        self.assertTrue(self.hub.panel.isVisible())
+
+    def test_lazy_open_profile_filter_and_keyboard_search(self):
+        with patch("action_hub.clipboard_context", side_effect=AssertionError("唤出不应读取剪贴板")):
+            self.show()
+        panel = self.hub.panel
+        ids = [panel.list.item(i).data(Qt.UserRole).id for i in range(panel.list.count())]
+        self.assertIn("photoshop.save", ids)
+        self.assertNotIn("unity.save", ids)
+        QTest.keyClicks(panel.query, "capture")
+        self.assertEqual(panel.list.count(), 1)
+        QTest.keyClick(panel.query, Qt.Key_Return)
+        self.controller.execute_command.assert_called_once_with("capture")
+        self.assertFalse(panel.isVisible())
+
+    def test_arrow_keys_and_escape_restore_source_without_execution(self):
+        self.show()
+        panel = self.hub.panel
+        QTest.keyClick(panel.query, Qt.Key_Down)
+        self.assertEqual(panel.list.currentRow(), 1)
+        QTest.keyClick(panel.query, Qt.Key_Escape)
+        self.assertFalse(panel.isVisible())
+        self.assertEqual(self.native.restores[-1], 101)
+        self.controller.execute_command.assert_not_called()
+
+    def test_mouse_click_runs_single_action_and_release_can_run_hovered_action(self):
+        self.show()
+        panel = self.hub.panel
+        target = panel.list.visualItemRect(panel.list.item(0)).center()
+        QTest.mouseClick(panel.list.viewport(), Qt.LeftButton, pos=target)
+        self.controller.execute_command.assert_called_once_with("capture")
+        self.show()
+        self.hub.settings["release_to_run"] = True
+        point = panel.list.viewport().mapToGlobal(target)
+        self.hub._mouse_release((point.x(), point.y()))
+        self.assertEqual(self.controller.execute_command.call_count, 2)
+
+    def test_order_favorites_persist_and_filtered_reorder_is_disabled(self):
+        self.show()
+        panel = self.hub.panel
+        panel.list.move_row(0, 2)
+        self.assertEqual(panel.list.item(2).data(Qt.UserRole).id, "capture")
+        self.hub._favorite("history")
+        self.assertEqual(panel.list.item(0).data(Qt.UserRole).id, "history")
+        stored = ConfigManager(self.tmp.name).get("Actions")
+        self.assertIn("history", stored["favorites"])
+        self.assertEqual(stored["order"][2], "capture")
+        panel.query.setText("capture")
+        previous = list(self.hub.settings["order"])
+        panel._reordered()
+        self.assertEqual(self.hub.settings["order"], previous)
+
+    def test_outside_click_dismisses_without_stealing_other_app_focus(self):
+        self.show()
+        self.hub._outside_clicked((-9999, -9999))
+        self.assertFalse(self.hub.panel.isVisible())
+        self.assertFalse(self.native.restores)
+
+    def test_hotkey_dispatch_waits_for_modifier_release_and_checks_foreground(self):
+        self.show()
+        self.native.mods = True
+        self.hub.run("photoshop.save")
+        self.assertFalse(self.native.sent)
+        self.native.mods = False
+        self.hub._send_keys()
+        self.assertEqual(self.native.sent, [(101, "Ctrl+S")])
+        self.show()
+        self.native.allow_restore = False
+        self.hub.run("photoshop.undo")
+        self.assertEqual(len(self.native.sent), 1)
+        self.assertTrue(self.hub.panel.retry_btn.isVisible())
+
+    def test_transform_runs_and_cancel_discards_late_clipboard_result(self):
+        QApplication.clipboard().setText("A\n\nB  ")
+        self.show()
+        self.hub.run("text.clean")
+        wait_until(lambda: not self.hub.worker.busy)
+        self.assertEqual(QApplication.clipboard().text(), "A\nB")
+        gate, started = threading.Event(), threading.Event()
+        def delayed(kind, text, cancel):
+            started.set()
+            gate.wait(2)
+            check_cancelled(cancel)
+            return "late"
+        self.show()
+        with patch("action_hub.transform_text", side_effect=delayed):
+            self.hub.run("text.clean")
+            self.assertTrue(started.wait(1))
+            self.hub.cancel()
+            gate.set()
+            self.hub.worker.future.result(2)
+            APP.processEvents()
+        self.assertEqual(QApplication.clipboard().text(), "A\nB")
+
+    def test_transform_failure_preserves_input_for_retry(self):
+        QApplication.clipboard().setText('{"a":1}')
+        self.show()
+        with patch("action_hub.transform_text", side_effect=ValueError("临时失败")):
+            self.hub.run("text.json")
+            wait_until(lambda: not self.hub.worker.busy)
+        self.assertEqual(self.hub.context.text, '{"a":1}')
+        self.assertTrue(self.hub.panel.retry_btn.isVisible())
+        self.hub.retry()
+        wait_until(lambda: not self.hub.worker.busy)
+        self.assertEqual(json.loads(QApplication.clipboard().text()), {"a": 1})
+
+    def test_new_clipboard_during_processing_is_not_overwritten(self):
+        QApplication.clipboard().setText("input")
+        self.show()
+        gate, started = threading.Event(), threading.Event()
+        def delayed(*args):
+            started.set()
+            gate.wait(2)
+            return "result"
+        with patch("action_hub.transform_text", side_effect=delayed), patch.object(self.hub, "_show_dialog") as show_result:
+            self.hub.run("text.clean")
+            self.assertTrue(started.wait(1))
+            QApplication.clipboard().setText("new clipboard")
+            self.native.sequence += 1
+            gate.set()
+            wait_until(lambda: not self.hub.worker.busy)
+            self.assertEqual(QApplication.clipboard().text(), "new clipboard")
+            show_result.assert_called_once()
+            show_result.call_args.args[0].deleteLater()
+
+    def test_file_action_receives_selected_paths_and_context_guard_blocks_other_profile(self):
+        self.native.window = WindowContext(101, 12345, "explorer.exe", "素材")
+        self.native.copy_files = (r"C:\素材\角色.png",)
+        self.show()
+        self.hub.run("photoshop.save")
+        self.assertFalse(self.native.sent)
+        self.hub.run("explorer.paths")
+        self.assertEqual(QApplication.clipboard().text(), r"C:\素材\角色.png")
+
+    def test_plain_text_translation_uses_snapshot_without_requiring_screenshot(self):
+        QApplication.clipboard().setText("Player settings")
+        self.show()
+        from pro_features import TranslateDialog
+        dialogs = []
+        def show_hidden(dialog):
+            dialog.setAttribute(Qt.WA_DontShowOnScreen)
+            dialogs.append(dialog)
+            self.hub.panel.set_busy(False)
+            dialog._run_translation()
+        with patch.object(self.hub, "_show_dialog", side_effect=show_hidden), \
+                patch("pro_features.translate_text_cached", return_value="玩家设置"):
+            self.hub.run("translate.clipboard")
+            wait_until(lambda: dialogs and not dialogs[0].task.busy)
+            dialog = dialogs[0]
+            self.assertEqual(dialog.dst_edit.toPlainText(), "玩家设置")
+            self.assertTrue(dialog.src_qimg.isNull())
+            self.assertEqual(dialog.status_lbl.text(), "翻译完成")
+            self.assertEqual(self.config.history_store.records(), [])
+            dialog.done(0)
+            dialog.task._pool.shutdown(wait=True)
+            dialog.deleteLater()
+
+    def test_trigger_settings_and_existing_hotkey_collision(self):
+        page = ActionSettingsPage(self.config)
+        self.assertEqual(page.value()["mouse_button"], "x1")
+        page.hotkey.setText("Ctrl+Oops")
+        with self.assertRaises(ValueError):
+            page.value()
+        dialog = main.ConfigurationWindow(self.config, None)
+        dialog.actions_page.hotkey.setText("Ctrl+1")
+        with patch("PyQt5.QtWidgets.QMessageBox.warning") as warning:
+            dialog._save_all()
+        warning.assert_called_once()
+        self.assertEqual(self.config.get("Actions.hotkey"), "Ctrl+Alt+Q")
+        dialog.reject()
+        page.deleteLater()
+
+    def test_panel_bounds_render_and_warm_open_timings(self):
+        old = ui_theme._scale_cache
+        timings = []
+        try:
+            for scale in (1, 1.5, 2):
+                ui_theme._scale_cache = scale
+                for mode in ("light", "dark"):
+                    ui_theme.set_theme_mode(mode)
+                    ui_theme.apply_app_theme(APP)
+                    # 控件固定尺寸随创建时缩放，使用新窗口验证。
+                    from action_panel import ActionPanel
+                    panel = ActionPanel(ActionRegistry())
+                    panel.setAttribute(Qt.WA_DontShowOnScreen)
+                    panel.present("photoshop", [], ["capture"], QPoint(99999, 99999))
+                    APP.processEvents()
+                    self.assertTrue(panel.screen().availableGeometry().contains(panel.geometry()))
+                    self.assertEqual(panel.list.visualItemRect(panel.list.item(0)).top(),
+                                     panel.list.visualItemRect(panel.list.item(2)).top())
+                    for button in panel.findChildren(QPushButton):
+                        if button.isVisible():
+                            bounds = QRect(button.mapTo(panel, QPoint()), button.size())
+                            self.assertTrue(panel.rect().contains(bounds))
+                    panel.grab().save(str(OUTPUT / f"actions-{mode}-{scale:g}.png"))
+                    panel.hide()
+                    panel.deleteLater()
+            ui_theme._scale_cache = 1
+            for i in range(30):
+                self.hub.show(point=QPoint(300, 200))
+                APP.processEvents()
+                timings.append(self.hub.last_show_ms)
+                self.hub.panel.hide()
+            (OUTPUT / "panel-performance.json").write_text(json.dumps({
+                "runs": len(timings), "median_prepare_and_show_ms": statistics.median(timings),
+                "max_prepare_and_show_ms": max(timings),
+                "boundary": "hidden Qt render; excludes physical mouse hook scheduling and real display latency"
+            }, indent=2), encoding="utf-8")
+            self.assertLess(statistics.median(timings), 100)
+        finally:
+            ui_theme._scale_cache = old
+            ui_theme.apply_app_theme(APP)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

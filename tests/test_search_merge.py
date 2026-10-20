@@ -521,8 +521,10 @@ class InteractionTests(unittest.TestCase):
         config = self.controller.config
         config.set("System.ShowFloatingDock", False)
         with ExitStack() as stack:
+            from action_hub import ActionHub
             stack.enter_context(patch("main.ConfigManager", return_value=config))
             stack.enter_context(patch("main.SearchHub", side_effect=lambda ctrl: SearchHub(ctrl, start=False, legacy=self.base / "missing")))
+            stack.enter_context(patch("main.ActionHub", side_effect=lambda ctrl: ActionHub(ctrl, start=False)))
             stack.enter_context(patch("main.QSystemTrayIcon.show"))
             stack.enter_context(patch("main.QTcpServer.listen", return_value=False))
             stack.enter_context(patch("main.GlobalShortcutManager.register_shortcut", return_value=1))
@@ -530,6 +532,7 @@ class InteractionTests(unittest.TestCase):
             controller = main.LumiPinController(APP)
             controller.dock.setAttribute(Qt.WA_DontShowOnScreen)
             controller.search.window.setAttribute(Qt.WA_DontShowOnScreen)
+            controller.actions.panel.setAttribute(Qt.WA_DontShowOnScreen)
             try:
                 self.assertTrue(controller.pin_from_file(str(self.image_path)))
                 pin = controller.pin_windows[-1]
@@ -561,7 +564,7 @@ class InteractionTests(unittest.TestCase):
                     dlg.stack.setCurrentIndex(3)
                     dlg.show()
                     APP.processEvents()
-                    self.assertEqual(dlg.stack.count(), 4)
+                    self.assertEqual(dlg.stack.count(), 5)
                     dlg.grab().save(str(output / f"settings-{scale}-{mode}.png"))
                     self.assertEqual(dlg.search_page.value()["roots"], [str(self.root)])
                     dlg.reject()
@@ -569,6 +572,9 @@ class InteractionTests(unittest.TestCase):
                 ui_theme._scale_cache = previous
             finally:
                 controller._theme_watch_timer.stop()
+                controller.actions.close()
+                controller.actions.worker._pool.shutdown(wait=True)
+                controller.actions.panel.deleteLater()
                 APP.removeNativeEventFilter(controller.shortcut_mgr)
                 controller.search.close()
                 controller.search.service._maintenance.shutdown(wait=True)

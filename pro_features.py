@@ -2317,7 +2317,7 @@ class TranslateDialog(ProHudDialog):
         self._update_image_preview(image)
         self.dst_hdr.setText("译文 · " + dict(RecognitionEngine.TRANSLATE_LANGUAGES).get(target, target))
         self.status_lbl.setText("离线词典结果，仅供参考" if translated.startswith("【离线词典") else "翻译完成")
-        if self.config and not path:
+        if self.config and not path and not self.src_qimg.isNull():
             self.status_lbl.setText("翻译完成；历史未保存，可复制译文")
         self.retrans_btn.setText("重新翻译")
         if path:

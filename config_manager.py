@@ -9,12 +9,14 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List
 from history_store import HistoryStore
+from action_registry import DEFAULT_ACTION_SETTINGS
 from legacy_import import config_source, migrate_brand_defaults
 import tempfile
 from contextlib import suppress
 
 
 DEFAULT_CONFIG: Dict[str, Any] = {
+    "Actions": DEFAULT_ACTION_SETTINGS,
     "System": {
         "Version": "2.5.0.0",
         "Language": "zh_CN",

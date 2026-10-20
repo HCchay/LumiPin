@@ -49,7 +49,7 @@ def recognize_image(image, language="auto", cancel=None):
 
 def record_recognition(history, image, text, preferred_path="", translation="", max_count=25, cancel=None):
     check_cancelled(cancel)
-    if history is None or not text:
+    if history is None or not text or image is None or image.isNull():
         return preferred_path
     try:
         path = history.ensure_image(image, preferred_path, max_count)

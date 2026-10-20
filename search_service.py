@@ -15,6 +15,7 @@ from search_core.interop import FileAppPluginHost
 from legacy_import import search_source
 
 TOOL_ACTIONS = (
+    ("actions", "快捷动作台", "鼠标附近的快捷动作 · actions dongzuo"),
     ("capture", "截图", "框选屏幕 · capture screenshot jietu"),
     ("pin", "剪贴板贴图", "将剪贴板图片贴到屏幕 · paste pin tietu"),
     ("ocr", "截图识字", "框选屏幕并识别文字 · OCR shizi"),

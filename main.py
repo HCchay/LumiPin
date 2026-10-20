@@ -38,6 +38,7 @@ def _parse_cli_command(argv: List[str]) -> str:
             return f"pin-file:{arg.split('=', 1)[1]}"
         if clean in (
             "search",
+            "actions",
             "history",
             "capture",
             "shot",
@@ -122,6 +123,8 @@ from config_manager import ConfigManager
 from pin_window import OcrResultDialog, PinWindow
 from search_ui import SearchSettingsPage
 from search_hub import SearchHub
+from action_hub import ActionHub
+from action_settings import ActionSettingsPage
 from pro_features import RecorderVectorButton, RecorderVectorComboBox, VectorCardFrame
 from ui_theme import (
     FS,
@@ -733,6 +736,7 @@ class ConfigurationWindow(DarkHudDialog):
             ("capture", "#30D158", "截图与取色", 1),
             ("pin", "#FF9F0A", "贴图与水印", 2),
             ("magnifier", "#0071e3", "搜索与联动", 3),
+            ("keyboard", "#0071e3", "快捷动作", 4),
         ]
         for icon_name, badge_color, label_text, page_idx in nav_items:
             btn = SettingsNavButton(label_text, icon_name, badge_color, sidebar)
@@ -916,6 +920,8 @@ class ConfigurationWindow(DarkHudDialog):
 
         self.search_page = SearchSettingsPage(self.config, self.stack)
         self.stack.addWidget(self.search_page)
+        self.actions_page = ActionSettingsPage(self.config, self.stack)
+        self.stack.addWidget(self.actions_page)
 
         # 页面内容可滚动，底部保存与取消栏保留在可见工作区内。
         from PyQt5.QtWidgets import QScrollArea
@@ -1007,6 +1013,8 @@ class ConfigurationWindow(DarkHudDialog):
         self.apply_theme_styles()
         if hasattr(self, "search_page"):
             self.search_page.refresh_theme()
+        if hasattr(self, "actions_page"):
+            self.actions_page.refresh_theme()
         if self.parentWidget() is not None:
             self.parentWidget().setStyleSheet(get_adaptive_tooltip_qss())
             self.parentWidget().update()
@@ -1070,17 +1078,31 @@ class ConfigurationWindow(DarkHudDialog):
     def _save_all(self) -> None:
         try:
             search_settings = self.search_page.value()
+            actions_settings = self.actions_page.value()
             existing_hotkeys = [self.ed_cap1.text(), self.ed_cap2.text(),
                                self.ed_pin1.text(), self.ed_pin2.text(),
                                self.config.get("Hotkeys.RestoreLastCapture", ""),
                                self.config.get("Hotkeys.TogglePinThrough", "")]
             if search_settings["hotkey"].lower() in [k.strip().lower() for k in existing_hotkeys]:
                 raise ValueError("搜索快捷键与截图或贴图快捷键重复，请选择其他组合。")
+            from action_context import parse_shortcut
+            if actions_settings["hotkey"]:
+                action_keys = set(parse_shortcut(actions_settings["hotkey"]))
+                for other in existing_hotkeys + [search_settings["hotkey"]]:
+                    if not other.strip():
+                        continue
+                    try:
+                        other_keys = set(parse_shortcut(other))
+                    except ValueError:
+                        continue
+                    if action_keys == other_keys:
+                        raise ValueError("动作台快捷键与其他快捷键重复，请换一个组合。")
         except ValueError as exc:
             from PyQt5.QtWidgets import QMessageBox
             QMessageBox.warning(self, "设置未保存", str(exc))
             return
         self.config.set("Search", search_settings, auto_save=False)
+        self.config.set("Actions", actions_settings, auto_save=False)
         chosen_theme = str(self.cmb_theme_mode.currentData() or "system")
         set_theme_mode(chosen_theme)
         self.config.set("System.ThemeMode", chosen_theme, auto_save=False)
@@ -1496,6 +1518,11 @@ class FloatingLauncherDock(QWidget):
         row.addWidget(self.btn_cap)
 
         self.collapsible_btns: List[QWidget] = []
+        self.btn_actions = LauncherActionButton("keyboard", "动作", "", is_primary=False, parent=self)
+        self.btn_actions.setToolTip("鼠标附近的快捷动作台（侧键 / 右键划动 / Ctrl+Alt+Q）")
+        self.btn_actions.clicked.connect(lambda checked=False: self.app_ctrl.actions.toggle())
+        row.addWidget(self.btn_actions)
+        self.collapsible_btns.append(self.btn_actions)
         self.btn_search = LauncherActionButton("magnifier", "搜索", "", is_primary=False, parent=self)
         self.btn_search.setToolTip("搜索文件、图片与保存目录（双击 Ctrl）")
         self.btn_search.clicked.connect(lambda checked=False: self.app_ctrl.search.show())
@@ -1640,6 +1667,8 @@ class LumiPinController:
 
     def __init__(self, app: QApplication):
         self.app = app
+        from action_context import WindowsInput
+        self._action_initial_source = WindowsInput().snapshot()
         self.config = ConfigManager()
         set_theme_mode(self.config.get("System.ThemeMode", "system"))
         self._last_effective_dark: bool = is_dark_mode()
@@ -1662,6 +1691,8 @@ class LumiPinController:
         # 搜索模块复用同一 Qt 应用、托盘与全局快捷键管理器。
         self.search = SearchHub(self)
         self.app.aboutToQuit.connect(self.search.close)
+        self.actions = ActionHub(self)
+        self.app.aboutToQuit.connect(self.actions.close)
 
         # 2. 创建系统托盘图标与 100% 纯矢量右键菜单
         self.tray = QSystemTrayIcon(create_lumipin_app_icon(), self.app)
@@ -1843,6 +1874,8 @@ class LumiPinController:
             self.pin_from_file(filepath)
         elif low == "search":
             self.search.show()
+        elif low == "actions":
+            self.actions.toggle()
         elif low == "history":
             self.search.show(scope="history")
         elif low in ("capture", "shot"):
@@ -1873,7 +1906,9 @@ class LumiPinController:
         self.shortcut_mgr.unregister_all()
         self._hotkey_errors = []
         for key_path, handler in [
-            ("Search.hotkey", self.search.toggle),            ("Hotkeys.Capture", self.start_capture),
+            ("Actions.hotkey", self.actions.toggle),
+            ("Search.hotkey", self.search.toggle),
+            ("Hotkeys.Capture", self.start_capture),
             ("Hotkeys.CaptureAlt", self.start_capture),
             ("Hotkeys.PinClipboard", self.pin_from_clipboard),
             ("Hotkeys.PinClipboardAlt", self.pin_from_clipboard),
@@ -1891,6 +1926,8 @@ class LumiPinController:
 
     def _rebuild_tray_menu(self) -> None:
         self.tray_menu.clear()
+        actions_action = self.tray_menu.add_vector_action("快捷动作台", icon_name="keyboard", icon_color="#0071e3")
+        actions_action.triggered.connect(lambda checked=False: self.actions.toggle())
         search_action = self.tray_menu.add_vector_action("搜索文件与图片", icon_name="magnifier", icon_color="#0071e3")
         search_action.triggered.connect(lambda checked=False: self.search.show())
 
@@ -2220,14 +2257,16 @@ class LumiPinController:
             self.dock.hide()
         self._rebuild_tray_menu()
         self.search.apply_settings()
+        self.actions.apply_settings()
 
-    def open_settings(self, search_page=False) -> None:
+    def open_settings(self, search_page=False, action_page=False) -> None:
         dlg = ConfigurationWindow(
             self.config,
             on_saved_callback=self._on_settings_saved,
             parent=self.dock,
         )
         dlg.stack.setCurrentIndex(3) if search_page else None
+        dlg.stack.setCurrentIndex(4) if action_page else None
         dlg.exec_()
 
     def show_about(self) -> None:
@@ -2292,6 +2331,7 @@ class LumiPinController:
         dlg.exec_()
 
     def quit_app(self) -> None:
+        self.actions.close()
         self.search.close()
         if hasattr(self, "_theme_watch_timer") and self._theme_watch_timer.isActive():
             self._theme_watch_timer.stop()

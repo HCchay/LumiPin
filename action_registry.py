@@ -1,0 +1,82 @@
+"""动作声明与纯数据处理。新动作在此注册，不依赖面板布局或原窗口状态。"""
+from dataclasses import dataclass
+import json
+from task_control import check_cancelled
+
+DEFAULT_ACTION_SETTINGS = {
+    "hotkey": "Ctrl+Alt+Q", "mouse_button": "x1", "right_drag": True,
+    "drag_distance": 24, "release_to_run": False,
+    "drag_exclude": ["unity.exe", "photoshop.exe", "blender.exe"],
+    "order": [], "favorites": [],
+}
+
+
+@dataclass(frozen=True)
+class Action:
+    id: str
+    title: str
+    icon: str
+    kind: str
+    value: str = ""
+    input: str = "none"
+    profile: str = "general"
+    hint: str = ""
+    keywords: str = ""
+
+
+PROFILES = {"general": "通用", "explorer": "资源管理器", "photoshop": "Photoshop", "unity": "Unity"}
+EXECUTABLES = {"explorer.exe": "explorer", "photoshop.exe": "photoshop", "unity.exe": "unity"}
+
+ACTIONS = (
+    Action("capture", "截图标注", "capture", "command", "capture", keywords="screenshot jietu"),
+    Action("ocr", "截图识字", "ocr", "command", "ocr", keywords="OCR shizi"),
+    Action("translate.selection", "翻译选中文字", "translate", "translate", input="selection_text", hint="当前选区", keywords="fanyi"),
+    Action("translate.clipboard", "翻译剪贴板", "translate", "translate", input="clipboard", hint="文字或图片", keywords="fanyi jiantieban"),
+    Action("pin", "剪贴板贴图", "paste_pin", "pin", input="clipboard", keywords="tietu jiantieban"),
+    Action("search", "搜索文件", "magnifier", "command", "search", keywords="search sousuo"),
+    Action("history", "截图历史", "history", "command", "history", keywords="jietu lishi"),
+    Action("text.clean", "整理文本空行", "text", "transform", "clean", input="clipboard_text", hint="结果复制到剪贴板", keywords="zhengli wenben konghang"),
+    Action("text.json", "格式化 JSON", "text", "transform", "json", input="clipboard_text", hint="结果复制到剪贴板", keywords="geshihua"),
+    Action("explorer.paths", "复制文件路径", "copy", "paths", "paths", "selection_files", "explorer", "当前选中文件"),
+    Action("explorer.names", "复制文件名称", "copy", "paths", "names", "selection_files", "explorer", "当前选中文件"),
+    Action("explorer.pin", "选中图片贴图", "pin", "pin_file", input="selection_files", profile="explorer", hint="一次处理一张图片"),
+    Action("photoshop.save", "保存文档", "save", "keys", "Ctrl+S", profile="photoshop", hint="Ctrl+S", keywords="baocun wendang"),
+    Action("photoshop.undo", "撤销一步", "undo", "keys", "Ctrl+Z", profile="photoshop", hint="Ctrl+Z", keywords="chexiao"),
+    Action("photoshop.transform", "自由变换", "rect", "keys", "Ctrl+T", profile="photoshop", hint="Ctrl+T", keywords="ziyou bianhuan"),
+    Action("unity.save", "保存场景", "save", "keys", "Ctrl+S", profile="unity", hint="Ctrl+S", keywords="baocun changjing"),
+    Action("unity.undo", "撤销一步", "undo", "keys", "Ctrl+Z", profile="unity", hint="Ctrl+Z", keywords="chexiao"),
+    Action("unity.duplicate", "复制选中对象", "copy", "keys", "Ctrl+D", profile="unity", hint="Ctrl+D", keywords="fuzhi duixiang"),
+)
+
+
+class ActionRegistry:
+    def __init__(self, actions=ACTIONS):
+        self.actions = {a.id: a for a in actions}
+        if len(self.actions) != len(actions):
+            raise ValueError("动作标识重复")
+
+    def applicable(self, profile, order=(), favorites=(), query=""):
+        rank = {key: i for i, key in enumerate(order)}
+        original = {key: i for i, key in enumerate(self.actions)}
+        terms = query.casefold().split()
+        items = [a for a in self.actions.values() if a.profile in ("general", profile)
+                 and all(t in f"{a.title} {a.hint} {a.keywords} {a.id}".casefold() for t in terms)]
+        return sorted(items, key=lambda a: (a.profile != "general", a.id not in favorites,
+                                            rank.get(a.id, len(rank) + original[a.id])))
+
+
+def transform_text(kind, text, cancel):
+    check_cancelled(cancel)
+    if len(text) > 2_000_000:
+        raise ValueError("文本超过 200 万字符，请分段处理")
+    if kind == "json":
+        try:
+            result = json.dumps(json.loads(text), ensure_ascii=False, indent=2)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("JSON 格式不正确，请检查后重试") from exc
+    elif kind == "clean":
+        result = "\n".join(line.rstrip() for line in text.splitlines() if line.strip())
+    else:
+        raise ValueError("未注册的文本处理方式")
+    check_cancelled(cancel)
+    return result

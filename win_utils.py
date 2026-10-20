@@ -534,6 +534,8 @@ VK_MAP: Dict[str, int] = {
 }
 for c in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ":
     VK_MAP[c] = ord(c)
+# 与动作台设置支持的 F1–F24 保持一致，兼容鼠标驱动常用的扩展功能键。
+VK_MAP.update({f"F{i}": 0x70 + i - 1 for i in range(13, 25)})
 
 
 class GlobalShortcutManager(QAbstractNativeEventFilter):
