@@ -16,6 +16,7 @@ from PyQt5.QtTest import QTest
 from capture_overlay import CaptureOverlay
 from config_manager import ConfigManager
 from pin_window import OcrResultDialog
+from pro_features import TranslateDialog
 
 APP = QApplication.instance() or QApplication([])
 
@@ -49,6 +50,7 @@ class CaptureFlowTests(unittest.TestCase):
             dialog.show()
             return 0
         self.enterContext(patch.object(OcrResultDialog, 'exec_', new=show_result))
+        self.enterContext(patch.object(TranslateDialog, 'exec_', new=show_result))
 
     def tearDown(self):
         for dialog in self.dialogs:
@@ -62,8 +64,8 @@ class CaptureFlowTests(unittest.TestCase):
         APP.processEvents()
         self.tmp.cleanup()
 
-    def overlay(self, auto_ocr=True, connect=False):
-        overlay = CaptureOverlay(self.image, QRect(0, 0, 640, 400), self.detector, self.config, auto_ocr=auto_ocr)
+    def overlay(self, auto_ocr=True, connect=False, auto_translate=False):
+        overlay = CaptureOverlay(self.image, QRect(0, 0, 640, 400), self.detector, self.config, auto_ocr=auto_ocr, auto_translate=auto_translate)
         overlay.setAttribute(Qt.WA_DontShowOnScreen)
         self.windows.append(overlay)
         if connect:
@@ -101,6 +103,35 @@ class CaptureFlowTests(unittest.TestCase):
             self.assertEqual(records[0]['ocr_text'], '自动识字结果')
             overlay._on_action_triggered('ocr')
             self.assertEqual(len(self.dialogs), 1)
+
+    def test_capture_translation_submits_and_automatically_shows_translation(self):
+        with patch('pro_features.recognize_image', return_value=('Player settings', [])), \
+                patch('pro_features.translate_text_cached', return_value='玩家设置'):
+            overlay = self.overlay(auto_ocr=False, connect=True, auto_translate=True)
+            self.drag(overlay)
+            self.assertFalse(overlay.isVisible())
+            self.assertFalse(overlay.actions_bar.isVisible())
+            wait_until(lambda: self.dialogs and self.dialogs[0].dst_edit.toPlainText() == '玩家设置')
+            self.assertEqual(len(self.config.history_store.records()), 1)
+            overlay._on_action_triggered('translate')
+            self.assertEqual(len(self.dialogs), 1)
+
+    def test_capture_translation_command_and_keyboard_cancel(self):
+        with patch.object(self.controller, 'start_capture_with_delay') as start:
+            self.controller.execute_command('capture-translate')
+        start.assert_called_once_with(delay_ms=120, auto_translate=True)
+        overlay = self.overlay(auto_ocr=False, auto_translate=True)
+        results = []
+        overlay.captureCompleted.connect(lambda *args: results.append(args))
+        with patch.object(overlay, '_local_monitor_rect_at', return_value=QRect(0, 0, 640, 400)):
+            QTest.keyClick(overlay, Qt.Key_A, Qt.ControlModifier)
+        self.assertFalse(overlay.actions_bar.isVisible())
+        QTest.keyClick(overlay, Qt.Key_Return)
+        self.assertEqual(results[0][3], 'translate')
+        cancelled = self.overlay(auto_ocr=False, auto_translate=True)
+        cancelled.captureCompleted.connect(lambda *args: results.append(args))
+        QTest.keyClick(cancelled, Qt.Key_Escape)
+        self.assertEqual(len(results), 1)
 
     def test_window_click_submits_once_with_global_rect(self):
         overlay = self.overlay()
@@ -154,10 +185,11 @@ class CaptureFlowTests(unittest.TestCase):
         self.controller._do_start_capture = Mock()
         with patch('main.QTimer.singleShot', side_effect=lambda delay, callback: queued.append(callback)):
             self.controller.start_capture_with_delay(auto_ocr=True)
-            self.controller.start_capture_with_delay(auto_ocr=False)
+            self.controller.start_capture_with_delay(auto_ocr=False, auto_translate=True)
         for callback in queued:
             callback()
         self.assertEqual([c.kwargs['auto_ocr'] for c in self.controller._do_start_capture.call_args_list], [True, False])
+        self.assertEqual([c.kwargs['auto_translate'] for c in self.controller._do_start_capture.call_args_list], [False, True])
 
     def test_failed_ocr_stays_in_result_and_retry_needs_no_new_capture(self):
         with patch('pin_window.recognize_image', side_effect=RuntimeError('测试失败')):
@@ -189,8 +221,8 @@ class CaptureFlowTests(unittest.TestCase):
         self.controller.active_overlay = None
         self.controller.pin_windows = []
         self.controller.detector = SimpleNamespace(snapshot_all_win_rect=Mock())
-        def create(image, geometry, detector, config, auto_ocr=False):
-            return self.overlay(auto_ocr=auto_ocr)
+        def create(image, geometry, detector, config, auto_ocr=False, auto_translate=False):
+            return self.overlay(auto_ocr=auto_ocr, auto_translate=auto_translate)
         with patch('main.get_virtual_desktop_rect', return_value=QRect(0, 0, 640, 400)), \
                 patch('main.grab_screen_rect', return_value=self.image), \
                 patch('main.CaptureOverlay', side_effect=create):

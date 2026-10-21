@@ -1885,6 +1885,8 @@ class LumiPinController:
             self.pin_from_clipboard()
         elif low == "ocr":
             self.start_capture_with_delay(auto_ocr=True, delay_ms=120)
+        elif low == "capture-translate":
+            self.start_capture_with_delay(delay_ms=120, auto_translate=True)
         elif low == "restore":
             self.restore_last_history_pin()
         elif low == "toggle-dock":
@@ -2041,14 +2043,14 @@ class LumiPinController:
         if self._should_restore_dock and bool(self.config.get("System.ShowFloatingDock", True)):
             self.dock.show()
 
-    def start_capture_with_delay(self, auto_ocr: bool = False, delay_ms: int = 25) -> None:
+    def start_capture_with_delay(self, auto_ocr: bool = False, delay_ms: int = 25, auto_translate: bool = False) -> None:
         """从悬浮工作台、菜单或 Quicker 点击时，立即隐藏工作台并在指定延迟后抓取干净的全虚拟桌面"""
         self.search.hide_for_capture()
         was_dock_visible = self.dock.isVisible() and bool(self.config.get("System.ShowFloatingDock", True))
         if self.dock.isVisible():
             self.dock.hide()
             QApplication.processEvents()
-        QTimer.singleShot(int(delay_ms), lambda: self._do_start_capture(restore_dock=was_dock_visible, auto_ocr=auto_ocr))
+        QTimer.singleShot(int(delay_ms), lambda: self._do_start_capture(restore_dock=was_dock_visible, auto_ocr=auto_ocr, auto_translate=auto_translate))
 
     def start_capture(self) -> None:
         self.search.hide_for_capture()
@@ -2058,7 +2060,7 @@ class LumiPinController:
             QApplication.processEvents()
         QTimer.singleShot(15, lambda: self._do_start_capture(restore_dock=was_dock_visible))
 
-    def _do_start_capture(self, restore_dock: bool = True, auto_ocr: bool = False) -> None:
+    def _do_start_capture(self, restore_dock: bool = True, auto_ocr: bool = False, auto_translate: bool = False) -> None:
         if self.active_overlay is not None and self.active_overlay.isVisible():
             return
 
@@ -2082,7 +2084,7 @@ class LumiPinController:
         )
 
         # 3. 启动覆盖全虚拟桌面的 CaptureOverlay（支持选区跨屏幕自由移动与拉伸）
-        self.active_overlay = CaptureOverlay(full_qimg, virtual_geo, self.detector, self.config, auto_ocr=auto_ocr)
+        self.active_overlay = CaptureOverlay(full_qimg, virtual_geo, self.detector, self.config, auto_ocr=auto_ocr, auto_translate=auto_translate)
         self.active_overlay.captureCompleted.connect(self._on_capture_completed)
         self.active_overlay.destroyed.connect(self._restore_dock_if_needed)
         self.active_overlay.show()
@@ -2103,6 +2105,13 @@ class LumiPinController:
             self._restore_dock_if_needed()
             dlg = OcrResultDialog("", qimg, self.dock, config=self.config,
                                  history_path=history_path, auto_start=True)
+            dlg.exec_()
+            return
+
+        if action == "translate":
+            from pro_features import TranslateDialog
+            dlg = TranslateDialog(qimg, "", on_pin_image=lambda image: self.create_pin_window(image, global_rect.topLeft()),
+                                  parent=self.dock, config=self.config, history_path=history_path)
             dlg.exec_()
             return
 

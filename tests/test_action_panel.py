@@ -799,7 +799,7 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(QApplication.clipboard().text(), r"C:\素材\角色.png")
 
     def test_plain_text_translation_uses_snapshot_without_requiring_screenshot(self):
-        QApplication.clipboard().setText("Player settings")
+        self.native.copy_text = "Player settings"
         self.show()
         from pro_features import TranslateDialog
         dialogs = []
@@ -810,7 +810,7 @@ class PanelTests(unittest.TestCase):
             dialog._run_translation()
         with patch.object(self.hub, "_show_dialog", side_effect=show_hidden), \
                 patch("pro_features.translate_text_cached", return_value="玩家设置"):
-            self.hub.run("translate.clipboard")
+            self.hub.run("translate.selection")
             wait_until(lambda: dialogs and not dialogs[0].task.busy)
             dialog = dialogs[0]
             self.assertEqual(dialog.dst_edit.toPlainText(), "玩家设置")
@@ -820,6 +820,20 @@ class PanelTests(unittest.TestCase):
             dialog.done(0)
             dialog.task._pool.shutdown(wait=True)
             dialog.deleteLater()
+
+    def test_capture_translation_replaces_clipboard_and_preserves_layout(self):
+        self.config.set("Actions.order", ["pin", "translate.clipboard", "ocr"])
+        self.config.set("Actions.favorites", ["translate.clipboard"])
+        self.hub.apply_settings()
+        self.assertEqual(self.hub.settings["order"], ["pin", "translate.capture", "ocr"])
+        self.assertEqual(self.hub.settings["favorites"], ["translate.capture"])
+        self.assertNotIn("translate.clipboard", self.hub.registry.actions)
+        self.show()
+        with patch("action_hub.clipboard_context", side_effect=AssertionError("截图翻译无需剪贴板")):
+            self.hub.run("translate.capture")
+        self.controller.execute_command.assert_called_once_with("capture-translate")
+        self.assertFalse(self.hub.panel.isVisible())
+        self.assertFalse(self.hub.panel.busy)
 
     def test_trigger_settings_and_existing_hotkey_collision(self):
         page = ActionSettingsPage(self.config)

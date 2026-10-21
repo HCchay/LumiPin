@@ -32,7 +32,7 @@ ACTIONS = (
     Action("capture", "截图标注", "capture", "command", "capture", keywords="screenshot jietu"),
     Action("ocr", "截图识字", "ocr", "command", "ocr", keywords="OCR shizi"),
     Action("translate.selection", "翻译选中文字", "translate", "translate", input="selection_text", hint="当前选区", keywords="fanyi"),
-    Action("translate.clipboard", "翻译剪贴板", "translate", "translate", input="clipboard", hint="文字或图片", keywords="fanyi jiantieban"),
+    Action("translate.capture", "截图翻译", "translate", "command", "capture-translate", hint="框选后自动翻译", keywords="jietu fanyi screenshot"),
     Action("pin", "剪贴板贴图", "paste_pin", "pin", input="clipboard", keywords="tietu jiantieban"),
     Action("search", "搜索文件", "magnifier", "command", "search", keywords="search sousuo"),
     Action("history", "截图历史", "history", "command", "history", keywords="jietu lishi"),

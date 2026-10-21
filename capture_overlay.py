@@ -595,7 +595,7 @@ class CaptureOverlay(QWidget):
     HANDLE_L = 8
     HANDLE_MOVE = 9
 
-    def __init__(self, full_screen_qimg: QImage, virtual_geometry: QRect, detector: UiRegionDetector, config: ConfigManager, auto_ocr: bool = False):
+    def __init__(self, full_screen_qimg: QImage, virtual_geometry: QRect, detector: UiRegionDetector, config: ConfigManager, auto_ocr: bool = False, auto_translate: bool = False):
         super().__init__(None)
         self.full_qimg = full_screen_qimg
         # 预上传为显存 QPixmap，彻底避免每次 paintEvent 将百万像素 QImage 从内存拷往 GPU
@@ -605,6 +605,7 @@ class CaptureOverlay(QWidget):
         self.config = config
         # 每次截图单独持有用途，取消或并发唤出不会污染下一次普通截图。
         self.auto_ocr = bool(auto_ocr)
+        self.auto_action = "translate" if auto_translate else ("ocr" if auto_ocr else "")
         self._ocr_submitted = False
         self.dpr = full_screen_qimg.devicePixelRatio() or 1.0
 
@@ -906,9 +907,10 @@ class CaptureOverlay(QWidget):
             extra_part = f"{info_short}   Tab 切换层级"
         elif self.state == self.STATE_LOCKED:
             extra_part = "可拖拽平移  ·  双击复制"
-        if self.auto_ocr:
-            extra_part = {self.STATE_SELECTING: "松开自动识字 · Esc 取消",
-                          self.STATE_LOCKED: "Enter 识字 · Esc 取消"}.get(self.state, "框选识字 · Esc 取消")
+        if self.auto_action:
+            verb = "翻译" if self.auto_action == "translate" else "识字"
+            extra_part = {self.STATE_SELECTING: f"松开自动{verb} · Esc 取消",
+                          self.STATE_LOCKED: f"Enter {verb} · Esc 取消"}.get(self.state, f"框选{verb} · Esc 取消")
 
         font_size = make_font(12, bold=True, mono=True)
         font_extra = make_font(11, bold=False, mono=False)
@@ -1347,8 +1349,8 @@ class CaptureOverlay(QWidget):
 
             self.state = self.STATE_LOCKED
             self._refresh_crop_cache()
-            if self.auto_ocr:
-                self._on_action_triggered("ocr")
+            if self.auto_action:
+                self._on_action_triggered(self.auto_action)
                 return
             self._position_and_show_toolbars()
             self.update()
@@ -1401,7 +1403,7 @@ class CaptureOverlay(QWidget):
                 and self.selection_rect.contains(event.pos())
                 and self.config.get("Capture.CopyAndCloseOnDoubleClick", True)
             ):
-                self._on_action_triggered("ocr" if self.auto_ocr else "copy")
+                self._on_action_triggered(self.auto_action or "copy")
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
@@ -1413,7 +1415,7 @@ class CaptureOverlay(QWidget):
 
         if key in (Qt.Key_Return, Qt.Key_Enter) and self.state == self.STATE_LOCKED:
             if not self.inline_text_edit.isVisible():
-                self._on_action_triggered("ocr" if self.auto_ocr else "copy")
+                self._on_action_triggered(self.auto_action or "copy")
             return
 
         # Delete / Backspace 删除当前选中的标注图元
@@ -1436,8 +1438,9 @@ class CaptureOverlay(QWidget):
                 self.show_hud("已全选当前显示器 (再次按 Ctrl+A 全选双屏)", 1200)
             self.state = self.STATE_LOCKED
             self._refresh_crop_cache()
-            if self.auto_ocr:
-                self.show_hud("Enter 识字 · Ctrl+A 切换全屏范围 · Esc 取消", 1600)
+            if self.auto_action:
+                verb = "翻译" if self.auto_action == "translate" else "识字"
+                self.show_hud(f"Enter {verb} · Ctrl+A 切换全屏范围 · Esc 取消", 1600)
             else:
                 self._position_and_show_toolbars()
             self.update()
@@ -1568,7 +1571,7 @@ class CaptureOverlay(QWidget):
             self.palette_bar.move(self.palette_bar.pos() + delta)
 
     def _position_and_show_toolbars(self) -> None:
-        if self.auto_ocr:
+        if self.auto_action:
             return
         self.actions_bar.apply_theme()
         self.palette_bar.apply_theme()
@@ -1811,7 +1814,7 @@ class CaptureOverlay(QWidget):
                 self.annotations.append(item)
                 self.selected_annotation = item
                 self.update()
-        elif action_name == "ocr":
+        elif action_name == "ocr" or (action_name == "translate" and self.auto_action == "translate"):
             if self._ocr_submitted or self.selection_rect.isEmpty():
                 return
             self._ocr_submitted = True
@@ -1819,7 +1822,7 @@ class CaptureOverlay(QWidget):
             global_sel = self.selection_rect.translated(self.screen_geo.topLeft())
             # 先退出全屏遮罩，再由控制器显示结果并异步识别，不在界面线程等待 OCR。
             self.close()
-            self.captureCompleted.emit(flat_img, global_sel, list(self.annotations), "ocr")
+            self.captureCompleted.emit(flat_img, global_sel, list(self.annotations), action_name)
         elif action_name == "translate":
             flat_img = self.render_final_crop()
             dlg = TranslateDialog(flat_img, "", on_pin_image=self._emit_pinned_pro_image, parent=self)

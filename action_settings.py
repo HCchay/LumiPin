@@ -14,6 +14,10 @@ from action_registry import DEFAULT_ACTION_SETTINGS
 
 def action_settings(config):
     settings = dict(DEFAULT_ACTION_SETTINGS, **config.get("Actions", {}))
+    # 替换动作时沿用用户的收藏和排列位置。
+    for key in ("order", "favorites"):
+        settings[key] = list(dict.fromkeys("translate.capture" if item == "translate.clipboard" else item
+                                           for item in settings[key]))
     # 兼容此前固定文件的个人背景；新安装没有个人图片，默认使用纯色。
     if settings["background_mode"] is None:
         base = getattr(config, "base_dir", None)
