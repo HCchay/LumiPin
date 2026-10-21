@@ -611,6 +611,18 @@ class PanelTests(unittest.TestCase):
             self.assertLess(alphas[0], 100)
             self.assertEqual(alphas[-1], 255)
             self.assertEqual(alphas, sorted(alphas))
+            center, outer, inner = wheel.geometry_values()
+            # 分别检查两圈之间、中心周围，以及内外圈相邻扇区之间的透明间隔。
+            import math
+            gap_points = [center + QPointF(0, -outer*.59), center + QPointF(0, -(inner-ui_theme.S(2.5)))]
+            angle = math.radians(-67.5)
+            gap_points += [center + QPointF(math.cos(angle)*outer*r, math.sin(angle)*outer*r)
+                           for r in (.40, .80)]
+            for point in gap_points:
+                local = point.toPoint()
+                pixel = wheel.mapTo(panel, local)
+                self.assertEqual(rendered.pixelColor(pixel).alpha(), 0, pixel)
+                self.assertEqual(wheel.index_at(local), -1)
             cached = wheel._background_scaled.cacheKey()
             panel.grab()
             self.assertEqual(wheel._background_scaled.cacheKey(), cached)

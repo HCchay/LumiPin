@@ -75,10 +75,18 @@ class ActionWheel(QWidget):
             self._background_scaled.setDevicePixelRatio(dpr)
             self._background_size = key
         painter.save()
+        # 背景只占据原有块的形状，扇区、双圈和中心之间的间隔保持透明。
         clip = QPainterPath()
-        radius = outer * (.32 + .68 * self.ring_growth(8))
-        clip.addEllipse(center, radius, radius)
+        clip.setFillRule(Qt.WindingFill)
+        _, _, inner = self.geometry_values()
+        clip.addEllipse(center, inner-S(5), inner-S(5))
+        for slot in range(self.PAGE_SIZE):
+            clip.addPath(self.sector(slot))
         painter.setClipPath(clip)
+        growth_clip = QPainterPath()
+        radius = outer * (.32 + .68 * self.ring_growth(8))
+        growth_clip.addEllipse(center, radius, radius)
+        painter.setClipPath(growth_clip, Qt.IntersectClip)
         painter.drawPixmap(QRectF(center.x()-outer, center.y()-outer, outer*2, outer*2),
                            self._background_scaled, QRectF(self._background_scaled.rect()))
         painter.restore()
