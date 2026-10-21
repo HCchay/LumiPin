@@ -29,6 +29,7 @@ class ActionWheel(QWidget):
         self._background = QPixmap()
         self._background_scaled = QPixmap()
         self._background_size = None
+        self.background_gaps = True
         self.motion_enabled = True
         self.busy = False
         self.feedback_title = ""
@@ -82,7 +83,8 @@ class ActionWheel(QWidget):
         clip.addEllipse(center, inner-S(5), inner-S(5))
         for slot in range(self.PAGE_SIZE):
             clip.addPath(self.sector(slot))
-        painter.setClipPath(clip)
+        if self.background_gaps:
+            painter.setClipPath(clip)
         growth_clip = QPainterPath()
         radius = outer * (.32 + .68 * self.ring_growth(8))
         growth_clip.addEllipse(center, radius, radius)

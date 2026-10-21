@@ -1097,6 +1097,7 @@ class ConfigurationWindow(DarkHudDialog):
                         continue
                     if action_keys == other_keys:
                         raise ValueError("动作台快捷键与其他快捷键重复，请换一个组合。")
+            actions_settings = self.actions_page.persist_background(actions_settings)
         except ValueError as exc:
             from PyQt5.QtWidgets import QMessageBox
             QMessageBox.warning(self, "设置未保存", str(exc))

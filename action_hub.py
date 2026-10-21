@@ -9,7 +9,7 @@ from action_context import WindowsInput, WindowContext, ActionContext, Selection
 from action_registry import ActionRegistry, EXECUTABLES, transform_text
 from action_mouse import PanelMouseHook
 from action_panel import ActionPanel, ActionTextResult
-from action_settings import action_settings
+from action_settings import action_settings, background_path
 from background_tasks import LatestTask
 from photoshop_actions import run_photoshop_action
 from ui_theme import S
@@ -26,9 +26,8 @@ class ActionHub(QObject):
         self.controller = controller
         self.native = native or WindowsInput()
         self.registry = ActionRegistry()
-        base_dir = getattr(controller.config, "base_dir", None)
-        background = Path(base_dir) / "Assets" / "action-wheel-background.png" if base_dir else None
-        self.panel = ActionPanel(self.registry, background_path=background)
+        self.panel = ActionPanel(self.registry)
+        self._background_key = None
         self.selection = SelectionCapture(self.native, self)
         self.worker = LatestTask(self, "LumiAction")
         self.settings = action_settings(controller.config)
@@ -85,6 +84,20 @@ class ActionHub(QObject):
     def apply_settings(self):
         self.settings = action_settings(self.controller.config)
         self.mouse.settings = dict(self.settings)
+        path = background_path(self.controller.config, self.settings)
+        try:
+            stat = path.stat() if path else None
+            key = (str(path), stat.st_mtime_ns, stat.st_size) if stat else None
+        except OSError:
+            key = None
+            path = None
+        if key != self._background_key:
+            self.panel.wheel.set_background(path)
+            self._background_key = key
+        gaps = bool(self.settings["background_gaps"])
+        if self.panel.wheel.background_gaps != gaps:
+            self.panel.wheel.background_gaps = gaps
+            self.panel.wheel.update()
         self.panel.refresh_hud_theme()
         search = getattr(self.controller, "search", None)
         if search:

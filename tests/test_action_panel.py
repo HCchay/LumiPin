@@ -835,6 +835,94 @@ class PanelTests(unittest.TestCase):
         dialog.reject()
         page.deleteLater()
 
+    def test_background_settings_import_is_local_and_applies_without_restart(self):
+        from action_settings import action_settings, background_path
+        page = ActionSettingsPage(self.config)
+        self.addCleanup(page.deleteLater)
+        self.assertEqual(page.value()["background_mode"], "solid")
+        source = Path(self.tmp.name) / "个人图片.png"
+        sample = QImage(60, 60, QImage.Format_RGB32)
+        sample.fill(QColor("#205080"))
+        sample.save(str(source))
+        before = dict(self.config.get("Actions"))
+        with patch("action_settings.QFileDialog.getOpenFileName", return_value=(str(source), "")):
+            page.choose_background.click()
+        self.assertEqual(self.config.get("Actions"), before)
+        self.assertFalse((Path(self.tmp.name) / "Assets").exists())
+        page.background_gaps.setChecked(False)
+        values = page.persist_background(page.value())
+        self.assertFalse(Path(values["background_image"]).is_absolute())
+        self.config.set("Actions", values)
+        saved = background_path(self.config, values)
+        self.assertEqual(saved.read_bytes(), source.read_bytes())
+        source.unlink()
+        self.hub.apply_settings()
+        self.assertFalse(self.hub.panel.wheel._background.isNull())
+        self.assertFalse(self.hub.panel.wheel.background_gaps)
+        self.show()
+        wheel = self.hub.panel.wheel
+        wheel.motion_enabled = False
+        wheel.animate_open()
+        center, outer, _ = wheel.geometry_values()
+        point = wheel.mapTo(self.hub.panel, (center + QPointF(0, -outer*.59)).toPoint())
+        self.assertGreater(self.hub.panel.grab().toImage().pixelColor(point).alpha(), 200)
+        self.config.set("Actions.background_gaps", True)
+        self.hub.apply_settings()
+        self.assertEqual(self.hub.panel.grab().toImage().pixelColor(point).alpha(), 0)
+        cached = self.hub.panel.wheel._background.cacheKey()
+        self.hub.apply_settings()
+        self.assertEqual(self.hub.panel.wheel._background.cacheKey(), cached)
+        self.assertEqual(action_settings(ConfigManager(self.tmp.name))["background_image"], values["background_image"])
+        self.config.set("Actions", dict(values, background_mode="solid"))
+        self.hub.apply_settings()
+        self.assertTrue(self.hub.panel.wheel._background.isNull())
+        with tempfile.TemporaryDirectory() as other:
+            self.assertEqual(action_settings(ConfigManager(other))["background_mode"], "solid")
+
+    def test_background_save_button_imports_and_refreshes_live_wheel(self):
+        source = Path(self.tmp.name) / "背景.png"
+        sample = QImage(40, 40, QImage.Format_RGB32)
+        sample.fill(Qt.blue)
+        sample.save(str(source))
+        dialog = main.ConfigurationWindow(self.config, self.hub.apply_settings)
+        self.addCleanup(dialog.deleteLater)
+        with patch("action_settings.QFileDialog.getOpenFileName", return_value=(str(source), "")):
+            dialog.actions_page.choose_background.click()
+        with patch("PyQt5.QtWidgets.QMessageBox.warning") as warning:
+            dialog._save_all()
+        warning.assert_not_called()
+        self.assertEqual(dialog.result(), dialog.Accepted)
+        self.assertEqual(self.config.get("Actions.background_mode"), "image")
+        self.assertFalse(self.hub.panel.wheel._background.isNull())
+
+    def test_background_legacy_migration_preserves_image_and_explicit_solid(self):
+        from action_settings import action_settings
+        legacy = Path(self.tmp.name) / "Assets" / "action-wheel-background.png"
+        legacy.parent.mkdir()
+        sample = QImage(40, 40, QImage.Format_RGB32)
+        sample.fill(Qt.white)
+        sample.save(str(legacy))
+        self.assertEqual(action_settings(self.config)["background_mode"], "image")
+        self.config.set("Actions.background_mode", "solid")
+        self.assertEqual(action_settings(self.config)["background_mode"], "solid")
+
+    def test_cancel_and_invalid_settings_do_not_import_selected_background(self):
+        source = Path(self.tmp.name) / "待选图片.png"
+        sample = QImage(40, 40, QImage.Format_RGB32)
+        sample.fill(Qt.white)
+        sample.save(str(source))
+        dialog = main.ConfigurationWindow(self.config, None)
+        self.addCleanup(dialog.deleteLater)
+        before = dict(self.config.get("Actions"))
+        with patch("action_settings.QFileDialog.getOpenFileName", return_value=(str(source), "")):
+            dialog.actions_page.choose_background.click()
+        dialog.actions_page.hotkey.setText("Ctrl+1")
+        with patch("PyQt5.QtWidgets.QMessageBox.warning"):
+            dialog._save_all()
+        dialog.reject()
+        self.assertEqual(self.config.get("Actions"), before)
+        self.assertFalse((Path(self.tmp.name) / "Assets").exists())
+
     def test_panel_bounds_render_and_warm_open_timings(self):
         old = ui_theme._scale_cache
         timings = []

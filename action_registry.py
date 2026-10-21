@@ -8,6 +8,7 @@ DEFAULT_ACTION_SETTINGS = {
     "drag_distance": 24, "release_to_run": False,
     "drag_exclude": ["unity.exe", "photoshop.exe", "blender.exe"],
     "order": [], "favorites": [],
+    "background_mode": None, "background_image": "", "background_gaps": True,
 }
 
 

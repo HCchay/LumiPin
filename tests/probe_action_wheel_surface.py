@@ -82,8 +82,19 @@ def probe(background_path=None):
             rows.append({"cycle": cycle+1, "motion": motion, "reanchor": panel.isVisible()})
             panel.wheel.motion_enabled = motion
             point = center + (QPoint(40, -40) if cycle % 2 else QPoint())
+            started = time.monotonic()
             hub._mouse_open(WindowContext(), (point.x(), point.y()))
             QTest.qWait(320)
+            # 冷启动字体/图片提交可占用一次事件循环；完成帧需等真实首帧及动画结束，
+            # 首帧采样仍在 show/opacity 边界进行，不放宽旧位图闪现的断言。
+            deadline = started + 2
+            while (panel._presenting or "first_frame" not in rows[-1] or
+                   panel.wheel.open_animation.state() != panel.wheel.open_animation.Stopped) and time.monotonic() < deadline:
+                QTest.qWait(20)
+            assert not panel._presenting and "first_frame" in rows[-1], "原生首帧未提交"
+            assert panel.wheel.open_animation.state() == panel.wheel.open_animation.Stopped, "动画未结束"
+            QTest.qWait(20)  # 提交动画最后一帧的 update。
+            rows[-1]["settled_after_ms"] = round((time.monotonic()-started)*1000)
             rows[-1]["settled"] = sample()
             pixel = panel.wheel.mapTo(panel, panel.wheel.geometry_values()[0].toPoint()) + QPoint(25, 20)
             color = panel.grab().toImage().pixelColor(pixel)
