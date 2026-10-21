@@ -609,7 +609,8 @@ class PanelTests(unittest.TestCase):
                 alphas.append(rendered.pixelColor(center).alpha())
                 self.assertEqual(rendered.pixelColor(1, 1).alpha(), 0)
             self.assertLess(alphas[0], 100)
-            self.assertEqual(alphas[-1], 255)
+            center_alpha = 205 if ui_theme.is_dark_mode() else 180
+            self.assertAlmostEqual(alphas[-1], round(center_alpha + (255-center_alpha)*wheel.background_opacity), delta=1)
             self.assertEqual(alphas, sorted(alphas))
             center, outer, inner = wheel.geometry_values()
             # 分别检查两圈之间、中心周围，以及内外圈相邻扇区之间的透明间隔。
@@ -850,6 +851,8 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(self.config.get("Actions"), before)
         self.assertFalse((Path(self.tmp.name) / "Assets").exists())
         page.background_gaps.setChecked(False)
+        self.assertEqual(page.background_opacity.value(), 60)
+        page.background_opacity.setValue(100)
         values = page.persist_background(page.value())
         self.assertFalse(Path(values["background_image"]).is_absolute())
         self.config.set("Actions", values)
@@ -866,6 +869,15 @@ class PanelTests(unittest.TestCase):
         center, outer, _ = wheel.geometry_values()
         point = wheel.mapTo(self.hub.panel, (center + QPointF(0, -outer*.59)).toPoint())
         self.assertGreater(self.hub.panel.grab().toImage().pixelColor(point).alpha(), 200)
+        cached = wheel._background.cacheKey()
+        scaled = wheel._background_scaled.cacheKey()
+        for percent in (60, 0, 100):
+            self.config.set("Actions.background_opacity", percent)
+            self.hub.apply_settings()
+            self.assertAlmostEqual(self.hub.panel.grab().toImage().pixelColor(point).alpha(),
+                                   round(255*percent/100), delta=1)
+            self.assertEqual(wheel._background.cacheKey(), cached)
+            self.assertEqual(wheel._background_scaled.cacheKey(), scaled)
         self.config.set("Actions.background_gaps", True)
         self.hub.apply_settings()
         self.assertEqual(self.hub.panel.grab().toImage().pixelColor(point).alpha(), 0)
@@ -888,11 +900,14 @@ class PanelTests(unittest.TestCase):
         self.addCleanup(dialog.deleteLater)
         with patch("action_settings.QFileDialog.getOpenFileName", return_value=(str(source), "")):
             dialog.actions_page.choose_background.click()
+        dialog.actions_page.background_opacity.setValue(35)
         with patch("PyQt5.QtWidgets.QMessageBox.warning") as warning:
             dialog._save_all()
         warning.assert_not_called()
         self.assertEqual(dialog.result(), dialog.Accepted)
         self.assertEqual(self.config.get("Actions.background_mode"), "image")
+        self.assertEqual(ConfigManager(self.tmp.name).get("Actions.background_opacity"), 35)
+        self.assertAlmostEqual(self.hub.panel.wheel.background_opacity, .35)
         self.assertFalse(self.hub.panel.wheel._background.isNull())
 
     def test_background_legacy_migration_preserves_image_and_explicit_solid(self):

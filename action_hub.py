@@ -98,6 +98,10 @@ class ActionHub(QObject):
         if self.panel.wheel.background_gaps != gaps:
             self.panel.wheel.background_gaps = gaps
             self.panel.wheel.update()
+        opacity = self.settings["background_opacity"] / 100.0
+        if self.panel.wheel.background_opacity != opacity:
+            self.panel.wheel.background_opacity = opacity
+            self.panel.wheel.update()
         self.panel.refresh_hud_theme()
         search = getattr(self.controller, "search", None)
         if search:

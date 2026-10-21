@@ -30,6 +30,7 @@ class ActionWheel(QWidget):
         self._background_scaled = QPixmap()
         self._background_size = None
         self.background_gaps = True
+        self.background_opacity = 1.0
         self.motion_enabled = True
         self.busy = False
         self.feedback_title = ""
@@ -76,6 +77,8 @@ class ActionWheel(QWidget):
             self._background_scaled.setDevicePixelRatio(dpr)
             self._background_size = key
         painter.save()
+        # 仅降低图片的不透明度，保留文字、图标和卡片本身的绘制透明度。
+        painter.setOpacity(painter.opacity() * self.background_opacity)
         # 背景只占据原有块的形状，扇区、双圈和中心之间的间隔保持透明。
         clip = QPainterPath()
         clip.setFillRule(Qt.WindingFill)

@@ -21,6 +21,10 @@ def action_settings(config):
         settings["background_mode"] = "image" if legacy and legacy.is_file() else "solid"
         if settings["background_mode"] == "image":
             settings["background_image"] = "Assets/action-wheel-background.png"
+    try:
+        settings["background_opacity"] = max(0, min(100, int(settings["background_opacity"])))
+    except (TypeError, ValueError, OverflowError):
+        settings["background_opacity"] = DEFAULT_ACTION_SETTINGS["background_opacity"]
     return settings
 
 
@@ -74,6 +78,13 @@ class ActionSettingsPage(QWidget):
         self.background_gaps = QCheckBox("保留块与块之间的透明间隔", appearance)
         self.background_gaps.setChecked(bool(self.original["background_gaps"]))
         look.addRow("图片显示", self.background_gaps)
+        self.background_opacity = QSpinBox(appearance)
+        self.background_opacity.setRange(0, 100)
+        self.background_opacity.setSuffix(" %")
+        self.background_opacity.setSingleStep(5)
+        self.background_opacity.setValue(self.original["background_opacity"])
+        self.background_opacity.setToolTip("数值越低，图片越透明；文字和图标保持清晰。")
+        look.addRow("图片不透明度", self.background_opacity)
         local_note = QLabel("仅保存到本机；保存后立即生效。切换纯色可恢复默认外观。", appearance)
         local_note.setWordWrap(True)
         local_note.setObjectName("pageHeaderDesc")
@@ -153,6 +164,7 @@ class ActionSettingsPage(QWidget):
     def _update_background_preview(self):
         enabled = self.background_mode.currentData() == "image"
         self.background_gaps.setEnabled(enabled)
+        self.background_opacity.setEnabled(enabled)
         pixmap = QPixmap(str(self._image_path)) if self._image_path else QPixmap()
         if pixmap.isNull():
             self.background_preview.clear()
@@ -214,6 +226,7 @@ class ActionSettingsPage(QWidget):
                 raise ValueError("无法读取背景图片，请重新选择") from exc
         return dict(self.original, background_mode=self.background_mode.currentData(),
                     background_image=str(self._image_path) if self._image_path else "",
+                    background_opacity=self.background_opacity.value(),
                     background_gaps=self.background_gaps.isChecked(), hotkey=hotkey, mouse_button=self.mouse.currentData(),
                     right_drag=self.drag.isChecked(), drag_distance=self.distance.value(),
                     release_to_run=self.release.isChecked(), drag_exclude=list(dict.fromkeys(exclude)))

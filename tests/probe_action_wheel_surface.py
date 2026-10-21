@@ -98,7 +98,9 @@ def probe(background_path=None):
             rows[-1]["settled"] = sample()
             pixel = panel.wheel.mapTo(panel, panel.wheel.geometry_values()[0].toPoint()) + QPoint(25, 20)
             color = panel.grab().toImage().pixelColor(pixel)
-            rows[-1]["expected"] = [color.red(), color.green(), color.blue()]
+            # 半透明轮盘需合成到测试底色后，与 Windows 屏幕像素比较。
+            alpha = color.alphaF()
+            rows[-1]["expected"] = [round(c*alpha + 32*(1-alpha)) for c in (color.red(), color.green(), color.blue())]
             if cycle % 2:
                 panel.hide()
             QTest.qWait(30 if cycle % 2 else 150)
