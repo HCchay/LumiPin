@@ -41,6 +41,8 @@ ACTIONS = (
     Action("explorer.paths", "复制文件路径", "copy", "paths", "paths", "selection_files", "explorer", "当前选中文件"),
     Action("explorer.names", "复制文件名称", "copy", "paths", "names", "selection_files", "explorer", "当前选中文件"),
     Action("explorer.pin", "选中图片贴图", "pin", "pin_file", input="selection_files", profile="explorer", hint="一次处理一张图片"),
+    Action("explorer.photoshop", "用 Photoshop 打开", "palette", "open_photoshop", input="selection_files", profile="explorer", hint="支持多选文件", keywords="ps dakai"),
+    Action("explorer.rename", "批量重命名", "text", "rename_files", input="selection_files", profile="explorer", hint="预览后应用 · 可撤销", keywords="piliang chongmingming"),
     Action("photoshop.save", "保存文档", "save", "keys", "Ctrl+S", profile="photoshop", hint="Ctrl+S", keywords="baocun wendang"),
     Action("photoshop.undo", "撤销一步", "undo", "keys", "Ctrl+Z", profile="photoshop", hint="Ctrl+Z", keywords="chexiao"),
     Action("photoshop.transform", "自由变换", "rect", "keys", "Ctrl+T", profile="photoshop", hint="Ctrl+T", keywords="ziyou bianhuan"),
@@ -48,6 +50,7 @@ ACTIONS = (
     Action("unity.save", "保存场景", "save", "keys", "Ctrl+S", profile="unity", hint="Ctrl+S", keywords="baocun changjing"),
     Action("unity.undo", "撤销一步", "undo", "keys", "Ctrl+Z", profile="unity", hint="Ctrl+Z", keywords="chexiao"),
     Action("unity.duplicate", "复制选中对象", "copy", "keys", "Ctrl+D", profile="unity", hint="Ctrl+D", keywords="fuzhi duixiang"),
+    Action("unity.paths", "复制资源路径", "copy", "unity_paths", input="selection_unity_paths", profile="unity", hint="Project 选中资源 · 支持多选", keywords="Unity ziyuan lujing"),
 )
 
 

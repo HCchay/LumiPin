@@ -857,6 +857,79 @@ class PanelTests(unittest.TestCase):
         self.hub.run("explorer.paths")
         self.assertEqual(QApplication.clipboard().text(), r"C:\素材\角色.png")
 
+    def test_explorer_photoshop_uses_selection_without_overwriting_clipboard(self):
+        self.native.window = WindowContext(101, 12345, "explorer.exe", "素材")
+        self.native.copy_files = (r"C:\素材\角色.png", r"C:\素材\角色.psd")
+        self.show()
+        QApplication.clipboard().setText('keep')
+        with patch('explorer_actions.open_in_photoshop', return_value='已发送 2 个文件到 Photoshop') as execute:
+            self.hub.run('explorer.photoshop')
+            wait_until(lambda: not self.hub.worker.busy)
+            self.assertEqual(tuple(execute.call_args.args[0]), self.native.copy_files)
+        self.assertFalse(self.hub.panel.isVisible())
+        self.assertEqual(QApplication.clipboard().text(), 'keep')
+
+    def test_unity_resource_paths_use_native_menu_and_keep_relative_paths(self):
+        self.native.window = WindowContext(101, 12345, 'unity.exe', '测试工程')
+        self.show()
+        def copy(window, native):
+            QApplication.clipboard().setText('Assets/UI/按钮.png\nPackages/test/icon.png')
+            native.sequence += 1
+        with patch('unity_actions.copy_asset_paths', side_effect=copy) as invoke:
+            self.hub.run('unity.paths')
+            invoke.assert_called_once_with(self.native.window, self.native)
+        self.assertEqual(QApplication.clipboard().text(), 'Assets/UI/按钮.png\nPackages/test/icon.png')
+        self.assertFalse(self.native.sent)
+        self.assertFalse(self.hub.panel.isVisible())
+
+    def test_unity_invalid_copy_preserves_previous_clipboard(self):
+        self.native.window = WindowContext(101, 12345, 'unity.exe', '测试工程')
+        self.show()
+        QApplication.clipboard().setText('keep')
+        def copy(window, native):
+            QApplication.clipboard().setText('场景中的物体')
+            native.sequence += 1
+        with patch('unity_actions.copy_asset_paths', side_effect=copy):
+            self.hub.run('unity.paths')
+        self.assertEqual(QApplication.clipboard().text(), 'keep')
+        self.assertTrue(self.hub.panel._retry_available)
+
+    def test_unity_copy_no_result_does_not_reuse_old_path(self):
+        self.native.window = WindowContext(101, 12345, 'unity.exe', '测试工程')
+        self.show()
+        QApplication.clipboard().setText('Assets/old.png')
+        with patch('unity_actions.copy_asset_paths'):
+            self.hub.run('unity.paths')
+            wait_until(lambda: not self.hub.selection.active)
+        self.assertEqual(QApplication.clipboard().text(), 'Assets/old.png')
+        self.assertTrue(self.hub.panel._retry_available)
+
+    def test_explorer_rename_dialog_single_instance_and_release(self):
+        self.native.window = WindowContext(101, 12345, "explorer.exe", "素材")
+        path = Path(self.tmp.name)/'角色.png'
+        path.write_bytes(b'original')
+        self.native.copy_files = (str(path),)
+        from rename_dialog import BatchRenameDialog
+        def make_dialog(*args):
+            dialog = BatchRenameDialog(*args)
+            dialog.setAttribute(Qt.WA_DontShowOnScreen)
+            return dialog
+        self.show()
+        with patch('rename_dialog.BatchRenameDialog', side_effect=make_dialog) as create:
+            self.hub.run('explorer.rename')
+            dialog = self.hub._rename_dialog
+            self.assertIsNotNone(dialog)
+            wait_until(lambda: bool(dialog.rows))
+            self.assertEqual(dialog.paths, [path])
+            self.show()
+            self.hub.run('explorer.rename')
+            self.assertEqual(create.call_count, 1)
+            self.assertEqual(path.read_bytes(), b'original')
+            dialog.reject()
+            dialog.preview_task._pool.shutdown(wait=True)
+            dialog.write_task._pool.shutdown(wait=True)
+            self.assertIsNone(self.hub._rename_dialog)
+
     def test_plain_text_translation_uses_snapshot_without_requiring_screenshot(self):
         self.native.copy_text = "Player settings"
         self.show()

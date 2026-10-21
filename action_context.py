@@ -279,7 +279,11 @@ class SelectionCapture(QObject):
                     self.original.setImageData(cb.image())
             self.sequence = self.native.clipboard_sequence()
             try:
-                self.native.send_shortcut(self.window, "Ctrl+C")
+                if self.kind == "selection_unity_paths":
+                    from unity_actions import copy_asset_paths
+                    copy_asset_paths(self.window, self.native)
+                else:
+                    self.native.send_shortcut(self.window, "Ctrl+C")
             except ValueError as exc:
                 self._fail(str(exc))
                 return

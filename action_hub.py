@@ -37,6 +37,7 @@ class ActionHub(QObject):
         self.closed = False
         self.last_show_ms = 0
         self._active_dialogs = set()
+        self._rename_dialog = None
         self._keyboard_job = None
         self._keyboard_timer = QTimer(self)
         self._keyboard_timer.setInterval(15)
@@ -242,6 +243,11 @@ class ActionHub(QObject):
             elif action.kind == "pin":
                 self._pin_context(context)
                 self._done("已创建贴图")
+            elif action.kind == "unity_paths":
+                from unity_actions import valid_asset_paths
+                paths = valid_asset_paths(context.text)
+                QApplication.clipboard().setText("\n".join(paths))
+                self._done(f"已复制 {len(paths)} 个 Unity 资源路径")
             elif action.kind == "paths":
                 paths = context.files
                 text = "\n".join(Path(p).name if action.value == "names" else p for p in paths)
@@ -255,6 +261,23 @@ class ActionHub(QObject):
                 if not self.controller.pin_from_file(context.files[0]):
                     raise ValueError("选中文件不是可读取的图片")
                 self._done("已将图片贴到屏幕")
+            elif action.kind == "open_photoshop":
+                from explorer_actions import open_in_photoshop
+                self.panel.set_busy(True, "正在交给 Photoshop 打开…")
+                self.worker.start(lambda cancel: open_in_photoshop(context.files, cancel))
+            elif action.kind == "rename_files":
+                if self._rename_dialog is None:
+                    from rename_dialog import BatchRenameDialog
+                    from window_layout import set_dialog_anchor
+                    from PyQt5.QtCore import QRect
+                    self._rename_dialog = BatchRenameDialog(context.files, self.controller.config.base_dir)
+                    set_dialog_anchor(self._rename_dialog, QRect(self.panel._opening_point.x(), self.panel._opening_point.y(), 1, 1))
+                    self._show_dialog(self._rename_dialog)
+                else:
+                    self.panel.set_busy(False)
+                    self._rename_dialog.show()
+                    self._rename_dialog.raise_()
+                    self._rename_dialog.activateWindow()
             else:
                 raise ValueError("动作尚未接入执行器")
         except Exception as exc:
@@ -285,6 +308,8 @@ class ActionHub(QObject):
 
     def _release_dialog(self, dialog):
         self._active_dialogs.discard(dialog)
+        if dialog is self._rename_dialog:
+            self._rename_dialog = None
 
     def _send_keys(self):
         if not self._keyboard_job:
@@ -307,7 +332,7 @@ class ActionHub(QObject):
             self._failed(str(exc))
 
     def _worker_done(self, result):
-        if self.last_action and self.last_action.kind == "photoshop":
+        if self.last_action and self.last_action.kind in ("photoshop", "open_photoshop"):
             self._done(result)
         else:
             self._transformed(result)
