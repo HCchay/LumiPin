@@ -19,7 +19,7 @@ class ActionSettingsPage(QWidget):
         title = QLabel("快捷动作", self)
         title.setObjectName("pageHeaderTitle")
         root.addWidget(title)
-        detail = QLabel("侧键按下立即弹出；按住右键移动也可唤出。动作会交给唤出前的窗口。", self)
+        detail = QLabel("侧键按下立即弹出；换位置再按可直接重定位，原地再按收起。\n按住右键移动也可唤出。动作会交给唤出前的窗口。", self)
         detail.setObjectName("pageHeaderDesc")
         detail.setWordWrap(True)
         root.addWidget(detail)

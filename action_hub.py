@@ -11,6 +11,7 @@ from action_mouse import PanelMouseHook
 from action_panel import ActionPanel, ActionTextResult
 from action_settings import action_settings
 from background_tasks import LatestTask
+from ui_theme import S
 
 
 class ActionHub(QObject):
@@ -114,10 +115,21 @@ class ActionHub(QObject):
         self.mouse.panel_visible = True
 
     def _mouse_open(self, window, point):
+        if self.closed or self._blocked() or self.panel.busy:
+            return
+        point = QPoint(*point)
         if self.panel.isVisible():
-            self.panel.dismiss(True)
-        else:
-            self.show(window, QPoint(*point), mouse=True)
+            # 原地再次按下仍可收起；换位置只需一次按下即可替换旧轮盘。
+            if (point-self.panel._opening_point).manhattanLength() < S(12):
+                self.panel.dismiss(True)
+                return
+            popup = QApplication.activePopupWidget()
+            if popup and self.panel.isAncestorOf(popup):
+                popup.close()
+            # 不走 dismissed/restore，避免先抢回旧来源的焦点再重新唤出。
+            # 复用同一窗口，hide 会作废旧首帧回调，present 在新位置重新展开。
+            self.panel.hide()
+        self.show(window, point, mouse=True)
 
     def _mouse_release(self, point):
         if self.settings["release_to_run"] and self.panel.isVisible() and not self.panel.busy:

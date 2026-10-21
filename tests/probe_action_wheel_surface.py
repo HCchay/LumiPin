@@ -9,14 +9,15 @@ import json
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import main  # 先加载应用依赖，避免 Qt 与其他 Windows DLL 冲突。
 from PyQt5.QtCore import Qt, QPoint
 from PyQt5.QtWidgets import QApplication, QWidget
 from PyQt5.QtTest import QTest
-from action_panel import ActionPanel
-from action_registry import ActionRegistry
+from action_hub import ActionHub
+from action_context import WindowContext
 import ui_theme
 
 
@@ -35,7 +36,11 @@ def probe():
     background.setStyleSheet("background:#202020")
     center = app.primaryScreen().availableGeometry().center()
     background.setGeometry(center.x()-340, center.y()-340, 680, 680)
-    panel = ActionPanel(ActionRegistry())
+    controller = SimpleNamespace(config={}, active_overlay=None,
+                                 hud_toast=SimpleNamespace(show_toast=lambda *a, **kw: None),
+                                 execute_command=lambda command: None, open_settings=lambda **kw: None)
+    hub = ActionHub(controller, start=False)
+    panel = hub.panel
     rows = []
 
     def sample():
@@ -72,13 +77,14 @@ def probe():
         QTest.qWait(150)
         for cycle in range(8):
             motion = cycle < 6
-            rows.append({"cycle": cycle+1, "motion": motion})
+            rows.append({"cycle": cycle+1, "motion": motion, "reanchor": panel.isVisible()})
             panel.wheel.motion_enabled = motion
             point = center + (QPoint(40, -40) if cycle % 2 else QPoint())
-            panel.present("general", [], [], point, mouse=True)
+            hub._mouse_open(WindowContext(), (point.x(), point.y()))
             QTest.qWait(320)
             rows[-1]["settled"] = sample()
-            panel.hide()
+            if cycle % 2:
+                panel.hide()
             QTest.qWait(30 if cycle % 2 else 150)
         print(json.dumps(rows))
         for row in rows:
@@ -88,9 +94,9 @@ def probe():
             else:
                 assert min(row["first_frame"]) >= 245, row
             assert min(row["settled"]) >= 245, row
-        print("PASS: 8 native compositor cycles, moved popup, short reopen and reduced motion")
+        print("PASS: 8 native compositor cycles, one-press reanchor, short reopen and reduced motion")
     finally:
-        panel.hide()
+        hub.close()
         background.close()
         app.processEvents()
 

@@ -316,6 +316,52 @@ class PanelTests(unittest.TestCase):
         self.hub._mouse_release((point.x(), point.y()))
         self.assertEqual(self.controller.execute_command.call_count, 2)
 
+    def test_mouse_reanchors_in_one_press_and_preserves_source(self):
+        panel = self.hub.panel
+        source = self.native.window
+        self.hub._mouse_open(source, (500, 450))
+        APP.processEvents()
+        own_window = WindowContext(int(panel.winId()), os.getpid(), "pythonw.exe")
+        self.hub.settings["release_to_run"] = True
+        with patch("action_hub.clipboard_context", side_effect=AssertionError("重定位不应读取剪贴板")):
+            # 不等待动画完成，连续替换也应只有一个轮盘且旧回调不会复活。
+            for point in ((800, 450), (950, 600), (650, 500)):
+                generation = panel._present_generation
+                self.hub._mouse_open(own_window, point)
+                self.assertIs(self.hub.panel, panel)
+                self.assertTrue(panel.isVisible())
+                self.assertEqual(panel._opening_point, QPoint(*point))
+                self.assertGreater(panel._present_generation, generation)
+                self.assertEqual(self.hub.source, source)
+                self.assertEqual(self.hub.context.window, source)
+                self.hub._mouse_release(point)
+                self.controller.execute_command.assert_not_called()
+        QTest.qWait(160)
+        self.assertEqual(panel.windowOpacity(), 1)
+        self.assertFalse(panel._presenting)
+        self.assertEqual(self.native.restores, [])
+        # 原地重按继续保留快速收起的习惯，不受窗口边缘避让影响。
+        self.hub._mouse_open(own_window, (650, 500))
+        self.assertFalse(panel.isVisible())
+        self.assertEqual(self.native.restores, [source.hwnd])
+
+    def test_mouse_reanchor_updates_external_source_and_respects_busy(self):
+        self.show()
+        panel = self.hub.panel
+        window = WindowContext(202, 23456, "unity.exe", "测试场景")
+        self.hub._mouse_open(window, (800, 500))
+        self.assertTrue(panel.isVisible())
+        self.assertEqual(self.hub.source, window)
+        self.assertEqual(self.hub.context.window, window)
+        self.assertEqual(panel.profile, "unity")
+        self.assertEqual(self.native.restores, [])
+        panel.set_busy(True, "正在处理")
+        self.hub._mouse_open(window, (900, 600))
+        self.assertTrue(panel.isVisible())
+        self.assertTrue(panel.busy)
+        self.assertEqual(panel._opening_point, QPoint(800, 500))
+        panel.set_busy(False)
+
     def test_order_favorites_persist_and_filtered_reorder_is_disabled(self):
         self.show()
         panel = self.hub.panel
