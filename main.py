@@ -1679,7 +1679,6 @@ class LumiPinController:
 
         self.active_overlay: Optional[CaptureOverlay] = None
         self.pin_windows: List[PinWindow] = []
-        self._pending_auto_ocr: bool = False
         self._should_restore_dock: bool = False
 
         # 1. 创建悬浮工作台与纯矢量灵动通知胶囊（严格遵循配置 System.ShowFloatingDock，若已设为永久隐藏则不显示）
@@ -2044,23 +2043,21 @@ class LumiPinController:
     def start_capture_with_delay(self, auto_ocr: bool = False, delay_ms: int = 25) -> None:
         """从悬浮工作台、菜单或 Quicker 点击时，立即隐藏工作台并在指定延迟后抓取干净的全虚拟桌面"""
         self.search.hide_for_capture()
-        self._pending_auto_ocr = bool(auto_ocr)
         was_dock_visible = self.dock.isVisible() and bool(self.config.get("System.ShowFloatingDock", True))
         if self.dock.isVisible():
             self.dock.hide()
             QApplication.processEvents()
-        QTimer.singleShot(int(delay_ms), lambda: self._do_start_capture(restore_dock=was_dock_visible))
+        QTimer.singleShot(int(delay_ms), lambda: self._do_start_capture(restore_dock=was_dock_visible, auto_ocr=auto_ocr))
 
     def start_capture(self) -> None:
         self.search.hide_for_capture()
-        self._pending_auto_ocr = False
         was_dock_visible = self.dock.isVisible() and bool(self.config.get("System.ShowFloatingDock", True))
         if self.dock.isVisible():
             self.dock.hide()
             QApplication.processEvents()
         QTimer.singleShot(15, lambda: self._do_start_capture(restore_dock=was_dock_visible))
 
-    def _do_start_capture(self, restore_dock: bool = True) -> None:
+    def _do_start_capture(self, restore_dock: bool = True, auto_ocr: bool = False) -> None:
         if self.active_overlay is not None and self.active_overlay.isVisible():
             return
 
@@ -2084,7 +2081,7 @@ class LumiPinController:
         )
 
         # 3. 启动覆盖全虚拟桌面的 CaptureOverlay（支持选区跨屏幕自由移动与拉伸）
-        self.active_overlay = CaptureOverlay(full_qimg, virtual_geo, self.detector, self.config)
+        self.active_overlay = CaptureOverlay(full_qimg, virtual_geo, self.detector, self.config, auto_ocr=auto_ocr)
         self.active_overlay.captureCompleted.connect(self._on_capture_completed)
         self.active_overlay.destroyed.connect(self._restore_dock_if_needed)
         self.active_overlay.show()
@@ -2101,8 +2098,7 @@ class LumiPinController:
         # 记录到 _ScreenshotRecord 历史库
         history_path = self.config.save_history_record(qimg, (global_rect.x(), global_rect.y(), global_rect.width(), global_rect.height()))
 
-        if self._pending_auto_ocr:
-            self._pending_auto_ocr = False
+        if action == "ocr":
             self._restore_dock_if_needed()
             dlg = OcrResultDialog("", qimg, self.dock, config=self.config,
                                  history_path=history_path, auto_start=True)
