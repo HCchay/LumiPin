@@ -13,6 +13,9 @@ class ActionWheel(QWidget):
     pageChanged = pyqtSignal(int, int)
     cancelled = pyqtSignal()
     PAGE_SIZE = 16
+    OPEN_MS = 180
+    PAGE_MS = 130
+    HOVER_MS = 90
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -38,7 +41,7 @@ class ActionWheel(QWidget):
         self._opacity_curve = QEasingCurve(QEasingCurve.OutCubic)
         self.open_animation.valueChanged.connect(self._reveal_changed)
         self.hover_animation = QVariantAnimation(self)
-        self.hover_animation.setDuration(120)
+        self.hover_animation.setDuration(self.HOVER_MS)
         self.hover_animation.setEasingCurve(QEasingCurve.OutCubic)
         self.hover_animation.valueChanged.connect(self._highlight_changed)
         self.setMouseTracking(True)
@@ -59,7 +62,7 @@ class ActionWheel(QWidget):
         self.reveal = 1.0
         if self.motion_enabled:
             origin = .35 if page_change else 0.0
-            self.open_animation.setDuration(160 if page_change else 220)
+            self.open_animation.setDuration(self.PAGE_MS if page_change else self.OPEN_MS)
             self.open_animation.setStartValue(origin)
             self.open_animation.setEndValue(1.0)
             self.open_animation.setCurrentTime(0)
@@ -86,10 +89,19 @@ class ActionWheel(QWidget):
         self.update()
 
     def display_scale(self):
-        return .90 + .10 * self._scale_curve.valueForProgress(self.reveal)
+        return .94 + .06 * self._scale_curve.valueForProgress(self.reveal)
 
     def display_opacity(self):
         return .15 + .85 * self._opacity_curve.valueForProgress(self.reveal)
+
+    def ring_growth(self, slot):
+        """内圈先长出，外圈落后 20ms；径向边缘单调展开，整体只轻微回弹。"""
+        delay, duration = (0, 140) if slot < 8 else (20, 160)
+        progress = max(0., min(1., (self.reveal*self.OPEN_MS-delay)/duration))
+        return self._opacity_curve.valueForProgress(progress)
+
+    def ring_opacity(self, slot):
+        return self.display_opacity() * (1 if slot < 8 else self.ring_growth(slot))
 
     def hideEvent(self, event):
         self.open_animation.stop()
@@ -122,7 +134,9 @@ class ActionWheel(QWidget):
         _, outer, inner = self.geometry_values()
         split = outer * .59
         gap = outer * .014
-        return (inner, split-gap) if slot < 8 else (split+gap, outer)
+        start, end = (inner, split-gap) if slot < 8 else (split+gap, outer)
+        seed = .58 if slot < 8 else .22
+        return start, start+(end-start)*(seed+(1-seed)*self.ring_growth(slot))
 
     def sector(self, slot):
         center, _, _ = self.geometry_values()
@@ -151,7 +165,8 @@ class ActionWheel(QWidget):
         point = self._logical_point(point)
         for slot in range(self.PAGE_SIZE):
             index = self.page * self.PAGE_SIZE + slot
-            if index < len(self.items) and self.sector(slot).contains(QPointF(point)):
+            if (index < len(self.items) and self.ring_opacity(slot) >= .12
+                    and self.sector(slot).contains(QPointF(point))):
                 return index
         return -1
 
@@ -219,13 +234,14 @@ class ActionWheel(QWidget):
         painter.setOpacity(opacity)
         for slot in range(self.PAGE_SIZE):
             index = self.page*self.PAGE_SIZE+slot
+            ring_opacity = self.ring_opacity(slot) * (1 if self.isEnabled() else .45)
             if index >= len(self.items):
-                painter.setOpacity(opacity*.28)
+                painter.setOpacity(ring_opacity*.28)
                 painter.setBrush(QColor(surface))
                 painter.setPen(QPen(QColor(border), 1))
                 painter.drawPath(self.sector(slot))
                 continue
-            painter.setOpacity(opacity)
+            painter.setOpacity(ring_opacity)
             action = self.items[index]
             active = index == self.hovered
             fill = QColor(surface)
@@ -236,6 +252,9 @@ class ActionWheel(QWidget):
             painter.setBrush(fill)
             painter.setPen(QPen(QColor(blue if active else border), 1.5 if active else 1))
             painter.drawPath(self.sector(slot))
+            painter.save()
+            # 文字与图标随扇区向外移动，尚未长出的部分不越过扇区边缘。
+            painter.setClipPath(self.sector(slot))
             point = self.slot_point(slot)
             icon_size = S(24)*factor*(1+.10*self.highlight if active else 1)
             paint_vector_icon(painter, action.icon, blue,
@@ -251,6 +270,7 @@ class ActionWheel(QWidget):
                 painter.setFont(make_font(9*factor))
                 painter.drawText(QRectF(point.x()+S(17)*factor, point.y()-S(25)*factor,
                                        S(18)*factor, S(18)*factor), Qt.AlignCenter, "★")
+            painter.restore()
         painter.setOpacity(opacity)
         painter.setBrush(QColor("#232731" if dark else "#ffffff"))
         painter.setPen(QPen(QColor(border), 1))

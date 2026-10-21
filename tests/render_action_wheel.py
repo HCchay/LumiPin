@@ -40,13 +40,15 @@ def render(destination):
 
     def animation(anim):
         anim.pause()
-        for ms in range(0, anim.duration()+1, 20):
+        times = sorted(set(range(0, anim.duration()+1, 20)) | {anim.duration()})
+        for ms in times:
             anim.setCurrentTime(ms)
             capture()
         anim.stop()
 
     wheel.animate_open()
     animation(wheel.open_animation)
+    settled_frame = len(frames)
     capture(500)
     for index in (0, 2, 5):
         wheel.select_index(index)
@@ -59,7 +61,7 @@ def render(destination):
     animation(wheel.hover_animation)
     capture(700)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    frames[12].save(destination.with_suffix(".png"), transparency=255)
+    frames[settled_frame].save(destination.with_suffix(".png"), transparency=255)
     frames[0].save(destination, save_all=True, append_images=frames[1:],
                    duration=durations, loop=0, transparency=255, disposal=2, optimize=False)
     panel.close()

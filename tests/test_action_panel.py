@@ -348,6 +348,7 @@ class PanelTests(unittest.TestCase):
         self.controller.execute_command.assert_not_called()
         self.assertTrue(panel.isVisible())
         self.assertEqual(wheel.pages, 1)
+        QTest.qWait(60)  # 外圈在 20ms 后开始显现；未显示的动作不应被误触。
         self.assertEqual(wheel.index_at(wheel.slot_point(9)), 9)
         self.assertEqual(wheel.index_at(wheel.slot_point(15)), -1)
         point = wheel.mapToGlobal(wheel.slot_point(9))
@@ -406,7 +407,7 @@ class PanelTests(unittest.TestCase):
         wheel.animate_open()
         wheel.open_animation.pause()
         alphas, scales = [], []
-        for ms in range(0, 221, 20):
+        for ms in range(0, wheel.OPEN_MS+1, 20):
             wheel.open_animation.setCurrentTime(ms)
             image = panel.grab().toImage()
             center = wheel.mapTo(panel, wheel.geometry_values()[0].toPoint())
@@ -418,6 +419,35 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(alphas[-1], 255)
         self.assertGreater(max(scales), 1)
         self.assertAlmostEqual(scales[-1], 1)
+
+    def test_rings_grow_outward_and_visible_sectors_remain_clickable(self):
+        self.show()
+        wheel = self.hub.panel.wheel
+        wheel.motion_enabled = True
+        wheel.animate_open()
+        wheel.open_animation.pause()
+        inner_edges, outer_edges = [], []
+        for ms in range(0, wheel.OPEN_MS+1, 20):
+            wheel.open_animation.setCurrentTime(ms)
+            inner_edges.append(wheel.ring_radii(0)[1])
+            outer_edges.append(wheel.ring_radii(9)[1])
+            if ms <= 20:
+                self.assertEqual(wheel.index_at(wheel.slot_point(9)), -1)
+            for slot in (0, 2, 7, 9, 11):
+                if wheel.ring_opacity(slot) >= .12:
+                    center = wheel.geometry_values()[0]
+                    point = center+(QPointF(wheel.slot_point(slot))-center)*wheel.display_scale()
+                    self.assertEqual(wheel.index_at(point), slot)
+            if ms == 60:
+                self.assertGreater(wheel.ring_growth(0), wheel.ring_growth(9))
+        self.assertEqual(inner_edges, sorted(inner_edges))
+        self.assertEqual(outer_edges, sorted(outer_edges))
+        self.assertEqual(wheel.ring_growth(0), 1)
+        self.assertEqual(wheel.ring_growth(9), 1)
+        wheel.motion_enabled = False
+        wheel.animate_open()
+        self.assertEqual(wheel.ring_growth(9), 1)
+        self.assertEqual(wheel.index_at(wheel.slot_point(9)), 9)
 
     def test_cancelled_first_paint_cannot_reveal_a_later_open(self):
         panel = self.hub.panel
