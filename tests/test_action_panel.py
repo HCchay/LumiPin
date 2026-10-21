@@ -348,7 +348,7 @@ class PanelTests(unittest.TestCase):
         self.controller.execute_command.assert_not_called()
         self.assertTrue(panel.isVisible())
         self.assertEqual(wheel.pages, 1)
-        QTest.qWait(60)  # 外圈在 20ms 后开始显现；未显示的动作不应被误触。
+        QTest.qWait(60)  # 等外圈显现；未显示的动作不应被误触。
         self.assertEqual(wheel.index_at(wheel.slot_point(9)), 9)
         self.assertEqual(wheel.index_at(wheel.slot_point(15)), -1)
         point = wheel.mapToGlobal(wheel.slot_point(9))
@@ -431,7 +431,7 @@ class PanelTests(unittest.TestCase):
             wheel.open_animation.setCurrentTime(ms)
             inner_edges.append(wheel.ring_radii(0)[1])
             outer_edges.append(wheel.ring_radii(9)[1])
-            if ms <= 20:
+            if ms <= wheel.OPEN_MS*.12:
                 self.assertEqual(wheel.index_at(wheel.slot_point(9)), -1)
             for slot in (0, 2, 7, 9, 11):
                 if wheel.ring_opacity(slot) >= .12:

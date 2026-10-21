@@ -13,7 +13,7 @@ class ActionWheel(QWidget):
     pageChanged = pyqtSignal(int, int)
     cancelled = pyqtSignal()
     PAGE_SIZE = 16
-    OPEN_MS = 180
+    OPEN_MS = 100
     PAGE_MS = 130
     HOVER_MS = 90
 
@@ -95,9 +95,9 @@ class ActionWheel(QWidget):
         return .15 + .85 * self._opacity_curve.valueForProgress(self.reveal)
 
     def ring_growth(self, slot):
-        """内圈先长出，外圈落后 20ms；径向边缘单调展开，整体只轻微回弹。"""
-        delay, duration = (0, 140) if slot < 8 else (20, 160)
-        progress = max(0., min(1., (self.reveal*self.OPEN_MS-delay)/duration))
+        """内外圈按总时长错峰生长；改变速度时保持相同的展开节奏。"""
+        delay, duration = (0., .78) if slot < 8 else (.12, .88)
+        progress = max(0., min(1., (self.reveal-delay)/duration))
         return self._opacity_curve.valueForProgress(progress)
 
     def ring_opacity(self, slot):
