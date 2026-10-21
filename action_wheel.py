@@ -32,7 +32,10 @@ class ActionWheel(QWidget):
         except (AttributeError, OSError):
             pass
         self.open_animation = QVariantAnimation(self)
-        self.open_animation.setEasingCurve(QEasingCurve.OutBack)
+        # 动画进度保持单调；只让尺寸回弹，透明度使用独立的单调淡入曲线。
+        self.open_animation.setEasingCurve(QEasingCurve.Linear)
+        self._scale_curve = QEasingCurve(QEasingCurve.OutBack)
+        self._opacity_curve = QEasingCurve(QEasingCurve.OutCubic)
         self.open_animation.valueChanged.connect(self._reveal_changed)
         self.hover_animation = QVariantAnimation(self)
         self.hover_animation.setDuration(120)
@@ -49,16 +52,28 @@ class ActionWheel(QWidget):
         self.highlight = float(value)
         self.update()
 
-    def animate_open(self, page_change=False):
+    def prepare_open(self, page_change=False):
+        """首次绘制前准备起始帧，避免先闪出上次结束时的完整轮盘。"""
         self.open_animation.stop()
+        self.hover_animation.stop()
         self.reveal = 1.0
         if self.motion_enabled:
-            self.reveal = .35 if page_change else 0.0
+            origin = .35 if page_change else 0.0
             self.open_animation.setDuration(160 if page_change else 220)
-            self.open_animation.setStartValue(self.reveal)
+            self.open_animation.setStartValue(origin)
             self.open_animation.setEndValue(1.0)
+            self.open_animation.setCurrentTime(0)
+            self.reveal = origin
+        self.update()
+
+    def start_open(self):
+        if self.motion_enabled:
             self.open_animation.start()
         self.update()
+
+    def animate_open(self, page_change=False):
+        self.prepare_open(page_change)
+        self.start_open()
 
     def _animate_hover(self):
         self.hover_animation.stop()
@@ -71,7 +86,15 @@ class ActionWheel(QWidget):
         self.update()
 
     def display_scale(self):
-        return .90 + .10 * self.reveal
+        return .90 + .10 * self._scale_curve.valueForProgress(self.reveal)
+
+    def display_opacity(self):
+        return .15 + .85 * self._opacity_curve.valueForProgress(self.reveal)
+
+    def hideEvent(self, event):
+        self.open_animation.stop()
+        self.hover_animation.stop()
+        super().hideEvent(event)
 
     def _logical_point(self, point):
         center, _, _ = self.geometry_values()
@@ -192,7 +215,7 @@ class ActionWheel(QWidget):
         painter.translate(-center)
         # 字号与实际可用直径同步，保证高缩放下的小屏窗口仍能容纳轮盘。
         factor = min(1, outer / max(1, S(242)))
-        opacity = min(1, .25 + self.reveal) * (1 if self.isEnabled() else .45)
+        opacity = self.display_opacity() * (1 if self.isEnabled() else .45)
         painter.setOpacity(opacity)
         for slot in range(self.PAGE_SIZE):
             index = self.page*self.PAGE_SIZE+slot

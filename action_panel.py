@@ -199,6 +199,8 @@ class ActionPanel(QDialog):
             button.hide()
 
     def _toggle_manage(self, checked, update_status=True):
+        if not checked and not self._presenting:
+            self.wheel.prepare_open()
         self._radial = not checked
         self.list.setVisible(checked)
         self.wheel.setVisible(not checked)
@@ -217,10 +219,10 @@ class ActionPanel(QDialog):
                                 "移动选择 · 点击执行 · 滚轮翻页 · Esc 收起")
         self.layout().activate()
         self.list.reflow()
-        if self.isVisible():
+        if self.isVisible() and not self._presenting:
             self._fit_popup(self._opening_point)
             if self._radial:
-                self.wheel.animate_open()
+                self.wheel.start_open()
                 self.setFocus()
             else:
                 self.query.setFocus()
@@ -334,6 +336,8 @@ class ActionPanel(QDialog):
         p.end()
 
     def present(self, profile, order, favorites, point=None, mouse=False):
+        self._presenting = True
+        self.wheel.prepare_open()
         pos = point or QCursor.pos()
         self.profile, self.order, self.favorites = profile, list(order), list(favorites)
         self._mouse_mode = mouse
@@ -347,13 +351,13 @@ class ActionPanel(QDialog):
         self.refresh()
         self._opening_point = QPoint(pos)
         self._fit_popup(pos)
-        self._presenting = True
         self.show()
         self.raise_()
         self.activateWindow()
         self.setFocus() if self._radial else self.query.setFocus()
+        if self._radial:
+            self.wheel.start_open()
         self._presenting = False
-        self.wheel.animate_open()
 
     def refresh(self):
         self.list.clear()

@@ -379,6 +379,46 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(wheel.reveal, 1)
         self.assertEqual(wheel.open_animation.state(), wheel.open_animation.Stopped)
 
+    def test_first_show_paint_never_flashes_the_previous_opaque_frame(self):
+        panel = self.hub.panel
+        panel.wheel.motion_enabled = True
+        original_show = panel.show
+        first_pixels = []
+        def paint_when_shown():
+            original_show()
+            # 在 show 边界强制绘制，覆盖 Windows 首帧早于后续 Python 语句的情况。
+            image = panel.grab().toImage()
+            center = panel.wheel.mapTo(panel, panel.wheel.geometry_values()[0].toPoint())
+            first_pixels.append(image.pixelColor(center).alpha())
+        with patch.object(panel, "show", side_effect=paint_when_shown):
+            for pause in (260, 20, 260):
+                self.hub.show(point=QPoint(700, 700))
+                QTest.qWait(pause)
+                panel.hide()
+        self.assertEqual(len(first_pixels), 3)
+        self.assertTrue(all(0 < alpha < 100 for alpha in first_pixels), first_pixels)
+        self.assertEqual(panel.wheel.open_animation.state(), panel.wheel.open_animation.Stopped)
+
+    def test_fade_is_monotonic_while_scale_keeps_its_spring(self):
+        self.show()
+        panel, wheel = self.hub.panel, self.hub.panel.wheel
+        wheel.motion_enabled = True
+        wheel.animate_open()
+        wheel.open_animation.pause()
+        alphas, scales = [], []
+        for ms in range(0, 221, 20):
+            wheel.open_animation.setCurrentTime(ms)
+            image = panel.grab().toImage()
+            center = wheel.mapTo(panel, wheel.geometry_values()[0].toPoint())
+            alphas.append(image.pixelColor(center).alpha())
+            scales.append(wheel.display_scale())
+            self.assertEqual(wheel.index_at(wheel.slot_point(0)), 0)
+        self.assertEqual(alphas, sorted(alphas), alphas)
+        self.assertLess(alphas[0], 100)
+        self.assertEqual(alphas[-1], 255)
+        self.assertGreater(max(scales), 1)
+        self.assertAlmostEqual(scales[-1], 1)
+
     def test_popup_is_only_a_transparent_wheel_and_corners_dismiss(self):
         self.show()
         panel = self.hub.panel
