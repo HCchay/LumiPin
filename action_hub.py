@@ -11,6 +11,7 @@ from action_mouse import PanelMouseHook
 from action_panel import ActionPanel, ActionTextResult
 from action_settings import action_settings
 from background_tasks import LatestTask
+from photoshop_actions import run_photoshop_action
 from ui_theme import S
 
 
@@ -39,7 +40,7 @@ class ActionHub(QObject):
         self._keyboard_timer = QTimer(self)
         self._keyboard_timer.setInterval(15)
         self._keyboard_timer.timeout.connect(self._send_keys)
-        self.worker.succeeded.connect(self._transformed)
+        self.worker.succeeded.connect(self._worker_done)
         self.worker.failed.connect(self._failed)
         self.panel.requested.connect(self.run)
         self.panel.orderChanged.connect(self._save_order)
@@ -207,6 +208,11 @@ class ActionHub(QObject):
                 self.panel.set_busy(True, "正在处理文字…")
                 self._output_sequence = self.native.clipboard_sequence()
                 self.worker.start(lambda cancel: transform_text(action.value, context.text, cancel))
+            elif action.kind == "photoshop":
+                if not self.native.restore(context.window):
+                    raise ValueError("无法恢复 Photoshop 窗口，未执行动作")
+                self.panel.set_busy(True, "正在清除参考线…")
+                self.worker.start(lambda cancel: run_photoshop_action(action.value, context.window, self.native, cancel))
             elif action.kind == "translate":
                 if not context.text.strip() and context.image.isNull():
                     raise ValueError("没有可翻译内容，请先选择文字或复制文字/图片")
@@ -280,6 +286,12 @@ class ActionHub(QObject):
             self._keyboard_timer.stop()
             self._keyboard_job = None
             self._failed(str(exc))
+
+    def _worker_done(self, result):
+        if self.last_action and self.last_action.kind == "photoshop":
+            self._done(result)
+        else:
+            self._transformed(result)
 
     def _transformed(self, text):
         # 用户处理期间已复制别的内容时，展示结果，不覆盖新的剪贴板。

@@ -1,4 +1,5 @@
 PyQt5>=5.15.0
+pywin32>=306; sys_platform == "win32"
 numpy>=1.24.0
 Pillow>=10.0.0
 opencv-python>=4.8.0

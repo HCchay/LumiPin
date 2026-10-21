@@ -256,6 +256,46 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(self.native.sent, [(101, "Ctrl+C")])
 
 
+class PhotoshopActionTests(unittest.TestCase):
+    def test_clear_and_empty_result_and_com_cleanup(self):
+        from photoshop_actions import run_photoshop_action, CLEAR_GUIDES_SCRIPT
+        native = FakeNative()
+        for result, message in (("cleared:2", "已清除 2 条参考线"), ("empty", "当前文档没有参考线")):
+            app = Mock()
+            app.DoJavaScript.return_value = result
+            with patch("win32com.client.GetActiveObject", return_value=app), \
+                    patch("pythoncom.CoInitialize") as initialize, patch("pythoncom.CoUninitialize") as release:
+                actual = run_photoshop_action("clear_guides", native.window, native, threading.Event())
+                self.assertIn(message, actual)
+                app.DoJavaScript.assert_called_once_with(CLEAR_GUIDES_SCRIPT)
+                initialize.assert_called_once()
+                release.assert_called_once()
+
+    def test_focus_change_and_missing_document_do_not_claim_success(self):
+        from photoshop_actions import run_photoshop_action
+        native, app = FakeNative(), Mock()
+        with patch("win32com.client.GetActiveObject", return_value=app):
+            native.current = 999
+            with self.assertRaisesRegex(ValueError, "窗口已切换"):
+                run_photoshop_action("clear_guides", native.window, native, threading.Event())
+            app.DoJavaScript.assert_not_called()
+            native.current = native.window.hwnd
+            app.DoJavaScript.return_value = "no_document"
+            with self.assertRaisesRegex(ValueError, "没有打开文档"):
+                run_photoshop_action("clear_guides", native.window, native, threading.Event())
+
+    def test_invalid_source_never_connects_to_photoshop(self):
+        from photoshop_actions import run_photoshop_action
+        native = FakeNative()
+        with patch("win32com.client.GetActiveObject") as connect:
+            with self.assertRaises(ValueError):
+                run_photoshop_action("clear_guides", WindowContext(101, 12345, "unity.exe"), native, threading.Event())
+            native.exists = False
+            with self.assertRaises(ValueError):
+                run_photoshop_action("clear_guides", native.window, native, threading.Event())
+            connect.assert_not_called()
+
+
 class PanelTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(QApplication, "clipboard", return_value=IsolatedClipboard()))
@@ -302,6 +342,25 @@ class PanelTests(unittest.TestCase):
         self.assertFalse(panel.isVisible())
         self.assertEqual(self.native.restores[-1], 101)
         self.controller.execute_command.assert_not_called()
+
+    def test_photoshop_clear_guides_runs_directly_without_touching_clipboard(self):
+        self.show()
+        self.assertIn("photoshop.clear_guides", [a.id for a in self.hub.panel.wheel.items])
+        QApplication.clipboard().setText("保留剪贴板")
+        with patch("action_hub.run_photoshop_action", return_value="已清除 2 条参考线") as run:
+            self.hub.run("photoshop.clear_guides")
+            wait_until(lambda: not self.hub.worker.busy)
+            self.assertEqual(run.call_args.args[0], "clear_guides")
+            self.assertEqual(run.call_args.args[1], self.native.window)
+        self.assertFalse(self.hub.panel.isVisible())
+        self.assertEqual(QApplication.clipboard().text(), "保留剪贴板")
+        self.controller.hud_toast.show_toast.assert_called_with("快捷动作", "已清除 2 条参考线", duration_ms=2200)
+        self.native.window = WindowContext(202, 12346, "unity.exe")
+        self.show()
+        self.assertNotIn("photoshop.clear_guides", [a.id for a in self.hub.panel.wheel.items])
+        with patch("action_hub.run_photoshop_action") as run:
+            self.hub.run("photoshop.clear_guides")
+            run.assert_not_called()
 
     def test_mouse_click_runs_single_action_and_release_can_run_hovered_action(self):
         self.show()
