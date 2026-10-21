@@ -692,7 +692,7 @@ class DarkHudDialog(QDialog):
         super().mouseReleaseEvent(event)
 
 
-from window_layout import fit_dialog_to_screen
+from window_layout import fit_dialog_to_screen, set_dialog_anchor
 
 
 class ConfigurationWindow(DarkHudDialog):
@@ -2105,6 +2105,7 @@ class LumiPinController:
             self._restore_dock_if_needed()
             dlg = OcrResultDialog("", qimg, self.dock, config=self.config,
                                  history_path=history_path, auto_start=True)
+            set_dialog_anchor(dlg, global_rect)
             dlg.exec_()
             return
 
@@ -2112,6 +2113,7 @@ class LumiPinController:
             from pro_features import TranslateDialog
             dlg = TranslateDialog(qimg, "", on_pin_image=lambda image: self.create_pin_window(image, global_rect.topLeft()),
                                   parent=self.dock, config=self.config, history_path=history_path)
+            set_dialog_anchor(dlg, global_rect)
             dlg.exec_()
             return
 

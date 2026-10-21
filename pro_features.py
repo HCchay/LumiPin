@@ -1931,10 +1931,18 @@ class ProHudDialog(QDialog):
         self._shadow_pad = S(12)
         self._drag_offset: Optional[QPoint] = None
         self.setStyleSheet(_base_pro_dialog_qss())
+        # 从识字结果继续打开翻译时，沿用最初的截图区域。
+        from window_layout import set_dialog_anchor
+        set_dialog_anchor(self, getattr(parent, "_lumipin_source_rect", None))
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        animate_window_entrance(self, slide_dy=S(10), duration_ms=195, spring=False)
+        from window_layout import fit_dialog_to_screen
+        if getattr(self, "_lumipin_anchor_pending", False):
+            fit_dialog_to_screen(self, self.size())
+        # 来源定位的弹窗原地淡入，避免边缘处位移动画越出工作区。
+        anchored = getattr(self, "_lumipin_source_rect", None) is not None
+        animate_window_entrance(self, slide_dy=0 if anchored else S(10), duration_ms=195, spring=False)
 
     def refresh_hud_theme(self) -> None:
         self.setStyleSheet(_base_pro_dialog_qss())

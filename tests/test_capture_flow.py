@@ -90,6 +90,7 @@ class CaptureFlowTests(unittest.TestCase):
             self.assertFalse(overlay.actions_bar.isVisible())
             self.assertEqual(len(self.dialogs), 1)
             dialog = self.dialogs[0]
+            self.assertEqual(dialog._lumipin_source_rect, overlay.selection_rect)
             wait_until(lambda: dialog.task.busy)
             self.assertTrue(dialog.isVisible())
             self.assertIn('正在本机识别', dialog.char_count_lbl.text())
@@ -113,6 +114,7 @@ class CaptureFlowTests(unittest.TestCase):
             self.assertFalse(overlay.actions_bar.isVisible())
             wait_until(lambda: self.dialogs and self.dialogs[0].dst_edit.toPlainText() == '玩家设置')
             self.assertEqual(len(self.config.history_store.records()), 1)
+            self.assertEqual(self.dialogs[0]._lumipin_source_rect, overlay.selection_rect)
             overlay._on_action_triggered('translate')
             self.assertEqual(len(self.dialogs), 1)
 
@@ -144,6 +146,20 @@ class CaptureFlowTests(unittest.TestCase):
         self.assertEqual(results[0][1], QRect(-620, 120, 200, 100))
         self.assertEqual(results[0][3], 'ocr')
         self.assertEqual(results[0][0].size(), QRect(0, 0, 200, 100).size())
+
+    def test_toolbar_result_windows_receive_global_capture_region(self):
+        overlay = self.overlay(auto_ocr=False)
+        overlay.screen_geo.moveTopLeft(QPoint(-640, 100))
+        self.drag(overlay)
+        expected = overlay.selection_rect.translated(overlay.screen_geo.topLeft())
+        for action, name in (("translate", "TranslateDialog"), ("table", "TableRecognizeDialog"),
+                             ("latex", "LatexFormulaDialog"), ("barcode", "BarcodeDialog"),
+                             ("save_preview", "SavePreviewDialog")):
+            dialog = SimpleNamespace(exec_=Mock(return_value=0))
+            with patch('capture_overlay.' + name, return_value=dialog):
+                overlay._on_action_triggered(action)
+            self.assertEqual(dialog._lumipin_source_rect, expected)
+            dialog.exec_.assert_called_once()
 
     def test_tiny_selection_and_escape_do_not_submit(self):
         overlay = self.overlay()

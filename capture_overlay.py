@@ -34,6 +34,7 @@ from PyQt5.QtWidgets import (
 from actions_bar import ActionsBar, ColorPalette
 from annotation_canvas import AnnotationItem, AnnotationRenderer, apply_shift_constraint
 from config_manager import ConfigManager
+from window_layout import set_dialog_anchor
 from pro_features import (
     BarcodeDialog,
     HudIconBadge,
@@ -1826,22 +1827,27 @@ class CaptureOverlay(QWidget):
         elif action_name == "translate":
             flat_img = self.render_final_crop()
             dlg = TranslateDialog(flat_img, "", on_pin_image=self._emit_pinned_pro_image, parent=self)
+            set_dialog_anchor(dlg, self.selection_rect.translated(self.screen_geo.topLeft()))
             dlg.exec_()
         elif action_name == "table":
             flat_img = self.render_final_crop()
             dlg = TableRecognizeDialog(flat_img, "", self)
+            set_dialog_anchor(dlg, self.selection_rect.translated(self.screen_geo.topLeft()))
             dlg.exec_()
         elif action_name == "latex":
             flat_img = self.render_final_crop()
             dlg = LatexFormulaDialog(flat_img, "", on_pin_image=self._emit_pinned_pro_image, parent=self)
+            set_dialog_anchor(dlg, self.selection_rect.translated(self.screen_geo.topLeft()))
             dlg.exec_()
         elif action_name == "barcode":
             flat_img = self.render_final_crop()
             dlg = BarcodeDialog(flat_img, "", self)
+            set_dialog_anchor(dlg, self.selection_rect.translated(self.screen_geo.topLeft()))
             dlg.exec_()
         elif action_name == "save_preview":
             flat_img = self.render_final_crop()
             dlg = SavePreviewDialog(flat_img, self)
+            set_dialog_anchor(dlg, self.selection_rect.translated(self.screen_geo.topLeft()))
             if dlg.exec_() == QDialog.Accepted:
                 self.close()
         elif action_name == "record":

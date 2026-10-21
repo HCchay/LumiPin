@@ -36,6 +36,7 @@ from PyQt5.QtWidgets import (
 from actions_bar import ActionsBar, MacVectorMenu, ColorPalette, paint_vector_icon
 from annotation_canvas import AnnotationItem, AnnotationRenderer, apply_shift_constraint
 from config_manager import ConfigManager
+from window_layout import set_dialog_anchor
 from pro_features import (
     BarcodeDialog,
     LatexFormulaDialog,
@@ -1374,6 +1375,7 @@ class PinWindow(QWidget):
         dlg = OcrResultDialog("", flat, self, config=self.config,
                               history_path=self.history_path, auto_start=True)
         dlg.historyUpdated.connect(lambda path: setattr(self, "history_path", path))
+        set_dialog_anchor(dlg, self.geometry())
         dlg.exec_()
 
     def _apply_pinned_pro_image(self, qimg: QImage, hud_msg: str = "已更新渲染贴图") -> None:
@@ -1400,6 +1402,7 @@ class PinWindow(QWidget):
             config=self.config, history_path=self.history_path,
         )
         dlg.historyUpdated.connect(lambda path: setattr(self, "history_path", path))
+        set_dialog_anchor(dlg, self.geometry())
         dlg.exec_()
 
     def run_table_recognize(self) -> None:
@@ -1407,6 +1410,7 @@ class PinWindow(QWidget):
         QApplication.processEvents()
         flat = self.render_flattened_qimage()
         dlg = TableRecognizeDialog(flat, "", self)
+        set_dialog_anchor(dlg, self.geometry())
         dlg.exec_()
 
     def run_latex_recognize(self) -> None:
@@ -1419,6 +1423,7 @@ class PinWindow(QWidget):
             on_pin_image=lambda img: self._apply_pinned_pro_image(img, "已生成 LaTeX 数学公式贴图"),
             parent=self,
         )
+        set_dialog_anchor(dlg, self.geometry())
         dlg.exec_()
 
     def run_barcode_recognize(self) -> None:
@@ -1426,11 +1431,13 @@ class PinWindow(QWidget):
         QApplication.processEvents()
         flat = self.render_flattened_qimage()
         dlg = BarcodeDialog(flat, "", self)
+        set_dialog_anchor(dlg, self.geometry())
         dlg.exec_()
 
     def open_save_preview(self) -> None:
         flat = self.render_flattened_qimage()
         dlg = SavePreviewDialog(flat, self)
+        set_dialog_anchor(dlg, self.geometry())
         if dlg.exec_() == QDialog.Accepted:
             self.show_hud("已按预览参数导出保存", 1600)
 
