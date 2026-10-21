@@ -9,10 +9,12 @@ from unittest.mock import patch
 from PyQt5.QtCore import QPoint, QRect, QSize, Qt
 from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QApplication, QDialog
+from PyQt5.QtTest import QTest
 from PyQt5 import sip
 from pin_window import OcrResultDialog
 from pro_features import ProHudDialog, TranslateDialog
 from window_layout import beside_source, fit_dialog_to_screen, set_dialog_anchor
+import ui_theme
 
 APP = QApplication.instance() or QApplication([])
 
@@ -23,6 +25,80 @@ class ResultPositionTests(unittest.TestCase):
         dialog.setAttribute(Qt.WA_DontShowOnScreen)
         self.addCleanup(lambda: sip.delete(dialog))
         return dialog
+
+    def test_result_size_tracks_short_long_and_edited_content(self):
+        old = ui_theme._scale_cache
+        ui_theme._scale_cache = 1
+        self.addCleanup(setattr, ui_theme, '_scale_cache', old)
+        for cls, args in ((OcrResultDialog, ('短句',)), (TranslateDialog, (QImage(), 'test'))):
+            with patch('pro_features.QTimer.singleShot'):
+                dialog = self.dialog(cls, *args)
+            editor = dialog.editor if cls is OcrResultDialog else dialog.dst_edit
+            editor.setPlainText('请点击保存。')
+            dialog.show()
+            QTest.qWait(150)
+            compact = dialog.size()
+            self.assertLessEqual(compact.width(), 520)
+            self.assertLess(compact.height(), 390)
+            self.assertEqual(editor.verticalScrollBar().maximum(), 0)
+            editor.setPlainText('这是一段较长内容，需要自动换行并在超出窗口高度后滚动查看。\n'*100)
+            QTest.qWait(150)
+            self.assertGreater(dialog.height(), compact.height())
+            self.assertGreater(editor.verticalScrollBar().maximum(), 0)
+            editor.setPlainText('请点击保存。')
+            QTest.qWait(150)
+            self.assertEqual(dialog.size(), compact)
+            dialog.hide()
+
+    def test_source_expansion_and_preview_remain_usable_at_high_scale(self):
+        old = ui_theme._scale_cache
+        self.addCleanup(setattr, ui_theme, '_scale_cache', old)
+        image = QImage(300, 150, QImage.Format_RGB32)
+        image.fill(Qt.white)
+        area = QRect(0, 0, 1366, 728)
+        for scale in (1, 1.5, 2):
+            ui_theme._scale_cache = scale
+            for cls, args in ((OcrResultDialog, ('短句', image)), (TranslateDialog, (image, 'test'))):
+                with patch('pro_features.QTimer.singleShot'):
+                    dialog = self.dialog(cls, *args)
+                set_dialog_anchor(dialog, QRect(30, 80, 200, 100))
+                with patch('window_layout.dialog_work_area', return_value=area):
+                    dialog.show()
+                    editor = dialog.editor if cls is OcrResultDialog else dialog.dst_edit
+                    editor.setPlainText('需要对照的内容。\n'*25)
+                    QTest.qWait(150)
+                    if cls is OcrResultDialog:
+                        self.assertTrue(dialog.preview_lbl.isHidden())
+                        dialog.preview_toggle.click()
+                    else:
+                        dialog.source_toggle.click()
+                    QTest.qWait(150)
+                    self.assertTrue(area.adjusted(8, 8, -8, -8).contains(dialog.geometry()), (scale, cls.__name__, dialog.geometry(), dialog.minimumSize()))
+                    copy_rect = QRect(dialog.copy_btn.mapTo(dialog, QPoint()), dialog.copy_btn.size())
+                    self.assertTrue(dialog.rect().contains(copy_rect), (scale, copy_rect, dialog.size()))
+                    self.assertGreaterEqual(editor.height(), ui_theme.S(40))
+                    dialog.hide()
+
+    def test_resizing_result_preserves_manually_moved_position(self):
+        dialog = self.dialog(OcrResultDialog, '短句')
+        set_dialog_anchor(dialog, QRect(50, 80, 150, 100))
+        with patch('window_layout.dialog_work_area', return_value=QRect(0, 0, 1920, 1080)):
+            dialog.show()
+            dialog._lumipin_enter_anim.stop()
+            QTest.mousePress(dialog, Qt.LeftButton, pos=QPoint(20, 15))
+            from PyQt5.QtGui import QMouseEvent
+            from PyQt5.QtCore import QEvent, QPointF
+            move = QMouseEvent(QEvent.MouseMove, QPointF(20, 15), QPointF(420, 215),
+                               Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+            dialog.mouseMoveEvent(move)
+            QTest.mouseRelease(dialog, Qt.LeftButton, pos=QPoint(20, 15))
+            self.assertTrue(dialog._lumipin_user_positioned)
+            dialog.move(400, 200)
+            position = dialog.pos()
+            dialog.editor.setPlainText('较长的识别结果。\n'*50)
+            QTest.qWait(150)
+            self.assertEqual(dialog.pos(), position)
+            dialog.hide()
 
     def test_beside_source_and_keep_manual_position_on_refit(self):
         dialog = self.dialog()

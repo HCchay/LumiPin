@@ -36,7 +36,7 @@ from PyQt5.QtWidgets import (
 from actions_bar import ActionsBar, MacVectorMenu, ColorPalette, paint_vector_icon
 from annotation_canvas import AnnotationItem, AnnotationRenderer, apply_shift_constraint
 from config_manager import ConfigManager
-from window_layout import set_dialog_anchor
+from window_layout import set_dialog_anchor, ContentResultEdit
 from pro_features import (
     BarcodeDialog,
     LatexFormulaDialog,
@@ -83,18 +83,16 @@ class OcrResultDialog(ProHudDialog):
         self.task.busyChanged.connect(self._recognition_busy)
         self.setWindowTitle("LumiPin (流光贴) · 多语种离线 OCR 文字识别")
         pad = self._shadow_pad
-        self.resize(S(720) + pad * 2, S(460) + pad * 2)
+        self.resize(S(460), S(250))
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(pad + S(18), pad + S(14), pad + S(18), pad + S(16))
         layout.setSpacing(S(10))
 
         # 顶栏右侧多语种切换下拉框
-        lang_lbl = QLabel("识别语言/模型:", self)
-        lang_lbl.setObjectName("dlgSubTitle")
-
         self.lang_combo = RecorderVectorComboBox(self)
-        self.lang_combo.setMinimumWidth(S(175))
+        self.lang_combo.setFixedWidth(S(160))
+        self.lang_combo.setToolTip("识别语言 / 模型")
         for code, label in RecognitionEngine.OCR_LANGUAGES:
             self.lang_combo.addItem(label, code)
         self.lang_combo.currentIndexChanged.connect(self._on_lang_changed)
@@ -105,16 +103,18 @@ class OcrResultDialog(ProHudDialog):
                 "#0A84FF",
                 "提取文字",
                 "识别结果可编辑、复制或继续翻译",
-                right_widgets=[lang_lbl, self.lang_combo],
+                right_widgets=[self.lang_combo],
             )
         )
 
         # 中部主体：左侧选区缩略图（若有，使用纯矢量圆角画布） + 右侧纯矢量卡片包裹的可编辑文本框
         body_row = QHBoxLayout()
         body_row.setSpacing(S(12))
+        self.preview_lbl = None
         if preview_qimg is not None and not preview_qimg.isNull():
             self.preview_lbl = RecorderPreviewCanvas("选区预览", self)
-            self.preview_lbl.setFixedWidth(S(195))
+            self.preview_lbl.setFixedWidth(S(160))
+            self.preview_lbl.hide()
             scaled_pix = QPixmap.fromImage(preview_qimg).scaled(
                 S(180), S(300), Qt.KeepAspectRatio, Qt.SmoothTransformation
             )
@@ -124,8 +124,9 @@ class OcrResultDialog(ProHudDialog):
         edit_card = VectorCardFrame(self, radius=10.0)
         edit_lay = QVBoxLayout(edit_card)
         edit_lay.setContentsMargins(S(10), S(8), S(10), S(8))
-        self.editor = QPlainTextEdit(edit_card)
+        self.editor = ContentResultEdit(edit_card)
         self.editor.setObjectName("borderlessEdit")
+        self.editor.setMinimumHeight(S(48))
         self.editor.setPlainText(recognized_text)
         self.editor.textChanged.connect(self._update_stats)
         edit_lay.addWidget(self.editor, 1)
@@ -138,17 +139,19 @@ class OcrResultDialog(ProHudDialog):
         self.char_count_lbl = QLabel("", self)
         self.char_count_lbl.setObjectName("dlgSubTitle")
         self.char_count_lbl.setFont(make_font(11, bold=False, mono=True))
-        btn_row.addWidget(self.char_count_lbl)
+        self.char_count_lbl.setWordWrap(True)
+        layout.addWidget(self.char_count_lbl)
         self._update_stats()
+        self.preview_toggle = RecorderVectorButton("预览", self)
+        self.preview_toggle.setCheckable(True)
+        self.preview_toggle.setVisible(self.preview_lbl is not None)
+        self.preview_toggle.toggled.connect(self._toggle_preview)
+        btn_row.addWidget(self.preview_toggle)
         btn_row.addStretch(1)
 
         trans_btn = self.trans_btn = RecorderVectorButton("翻译", self, icon_name="translate")
         trans_btn.clicked.connect(self._open_translate)
         btn_row.addWidget(trans_btn)
-
-        close_btn = RecorderVectorButton("关闭", self)
-        close_btn.clicked.connect(self.accept)
-        btn_row.addWidget(close_btn)
 
         copy_btn = self.copy_btn = RecorderVectorButton("复制文字", self, primary=True, icon_name="copy")
         copy_btn.clicked.connect(self._copy_all)
@@ -162,13 +165,26 @@ class OcrResultDialog(ProHudDialog):
         btn_row.addWidget(self.cancel_btn)
 
         layout.addLayout(btn_row)
+        self._content_timer = QTimer(self)
+        self._content_timer.setSingleShot(True)
+        self._content_timer.setInterval(120)
+        self._content_timer.timeout.connect(self._resize_content)
+        self.editor.textChanged.connect(self._content_timer.start)
         if auto_start:
             QTimer.singleShot(0, self._on_lang_changed)
 
+    def _toggle_preview(self, checked):
+        if self.preview_lbl is not None:
+            self.preview_lbl.setVisible(checked)
+        self._content_timer.start()
+
+    def _resize_content(self):
+        from window_layout import fit_text_result
+        extra = S(172) if self.preview_lbl is not None and not self.preview_lbl.isHidden() else 0
+        fit_text_result(self, self.editor, minimum_width=632 if extra else 460, preview_width=extra)
+
     def showEvent(self, event):
-        from window_layout import fit_dialog_to_screen
-        fit_dialog_to_screen(self, QSize(S(720) + self._shadow_pad * 2,
-                                        S(460) + self._shadow_pad * 2))
+        self._resize_content()
         super().showEvent(event)
 
     def _recognition_busy(self, busy):
@@ -177,6 +193,7 @@ class OcrResultDialog(ProHudDialog):
         self.trans_btn.setEnabled(not busy)
         self.retry_btn.setVisible(not busy)
         self.cancel_btn.setVisible(busy)
+        self._content_timer.start()
         if busy:
             self.char_count_lbl.setText("正在本机识别…")
 
@@ -197,6 +214,7 @@ class OcrResultDialog(ProHudDialog):
 
     def done(self, result):
         self.task.close()
+        self._content_timer.stop()
         super().done(result)
 
     def _update_stats(self) -> None:

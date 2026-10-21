@@ -2004,6 +2004,7 @@ class ProHudDialog(QDialog):
 
     def mouseMoveEvent(self, event) -> None:
         if self._drag_offset is not None and (event.buttons() & Qt.LeftButton):
+            self._lumipin_user_positioned = True
             self.move(event.globalPos() - self._drag_offset)
             event.accept()
             return
@@ -2142,25 +2143,23 @@ class TranslateDialog(ProHudDialog):
 
         self.setWindowTitle("LumiPin (流光贴) · 图像与文本智能翻译 (Ctrl+Q)")
         pad = self._shadow_pad
-        self.resize(S(820) + pad * 2, S(540) + pad * 2)
+        self.resize(S(460), S(320))
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(pad + S(18), pad + S(14), pad + S(18), pad + S(16))
-        root.setSpacing(S(10))
+        root.setContentsMargins(pad + S(18), pad + S(10), pad + S(18), pad + S(12))
+        root.setSpacing(S(6))
 
         # 顶栏右侧纯矢量控制组件
-        lbl_mode = QLabel("模式:", self)
-        lbl_mode.setObjectName("dlgSubTitle")
         self.mode_combo = RecorderVectorComboBox(self)
-        self.mode_combo.setMinimumWidth(S(165))
+        self.mode_combo.setFixedWidth(S(115))
+        self.mode_combo.setToolTip("翻译模式")
         self.mode_combo.addItem("文字翻译", "img2text")
-        self.mode_combo.addItem("图片到图片 (原位覆盖译文)", "img2img")
+        self.mode_combo.addItem("图片翻译", "img2img")
         self.mode_combo.currentIndexChanged.connect(self._run_translation)
 
-        lbl_lang = QLabel("目标语言:", self)
-        lbl_lang.setObjectName("dlgSubTitle")
         self.lang_combo = RecorderVectorComboBox(self)
-        self.lang_combo.setMinimumWidth(S(145))
+        self.lang_combo.setFixedWidth(S(145))
+        self.lang_combo.setToolTip("目标语言")
         for code, label in RecognitionEngine.TRANSLATE_LANGUAGES:
             self.lang_combo.addItem(label, code)
         self.lang_combo.currentIndexChanged.connect(self._run_translation)
@@ -2184,7 +2183,7 @@ class TranslateDialog(ProHudDialog):
         )
         options_row = QHBoxLayout()
         options_row.setSpacing(S(8))
-        for control in (lbl_mode, self.mode_combo, lbl_lang, self.lang_combo):
+        for control in (self.mode_combo, self.lang_combo):
             options_row.addWidget(control)
         options_row.addStretch(1)
         options_row.addWidget(retrans_btn)
@@ -2195,16 +2194,16 @@ class TranslateDialog(ProHudDialog):
         mid_row.setSpacing(S(12))
 
         self.img_preview_lbl = RecorderPreviewCanvas("纯文本翻译模式", self)
-        self.img_preview_lbl.setMinimumWidth(S(300))
+        self.img_preview_lbl.setFixedWidth(S(220))
         self.img_preview_lbl.hide()
         mid_row.addWidget(self.img_preview_lbl, 4)
 
         right_col = QVBoxLayout()
-        right_col.setSpacing(S(10))
+        right_col.setSpacing(S(6))
 
         src_card = VectorCardFrame(self, radius=10.0)
         src_lay = QVBoxLayout(src_card)
-        src_lay.setContentsMargins(S(12), S(10), S(12), S(10))
+        src_lay.setContentsMargins(S(10), S(4), S(10), S(4))
         src_lay.setSpacing(S(4))
         source_row = QHBoxLayout()
         self.source_toggle = RecorderVectorButton("展开原文", src_card)
@@ -2221,7 +2220,8 @@ class TranslateDialog(ProHudDialog):
         self.src_edit.setPlaceholderText("正在识别图中文字，或直接在此输入/粘贴需要翻译的文本...")
         if self.initial_text:
             self.src_edit.setPlainText(self.initial_text)
-        self.src_edit.setFixedHeight(S(105))
+        self.src_edit.setMinimumHeight(S(40))
+        self.src_edit.setMaximumHeight(S(105))
         self.src_edit.hide()
         self.source_toggle.toggled.connect(self.src_edit.setVisible)
         self.source_toggle.toggled.connect(
@@ -2231,13 +2231,15 @@ class TranslateDialog(ProHudDialog):
 
         dst_card = VectorCardFrame(self, radius=10.0)
         dst_lay = QVBoxLayout(dst_card)
-        dst_lay.setContentsMargins(S(12), S(10), S(12), S(10))
+        dst_lay.setContentsMargins(S(10), S(6), S(10), S(6))
         dst_lay.setSpacing(S(4))
         self.dst_hdr = QLabel("译文", dst_card)
         self.dst_hdr.setObjectName("dlgSubTitle")
         dst_lay.addWidget(self.dst_hdr)
-        self.dst_edit = QPlainTextEdit(dst_card)
+        from window_layout import ContentResultEdit
+        self.dst_edit = ContentResultEdit(dst_card)
         self.dst_edit.setObjectName("borderlessEdit")
+        self.dst_edit.setMinimumHeight(S(48))
         self.dst_edit.setStyleSheet(f"font-family: '{Theme.FONT_UI}'; font-size: {S(16)}px;")
         self.dst_edit.setPlaceholderText("正在生成译文...")
         dst_lay.addWidget(self.dst_edit, 1)
@@ -2252,35 +2254,44 @@ class TranslateDialog(ProHudDialog):
         # 底部操作栏
         bot_row = QHBoxLayout()
         bot_row.setSpacing(S(8))
-        self.status_lbl = QLabel("支持中↔英自动识别与 17 种语言互译，可一键将译文图钉在桌面", self)
+        self.status_lbl = QLabel("准备翻译…", self)
         self.status_lbl.setObjectName("dlgSubTitle")
-        bot_row.addWidget(self.status_lbl, 1)
+        self.status_lbl.setWordWrap(True)
+        root.addWidget(self.status_lbl)
+        bot_row.addStretch(1)
 
         pin_img_btn = self.pin_img_btn = RecorderVectorButton("贴出译文图", self, icon_name="pin")
         pin_img_btn.clicked.connect(self._pin_translated_image)
         bot_row.addWidget(pin_img_btn)
         pin_img_btn.hide()
 
-        copy_btn = self.copy_btn = RecorderVectorButton("复制译文并关闭", self, primary=True, icon_name="copy")
+        copy_btn = self.copy_btn = RecorderVectorButton("复制译文", self, primary=True, icon_name="copy")
+        copy_btn.setToolTip("复制译文并关闭窗口")
         copy_btn.setEnabled(False)
         copy_btn.clicked.connect(self._copy_and_close)
         bot_row.addWidget(copy_btn)
 
-        close_btn = RecorderVectorButton("关闭", self)
-        close_btn.clicked.connect(self.reject)
-        bot_row.addWidget(close_btn)
         self.cancel_btn = RecorderVectorButton("取消", self)
         self.cancel_btn.clicked.connect(self._cancel_translation)
         self.cancel_btn.hide()
         bot_row.addWidget(self.cancel_btn)
         root.addLayout(bot_row)
 
+        self._content_timer = QTimer(self)
+        self._content_timer.setSingleShot(True)
+        self._content_timer.setInterval(120)
+        self._content_timer.timeout.connect(self._resize_content)
+        self.dst_edit.textChanged.connect(self._content_timer.start)
+        self.source_toggle.toggled.connect(lambda checked: self._content_timer.start())
         QTimer.singleShot(30, self._init_ocr_and_translate)
 
+    def _resize_content(self):
+        from window_layout import fit_text_result
+        extra = S(232) if not self.img_preview_lbl.isHidden() else 0
+        fit_text_result(self, self.dst_edit, minimum_width=692 if extra else 460, preview_width=extra)
+
     def showEvent(self, event) -> None:
-        from window_layout import fit_dialog_to_screen
-        fit_dialog_to_screen(self, QSize(S(820) + self._shadow_pad * 2,
-                                        S(540) + self._shadow_pad * 2))
+        self._resize_content()
         super().showEvent(event)
 
     def _open_ai_config(self) -> None:
@@ -2295,6 +2306,7 @@ class TranslateDialog(ProHudDialog):
     def _translation_busy(self, busy):
         self.src_edit.setReadOnly(busy)
         self.cancel_btn.setVisible(busy)
+        self._content_timer.start()
         self.copy_btn.setEnabled(not busy and self._valid_translation)
         self.pin_img_btn.setVisible(not busy and self._valid_translation and
                                     self.mode_combo.currentData() == "img2img")
@@ -2377,6 +2389,7 @@ class TranslateDialog(ProHudDialog):
 
     def done(self, result):
         self.task.close()
+        self._content_timer.stop()
         super().done(result)
 
     def _update_image_preview(self, qimg: QImage) -> None:

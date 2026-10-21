@@ -1,7 +1,16 @@
 # -*- coding: utf-8 -*-
 """将浮动面板限制在当前显示器工作区，内容溢出交给滚动区域处理。"""
 from PyQt5.QtCore import QPoint, QRect, QSize
-from PyQt5.QtGui import QCursor, QGuiApplication
+from PyQt5.QtGui import QCursor, QGuiApplication, QTextDocument, QTextOption
+from PyQt5.QtWidgets import QPlainTextEdit
+
+
+class ContentResultEdit(QPlainTextEdit):
+    """正文的建议高度随内容变化，仍允许布局压缩并显示滚动条。"""
+    def sizeHint(self):
+        hint = super().sizeHint()
+        hint.setHeight(getattr(self, "_content_height", 62))
+        return hint
 
 
 def set_dialog_anchor(dialog, global_rect):
@@ -37,6 +46,82 @@ def beside_source(source, size, safe):
     return min(candidates, key=lambda candidate: candidate[:2])[2].topLeft()
 
 
+def dialog_work_area(dialog):
+    anchor = getattr(dialog, "_lumipin_source_rect", None)
+    if anchor is not None and getattr(dialog, "_lumipin_anchor_pending", False):
+        screens = QGuiApplication.screens()
+        def overlap(screen):
+            rect = anchor.intersected(screen.geometry())
+            return max(0, rect.width()) * max(0, rect.height())
+        screen = max(screens, key=overlap) if screens else None
+        if screen is not None and overlap(screen) == 0:
+            screen = QGuiApplication.screenAt(anchor.center()) or dialog.screen()
+    elif anchor is not None:
+        screen = dialog.screen()
+    else:
+        screen = QGuiApplication.screenAt(QCursor.pos()) or dialog.screen()
+    return (screen or QGuiApplication.primaryScreen()).availableGeometry()
+
+
+def fit_text_result(dialog, editor, minimum_width=460, preview_width=0):
+    """按真实字体换行估算正文高度；尺寸有上限，长内容由编辑器滚动。"""
+    from ui_theme import S
+    if getattr(dialog, "_lumipin_source_rect", None) is not None and not getattr(dialog, "_lumipin_user_positioned", False):
+        dialog._lumipin_anchor_pending = True
+    available = dialog_work_area(dialog)
+    safe = available.adjusted(8, 8, -8, -8)
+    layout = dialog.layout()
+    layout.invalidate()
+    minimum = max(S(minimum_width), layout.minimumSize().width())
+    text = editor.toPlainText()
+    # 只测量有界前缀，超长文本直接使用滚动高度，避免每次编辑扫描整篇文档。
+    sample = text[:12000]
+    metrics = editor.fontMetrics()
+    longest = max((metrics.horizontalAdvance(line[:500]) for line in sample.splitlines()), default=0)
+    width = max(minimum, min(S(640)+preview_width, longest+S(80)+preview_width))
+    anchor = getattr(dialog, "_lumipin_source_rect", None)
+    if anchor is not None and not getattr(dialog, "_lumipin_user_positioned", False):
+        side_room = max(safe.right()-anchor.right()-12, anchor.left()-safe.left()-12)
+        if side_room >= minimum:
+            width = min(width, side_room)
+    width = min(width, safe.width())
+    document = QTextDocument()
+    document.setDefaultFont(editor.font())
+    option = QTextOption()
+    option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+    document.setDefaultTextOption(option)
+    document.setPlainText(sample)
+    document.setTextWidth(max(S(80), width-S(80)-preview_width))
+    body_height = S(360) if len(text) > len(sample) else int(document.size().height())+S(18)
+    body_height = max(S(160 if preview_width else 62), min(S(360), body_height))
+    # 用布局自身测量顶栏、按钮、折叠原文等高度，不依赖固定窗口高度。
+    editor._content_height = body_height
+    editor.updateGeometry()
+    def invalidate_tree(current):
+        for index in range(current.count()):
+            item = current.itemAt(index)
+            child = item.layout() or (item.widget().layout() if item.widget() else None)
+            if child is not None:
+                invalidate_tree(child)
+        current.invalidate()
+    invalidate_tree(layout)
+    parent = editor.parentWidget()
+    while parent is not None:
+        if parent.layout() is not None:
+            parent.layout().invalidate()
+        parent.updateGeometry()
+        if parent is dialog:
+            break
+        parent = parent.parentWidget()
+    layout.invalidate()
+    height = layout.totalSizeHint().height()
+    if layout.hasHeightForWidth():
+        height = max(height, layout.totalHeightForWidth(width))
+    desired = QSize(width, min(height, safe.height()))
+    if desired != dialog.size() or getattr(dialog, "_lumipin_anchor_pending", False):
+        fit_dialog_to_screen(dialog, desired, available)
+
+
 def fit_dialog_to_screen(dialog, preferred, available=None):
     # 重新适配时停止尚未结束的入场位移动画，避免其回调把窗口移回旧位置。
     animation = getattr(dialog, "_lumipin_enter_anim", None)
@@ -44,21 +129,7 @@ def fit_dialog_to_screen(dialog, preferred, available=None):
         animation.stop()
         dialog.setWindowOpacity(1.0)
     if available is None:
-        anchor = getattr(dialog, "_lumipin_source_rect", None)
-        if anchor is not None and getattr(dialog, "_lumipin_anchor_pending", False):
-            screens = QGuiApplication.screens()
-            def overlap(screen):
-                rect = anchor.intersected(screen.geometry())
-                return max(0, rect.width()) * max(0, rect.height())
-            screen = max(screens, key=overlap) if screens else None
-            if screen is not None and overlap(screen) == 0:
-                screen = QGuiApplication.screenAt(anchor.center()) or dialog.screen()
-        elif anchor is not None:
-            screen = dialog.screen()
-        else:
-            screen = QGuiApplication.screenAt(QCursor.pos()) or dialog.screen()
-        screen = screen or QGuiApplication.primaryScreen()
-        available = screen.availableGeometry()
+        available = dialog_work_area(dialog)
     safe = available.adjusted(8, 8, -8, -8)
     width = max(1, min(preferred.width(), safe.width()))
     height = max(1, min(preferred.height(), safe.height()))
