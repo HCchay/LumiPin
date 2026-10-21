@@ -192,4 +192,6 @@ python tests/benchmark_daily_workflow.py
 
 验证：`python tests/test_action_panel.py` 使用隔离剪贴板、临时配置和隐藏 Qt 窗口，覆盖触发状态机、选区来源检查、输入保留、焦点保护、排序、深浅主题与 100%/150%/200% 缩放；实际安装并卸载禁用状态的 Windows 鼠标钩子，不截获用户输入。`LUMIPIN_ACTION_ARTIFACTS` 可指定样张和计时 JSON 目录。计时仅覆盖面板准备与 Qt show 调用，不等同于物理鼠标到屏幕显示延迟。
 
+可选的 `python tests/probe_action_wheel_surface.py` 会短暂显示自己的背景与轮盘，读取 Windows 合成后的测试窗口像素，验证连续 8 次开合、位置变化、短间隔重开及关闭动画。它刻意延迟首次绘制，以检测 Windows 复用旧窗口画面造成的闪烁；隐藏控件的截图测试不能覆盖此问题。运行期间请勿遮挡测试窗口；测试不发送按键、不使用用户配置。
+
 可选的 `python tests/probe_action_native.py` 使用自己的屏幕外窗口探测真实焦点/按键链路并尝试恢复原前台。本轮运行中 Windows 未授予测试窗口前台焦点，因此真实跨软件按键、物理侧键/驱动行为和混合 DPI 仍需桌面验收；未把该探测计入通过项。激活或按键发送失败时，动作停止并提示，不对其他窗口继续发送。

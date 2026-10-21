@@ -419,6 +419,24 @@ class PanelTests(unittest.TestCase):
         self.assertGreater(max(scales), 1)
         self.assertAlmostEqual(scales[-1], 1)
 
+    def test_cancelled_first_paint_cannot_reveal_a_later_open(self):
+        panel = self.hub.panel
+        panel.wheel.motion_enabled = True
+        panel.present("general", [], [], QPoint(700, 700))
+        cancelled_generation = panel._present_generation
+        panel.hide()
+        panel._finish_present(cancelled_generation)
+        self.assertFalse(panel.isVisible())
+        self.assertEqual(panel.wheel.open_animation.state(), panel.wheel.open_animation.Stopped)
+        panel.present("general", [], [], QPoint(760, 700))
+        panel._finish_present(cancelled_generation)
+        self.assertEqual(panel.windowOpacity(), 0)
+        self.assertTrue(panel._presenting)
+        QTest.qWait(300)
+        self.assertEqual(panel.windowOpacity(), 1)
+        self.assertFalse(panel._presenting)
+        self.assertEqual(panel.wheel.reveal, 1)
+
     def test_popup_is_only_a_transparent_wheel_and_corners_dismiss(self):
         self.show()
         panel = self.hub.panel

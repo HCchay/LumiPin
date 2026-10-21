@@ -1,0 +1,99 @@
+"""可选 Windows 实窗回归：短暂显示自己的背景和轮盘，采样合成后的首帧。
+
+运行 python tests/probe_action_wheel_surface.py。只采样测试窗口内的一个像素，
+不截取桌面、不发送按键、不注册鼠标钩子、不修改用户配置。运行期间请勿遮挡测试窗口。
+"""
+import ctypes
+from ctypes import wintypes
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import main  # 先加载应用依赖，避免 Qt 与其他 Windows DLL 冲突。
+from PyQt5.QtCore import Qt, QPoint
+from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtTest import QTest
+from action_panel import ActionPanel
+from action_registry import ActionRegistry
+import ui_theme
+
+
+def probe():
+    app = QApplication.instance() or QApplication([])
+    app.setQuitOnLastWindowClosed(False)
+    ui_theme._scale_cache = 1
+    ui_theme.set_theme_mode("light")
+    ui_theme.apply_app_theme(app)
+    user, gdi, dwm = (ctypes.WinDLL(name) for name in ("user32", "gdi32", "dwmapi"))
+    user.GetDC.argtypes, user.GetDC.restype = [wintypes.HWND], wintypes.HDC
+    user.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    gdi.GetPixel.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    gdi.GetPixel.restype = wintypes.DWORD
+    background = QWidget(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+    background.setStyleSheet("background:#202020")
+    center = app.primaryScreen().availableGeometry().center()
+    background.setGeometry(center.x()-340, center.y()-340, 680, 680)
+    panel = ActionPanel(ActionRegistry())
+    rows = []
+
+    def sample():
+        if dwm.DwmFlush() != 0:
+            raise RuntimeError("Windows 合成器不可用，不能确认实窗首帧")
+        point = panel.wheel.mapToGlobal(panel.wheel.geometry_values()[0].toPoint()) + QPoint(25, 20)
+        dc = user.GetDC(None)
+        try:
+            color = gdi.GetPixel(dc, point.x(), point.y())
+            if color == 0xFFFFFFFF:
+                raise RuntimeError("无法读取测试窗口像素")
+            return [color & 255, (color >> 8) & 255, (color >> 16) & 255]
+        finally:
+            user.ReleaseDC(None, dc)
+
+    original_show, original_opacity = panel.show, panel.setWindowOpacity
+
+    def traced_show():
+        original_show()
+        # 故意扩大 show 到 Qt 首次绘制的间隔，让缓存旧帧的回归必定可观测。
+        time.sleep(.035)
+        rows[-1]["before_paint"] = sample()
+
+    def traced_opacity(value):
+        original_opacity(value)
+        if value == 1:
+            time.sleep(.035)
+            rows[-1]["first_frame"] = sample()
+
+    panel.show, panel.setWindowOpacity = traced_show, traced_opacity
+    try:
+        background.show()
+        background.raise_()
+        QTest.qWait(150)
+        for cycle in range(8):
+            motion = cycle < 6
+            rows.append({"cycle": cycle+1, "motion": motion})
+            panel.wheel.motion_enabled = motion
+            point = center + (QPoint(40, -40) if cycle % 2 else QPoint())
+            panel.present("general", [], [], point, mouse=True)
+            QTest.qWait(320)
+            rows[-1]["settled"] = sample()
+            panel.hide()
+            QTest.qWait(30 if cycle % 2 else 150)
+        print(json.dumps(rows))
+        for row in rows:
+            assert all(abs(c-32) <= 2 for c in row["before_paint"]), row
+            if row["motion"]:
+                assert all(45 <= c <= 90 for c in row["first_frame"]), row
+            else:
+                assert min(row["first_frame"]) >= 245, row
+            assert min(row["settled"]) >= 245, row
+        print("PASS: 8 native compositor cycles, moved popup, short reopen and reduced motion")
+    finally:
+        panel.hide()
+        background.close()
+        app.processEvents()
+
+
+if __name__ == "__main__":
+    probe()

@@ -1,5 +1,5 @@
 """鼠标中心的双圈动作轮盘，保留搜索、收藏和独立排序视图。"""
-from PyQt5.QtCore import Qt, QEvent, QPoint, QPointF, QRectF, QSize, pyqtSignal
+from PyQt5.QtCore import Qt, QEvent, QPoint, QPointF, QRectF, QSize, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPen, QCursor, QGuiApplication
 from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QPlainTextEdit,
                              QListWidget, QListWidgetItem, QListView, QAbstractItemView,
@@ -92,6 +92,8 @@ class ActionPanel(QDialog):
         self._menu_open = False
         self._mouse_mode = False
         self._presenting = False
+        self._present_generation = 0
+        self._awaiting_first_paint = False
         self._radial = True
         self._feedback = False
         self._retry_available = False
@@ -327,6 +329,11 @@ class ActionPanel(QDialog):
         self.wheel.update()
 
     def paintEvent(self, event):
+        if self._awaiting_first_paint:
+            self._awaiting_first_paint = False
+            generation = self._present_generation
+            # 返回事件循环后，子控件绘制及原生合成位图提交才已完成。
+            QTimer.singleShot(0, lambda: self._finish_present(generation))
         if self._radial:
             return
         p = QPainter(self)
@@ -337,6 +344,11 @@ class ActionPanel(QDialog):
 
     def present(self, profile, order, favorites, point=None, mouse=False):
         self._presenting = True
+        self._present_generation += 1
+        self._awaiting_first_paint = True
+        # Windows 会在再次 show 时复用透明窗口的上一张合成位图。
+        # 先遮住原生窗口，等当前首帧真正提交后再显示，不能只重置 Qt 动画值。
+        self.setWindowOpacity(0)
         self.wheel.prepare_open()
         pos = point or QCursor.pos()
         self.profile, self.order, self.favorites = profile, list(order), list(favorites)
@@ -355,9 +367,22 @@ class ActionPanel(QDialog):
         self.raise_()
         self.activateWindow()
         self.setFocus() if self._radial else self.query.setFocus()
+        self.update()
+
+    def _finish_present(self, generation):
+        if generation != self._present_generation or not self.isVisible():
+            return
+        self.setWindowOpacity(1)
         if self._radial:
             self.wheel.start_open()
         self._presenting = False
+
+    def hideEvent(self, event):
+        # 快速开合时，上一轮排队中的首帧回调不得重新显示或启动动画。
+        self._present_generation += 1
+        self._awaiting_first_paint = False
+        self._presenting = False
+        super().hideEvent(event)
 
     def refresh(self):
         self.list.clear()
