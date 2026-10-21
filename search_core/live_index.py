@@ -58,6 +58,7 @@ class LiveIndex:
 
     def stop(self):
         self.stop_event.set()
+        self.pending.put(None)  # 唤醒阻塞消费者；空闲期间不再每 200ms 轮询队列。
         with self.guard:
             for h in self.handles:
                 self.k32.CancelIoEx(h, None)
@@ -91,7 +92,9 @@ class LiveIndex:
                 while offset + 12 <= count.value:
                     next_offset, action, length = struct.unpack_from("III", buf, offset)
                     name = buf.raw[offset + 12:offset + 12 + length].decode("utf-16-le")
-                    self.pending.put(os.path.join(root, name))
+                    path = os.path.join(root, name)
+                    if not self.engine.is_internal_notification(path, action):
+                        self.pending.put(path)
                     if not next_offset:
                         break
                     offset += next_offset
@@ -102,16 +105,17 @@ class LiveIndex:
 
     def _consume(self):
         while not self.stop_event.is_set():
-            try:
-                first = self.pending.get(timeout=.2)
-            except queue.Empty:
-                continue
+            first = self.pending.get()
+            if first is None or self.stop_event.is_set():
+                break
             paths = {first}
             if self.stop_event.wait(.15):
                 break
             while True:
                 try:
-                    paths.add(self.pending.get_nowait())
+                    path = self.pending.get_nowait()
+                    if path is not None:
+                        paths.add(path)
                 except queue.Empty:
                     break
             try:
@@ -128,7 +132,10 @@ class LiveIndex:
     def sync_paths(self, paths):
         """更新变更路径；目录重命名时同时移除旧子树、补入新子树。"""
         # 保留实际文件名大小写；规范化路径仅用于身份比较。
-        normalized = sorted({os.path.abspath(p) for p in paths}, key=len)
+        normalized = sorted({os.path.abspath(p) for p in paths
+                             if not self.engine.is_internal_path(p)}, key=len)
+        if not normalized:
+            return
         top = []
         for p in normalized:
             if not any(os.path.normcase(p) == os.path.normcase(q) or
@@ -169,18 +176,20 @@ class LiveIndex:
             if self.stop_event.is_set():
                 return
             old = {os.path.normcase(e.path): e for e in self.engine._entries}
-            removed = [key for key in old if any(key == p or key.startswith(p.rstrip("\\") + "\\") for p in top)]
-            for key in removed:
-                del old[key]
-            space = max(0, self.engine.max_indexed_items - len(old))
+            affected = [key for key in old if any(key == p or key.startswith(p.rstrip("\\") + "\\") for p in top)]
+            space = max(0, self.engine.max_indexed_items - (len(old)-len(affected)))
             fresh = dict(list(fresh.items())[:space])
-            if not removed and not fresh:
+            removed = [key for key in affected if key not in fresh]
+            changed = {key: value for key, value in fresh.items() if old.get(key) != value}
+            if not removed and not changed:
                 return
             with index_connection(self.engine.db_path, timeout=15) as db:
                 db.executemany("DELETE FROM file_index WHERE path = ? COLLATE NOCASE", [(p,) for p in removed])
                 db.executemany("INSERT OR REPLACE INTO file_index (name,name_lower,full_pinyin,initials,path,parent_dir,is_dir,is_app,mtime,size) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    [(e.name,e.name_lower,e.full_pinyin,e.initials,e.path,e.parent_dir,int(e.is_dir),int(e.is_app),e.mtime,e.size) for e in fresh.values()])
-            old.update(fresh)
+                    [(e.name,e.name_lower,e.full_pinyin,e.initials,e.path,e.parent_dir,int(e.is_dir),int(e.is_app),e.mtime,e.size) for e in changed.values()])
+            for key in removed:
+                del old[key]
+            old.update(changed)
             self.engine._entries = list(old.values())
             self.engine._last_index_count = len(old)
             self.revision += 1

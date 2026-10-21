@@ -156,6 +156,53 @@ class CoreTests(unittest.TestCase):
         self.live.sync_paths([path])
         self.assertFalse(self.engine.search("MyReport"))
 
+    def test_own_database_notifications_do_not_scan_or_write(self):
+        paths = [str(self.engine.db_path)+suffix for suffix in ("", "-wal", "-shm", "-journal")]
+        with patch.object(self.live, "_allowed", side_effect=AssertionError("内部数据库不应进入扫描")), \
+                patch("search_core.live_index.index_connection", side_effect=AssertionError("不得反复写回自身")):
+            self.live.sync_paths(paths)
+        self.assertEqual(self.live.revision, 0)
+        self.assertTrue(self.engine.search("MyReport"))
+
+    def test_duplicate_notifications_skip_write_but_real_changes_publish(self):
+        with patch("search_core.live_index.index_connection", side_effect=AssertionError("未变化的文件不应写库")):
+            self.live.sync_paths([str(self.file)])
+            self.live.sync_paths([str(self.root)])
+        self.assertEqual(self.live.revision, 0)
+        self.file.write_text("hello with updated size")
+        self.live.sync_paths([str(self.file)])
+        self.assertEqual(self.live.revision, 1)
+        self.assertEqual(self.engine.search("MyReport")[0].size, self.file.stat().st_size)
+        with patch("search_core.live_index.index_connection", side_effect=AssertionError("重复通知不应再写库")):
+            self.live.sync_paths([str(self.file)])
+
+    def test_database_inside_watched_root_does_not_feed_back(self):
+        storage = self.root / "Storage"
+        engine = FileSearchEngine(storage / "index.db", [self.root])
+        engine.rebuild_index_sync()
+        live = LiveIndex(engine)
+        try:
+            live.start()
+            deadline = time.monotonic()+3
+            while not live.handles and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(live.handles)
+            engine.record_usage(str(self.file))
+            time.sleep(.6)
+            self.assertEqual(live.revision, 0, "数据库父目录通知导致了自身写入循环")
+            # 索引目录里的普通文件仍会被实时发现，不能把整个目录排除。
+            user_file = storage / "VisibleDocument.txt"
+            user_file.write_text("user content")
+            deadline = time.monotonic()+3
+            while not engine.search("VisibleDocument") and time.monotonic() < deadline:
+                time.sleep(.03)
+            self.assertTrue(engine.search("VisibleDocument"))
+            revision = live.revision
+            time.sleep(.5)
+            self.assertEqual(live.revision, revision)
+        finally:
+            live.stop()
+
     def test_cancel_during_scan_preserves_index(self):
         before = self.engine.indexed_count
         allowed = self.live._allowed

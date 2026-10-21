@@ -98,6 +98,7 @@ class ActionPanel(QDialog):
         self._feedback = False
         self._retry_available = False
         self._density = S(100) / 100
+        self._theme_key = None
         self.setWindowTitle("LumiPin · 快捷动作")
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -294,6 +295,11 @@ class ActionPanel(QDialog):
             self.dismiss(True)
 
     def refresh_hud_theme(self):
+        dark = is_dark_mode()
+        key = (self._density, self._radial, S(100), dark)
+        if key == self._theme_key:
+            return
+        self._theme_key = key
         D = lambda value: max(1, round(value * self._density))
         ratio = self._density / (S(100) / 100)
         self.layout().setContentsMargins(*((0, 0, 0, 0) if self._radial else (D(24), D(20), D(24), D(20))))
@@ -304,7 +310,6 @@ class ActionPanel(QDialog):
         self.context_label.setFont(make_font(11*ratio))
         self.page_label.setFont(make_font(10*ratio))
         self.status.setFont(make_font(10*ratio))
-        dark = is_dark_mode()
         fg, muted, surface, border = ("#f5f5f7", "#a7a7ad", "#29292d", "#44444a") if dark else ("#1d1d1f", "#636366", "#ffffff", "#d8dbe2")
         self.setStyleSheet(f'''
             QLabel {{color:{fg}; background:transparent; font-family:"Microsoft YaHei UI";}}

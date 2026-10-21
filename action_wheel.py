@@ -1,7 +1,7 @@
 """双圈八方向动作轮盘；绘制和命中共用几何，中心与扇区间隙不会执行动作。"""
 import math
 from PyQt5.QtCore import Qt, QPointF, QRectF, QSize, pyqtSignal, QVariantAnimation, QEasingCurve
-from PyQt5.QtGui import QColor, QPainter, QPainterPath, QPen
+from PyQt5.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import QWidget
 from actions_bar import paint_vector_icon
 from ui_theme import S, make_font, is_dark_mode
@@ -25,6 +25,7 @@ class ActionWheel(QWidget):
         self.hovered = -1
         self.reveal = 1.0
         self.highlight = 1.0
+        self._text_cache = {}
         self.motion_enabled = True
         # 跟随 Windows“动画效果”偏好；读取失败时仍可正常使用轮盘。
         try:
@@ -217,6 +218,27 @@ class ActionWheel(QWidget):
             self.turn_page(-1 if delta > 0 else 1)
         event.accept()
 
+    def _draw_text(self, painter, rect, flags, text, elide=False):
+        """文字栅格化只做一次；动画帧复用有界缓存，仍随扇区变换和裁剪。"""
+        font, color = painter.font(), painter.pen().color()
+        width, height = max(1, math.ceil(rect.width())), max(1, math.ceil(rect.height()))
+        key = (font.toString(), color.rgba(), width, height, int(flags), text, elide)
+        cached = self._text_cache.get(key)
+        if cached is None:
+            cached = QPixmap(width, height)
+            cached.fill(Qt.transparent)
+            ink = QPainter(cached)
+            ink.setFont(font)
+            ink.setPen(color)
+            if elide:
+                text = ink.fontMetrics().elidedText(text, Qt.ElideRight, width)
+            ink.drawText(QRectF(0, 0, width, height), flags, text)
+            ink.end()
+            if len(self._text_cache) >= 64:
+                self._text_cache.pop(next(iter(self._text_cache)))
+            self._text_cache[key] = cached
+        painter.drawPixmap(rect.topLeft(), cached)
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
@@ -262,9 +284,8 @@ class ActionWheel(QWidget):
             painter.setFont(make_font(11*factor, True))
             painter.setPen(QColor(fg))
             width = S(88 if slot < 8 else 112)*factor
-            text = painter.fontMetrics().elidedText(action.title, Qt.ElideRight, int(width))
-            painter.drawText(QRectF(point.x()-width/2, point.y()+S(7)*factor, width, S(22)*factor),
-                             Qt.AlignHCenter | Qt.AlignTop, text)
+            self._draw_text(painter, QRectF(point.x()-width/2, point.y()+S(7)*factor, width, S(22)*factor),
+                            Qt.AlignHCenter | Qt.AlignTop, action.title, elide=True)
             if action.id in self.favorites:
                 painter.setPen(QColor(blue))
                 painter.setFont(make_font(9*factor))
@@ -280,8 +301,8 @@ class ActionWheel(QWidget):
         painter.setFont(make_font(12*factor, True))
         title = active.title if active else "快捷轮盘"
         box = QRectF(center.x()-inner+S(10), center.y()-S(25)*factor, inner*2-S(20), S(45)*factor)
-        painter.drawText(box, Qt.AlignCenter | Qt.TextWordWrap, title)
+        self._draw_text(painter, box, Qt.AlignCenter | Qt.TextWordWrap, title)
         painter.setPen(QColor(muted))
         painter.setFont(make_font(10*factor))
-        painter.drawText(QRectF(center.x()-inner, center.y()+S(25)*factor, inner*2, S(20)*factor),
-                         Qt.AlignCenter, "点击取消")
+        self._draw_text(painter, QRectF(center.x()-inner, center.y()+S(25)*factor, inner*2, S(20)*factor),
+                        Qt.AlignCenter, "点击取消")

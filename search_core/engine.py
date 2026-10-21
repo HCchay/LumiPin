@@ -916,6 +916,12 @@ class FileSearchEngine:
         base_dir = Path(db_path).parent if db_path else Path(__file__).resolve().parent / "data"
         base_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = db_path or (base_dir / "index.db")
+        # 数据库位置在引擎生命周期内不变，避免每个文件的祖先检查都访问文件系统。
+        database_names = {os.path.normcase(os.path.abspath(self.db_path)),
+                          os.path.normcase(str(self.db_path.resolve()))}
+        self._internal_paths = frozenset(name+suffix for name in database_names
+                                        for suffix in ("", "-wal", "-shm", "-journal"))
+        self._internal_directories = frozenset(os.path.dirname(name) for name in database_names)
         self.max_indexed_items = max_indexed_items
         self.custom_roots = custom_roots or self._default_roots()
 
@@ -1207,9 +1213,18 @@ class FileSearchEngine:
             finally:
                 self._is_indexing = False
 
+    def is_internal_path(self, path: str) -> bool:
+        return os.path.normcase(os.path.abspath(path)) in self._internal_paths
+
+    def is_internal_notification(self, path: str, action: int) -> bool:
+        normalized = os.path.normcase(os.path.abspath(path))
+        # SQLite 创建/删除日志还会改变父目录时间戳，不能由此再次写库形成循环。
+        # 仅忽略该目录的元数据通知；目录重命名及其中用户文件的变更仍正常处理。
+        return normalized in self._internal_paths or (action == 3 and normalized in self._internal_directories)
+
     def is_rule_excluded(self, path: str) -> bool:
         normalized = os.path.normcase(os.path.abspath(path))
-        if normalized in {os.path.normcase(str(self.db_path.resolve())) + suffix for suffix in ("", "-wal", "-shm", "-journal")}:
+        if normalized in self._internal_paths:
             return True
         return any(fnmatch.fnmatch(normalized, rule.lower()) or
                    fnmatch.fnmatch(os.path.basename(normalized), rule.lower())
