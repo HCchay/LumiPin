@@ -299,6 +299,8 @@ class ActionHub(QObject):
         if not self.closed:
             self.panel.error(message)
             self._present()
+            self.controller.hud_toast.show_toast("动作未完成", message, icon_name="close",
+                                                 badge_color="#FF9F0A", duration_ms=4000)
 
     def retry(self):
         if self.last_action and not self.panel.busy:
@@ -317,7 +319,8 @@ class ActionHub(QObject):
         self._keyboard_timer.stop()
         self._keyboard_job = None
         self.panel.set_busy(False, "已取消；输入仍保留，可重试")
-        self.panel.retry_btn.setVisible(self.last_action is not None)
+        if self.last_action is not None:
+            self.panel.offer_retry("已取消；输入仍保留，可重试", title="已取消")
 
     def close(self):
         if self.closed:

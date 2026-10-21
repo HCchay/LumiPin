@@ -281,16 +281,15 @@ class PanelTests(unittest.TestCase):
         APP.processEvents()
         self.assertTrue(self.hub.panel.isVisible())
 
-    def test_lazy_open_profile_filter_and_keyboard_search(self):
+    def test_lazy_open_profile_filter_and_keyboard_execution(self):
         with patch("action_hub.clipboard_context", side_effect=AssertionError("唤出不应读取剪贴板")):
             self.show()
         panel = self.hub.panel
-        ids = [panel.list.item(i).data(Qt.UserRole).id for i in range(panel.list.count())]
+        ids = [a.id for a in panel.wheel.items]
         self.assertIn("photoshop.save", ids)
         self.assertNotIn("unity.save", ids)
-        QTest.keyClicks(panel.query, "capture")
-        self.assertEqual(panel.list.count(), 1)
-        QTest.keyClick(panel.query, Qt.Key_Return)
+        QTest.keyClick(panel, Qt.Key_Down)
+        QTest.keyClick(panel, Qt.Key_Return)
         self.controller.execute_command.assert_called_once_with("capture")
         self.assertFalse(panel.isVisible())
 
@@ -298,7 +297,7 @@ class PanelTests(unittest.TestCase):
         self.show()
         panel = self.hub.panel
         QTest.keyClick(panel, Qt.Key_Down)
-        self.assertEqual(panel.list.currentRow(), 0)
+        self.assertEqual(panel.wheel.hovered, 0)
         QTest.keyClick(panel, Qt.Key_Escape)
         self.assertFalse(panel.isVisible())
         self.assertEqual(self.native.restores[-1], 101)
@@ -362,19 +361,19 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(panel._opening_point, QPoint(800, 500))
         panel.set_busy(False)
 
-    def test_order_favorites_persist_and_filtered_reorder_is_disabled(self):
+    def test_order_favorites_persist_and_group_boundaries_are_preserved(self):
         self.show()
         panel = self.hub.panel
-        panel.list.move_row(0, 2)
-        self.assertEqual(panel.list.item(2).data(Qt.UserRole).id, "capture")
+        panel.move_action(0, 2)
+        self.assertEqual(panel.wheel.items[2].id, "capture")
         self.hub._favorite("history")
-        self.assertEqual(panel.list.item(0).data(Qt.UserRole).id, "history")
+        self.assertEqual(panel.wheel.items[0].id, "history")
         stored = ConfigManager(self.tmp.name).get("Actions")
         self.assertIn("history", stored["favorites"])
         self.assertEqual(stored["order"][2], "capture")
-        panel.query.setText("capture")
         previous = list(self.hub.settings["order"])
-        panel._reordered()
+        panel.move_action(0, 1)  # 收藏不能跨入非收藏组。
+        panel.move_action(8, 9)  # 通用动作不能跨入软件专属组。
         self.assertEqual(self.hub.settings["order"], previous)
 
     def test_wheel_pages_center_gaps_and_release_guard(self):
@@ -387,7 +386,7 @@ class PanelTests(unittest.TestCase):
         QApplication.sendEvent(wheel, QMouseEvent(QEvent.MouseMove, QPointF(wheel.slot_point(2)),
                                                 Qt.NoButton, Qt.NoButton, Qt.NoModifier))
         self.assertEqual(wheel.hovered, 2)
-        self.assertEqual(panel.list.currentRow(), 2)
+        self.assertEqual(panel.wheel.hovered, 2)
         self.assertLess((wheel.mapToGlobal(center)-QPoint(700, 700)).manhattanLength(), 3)
         self.hub.settings["release_to_run"] = True
         self.hub._mouse_release((700, 700))
@@ -517,10 +516,8 @@ class PanelTests(unittest.TestCase):
         self.show()
         panel = self.hub.panel
         QTest.qWait(260)
-        self.assertFalse(panel.title.isVisible())
-        self.assertFalse(panel.query.isVisible())
-        self.assertFalse(panel.list.isVisible())
-        self.assertFalse(panel.settings_btn.isVisible())
+        self.assertEqual(panel.layout().count(), 1)
+        self.assertIs(panel.layout().itemAt(0).widget(), panel.wheel)
         self.assertEqual(panel.width(), panel.height())
         image = panel.grab().toImage()
         self.assertEqual(image.pixelColor(1, 1).alpha(), 0)
@@ -556,21 +553,50 @@ class PanelTests(unittest.TestCase):
                 panel.deleteLater()
             ui_theme._scale_cache = old
 
-    def test_wheel_edge_release_and_management_do_not_run_actions(self):
+    def test_wheel_edge_release_and_menu_do_not_run_actions(self):
         self.hub.show(point=QPoint(99999, 99999), mouse=True)
         panel = self.hub.panel
         self.assertTrue(panel.screen().availableGeometry().contains(panel.geometry()))
         panel.release_at(QPoint(99999, 99999))
         self.controller.execute_command.assert_not_called()
-        panel.manage_btn.click()
-        self.assertTrue(panel.list.isVisible())
-        self.assertFalse(panel.wheel.isVisible())
+        panel._menu_open = True
         self.hub.settings["release_to_run"] = True
-        point = panel.list.viewport().mapToGlobal(panel.list.visualItemRect(panel.list.item(0)).center())
+        point = panel.wheel.mapToGlobal(panel.wheel.slot_point(0))
         self.hub._mouse_release((point.x(), point.y()))
         self.controller.execute_command.assert_not_called()
-        panel.manage_btn.click()
+        panel._menu_open = False
         self.assertTrue(panel.wheel.isVisible())
+
+    def test_typing_space_and_ctrl_f_never_open_a_grid(self):
+        self.show()
+        panel = self.hub.panel
+        for target in (panel, panel.wheel):
+            QTest.keyClicks(target, "capture ")
+            QTest.keyClick(target, Qt.Key_F, Qt.ControlModifier)
+            QTest.keyClick(target, Qt.Key_Tab)
+            self.assertTrue(panel.wheel.isVisible())
+            self.assertEqual(panel.layout().count(), 1)
+            self.assertEqual(panel.width(), panel.height())
+            self.assertEqual(panel.grab().toImage().pixelColor(1, 1).alpha(), 0)
+        self.controller.execute_command.assert_not_called()
+
+    def test_wheel_context_menu_keeps_favorites_order_and_settings(self):
+        self.show()
+        panel = self.hub.panel
+        def choose(label):
+            def select(menu, pos):
+                entries = {a.text(): a for a in menu.actions()}
+                self.assertNotIn("搜索动作…", entries)
+                self.assertNotIn("调整顺序与收藏…", entries)
+                return entries[label]
+            with patch("action_panel.QMenu.exec_", new=select):
+                panel._wheel_menu(panel.wheel.slot_point(0))
+        choose("向后移动")
+        self.assertEqual(panel.wheel.items[1].id, "capture")
+        choose("收藏到前面")
+        self.assertIn("ocr", self.hub.settings["favorites"])
+        choose("触发方式与设置…")
+        self.controller.open_settings.assert_called_once_with(action_page=True)
 
     def test_outside_click_dismisses_without_stealing_other_app_focus(self):
         self.show()
@@ -590,7 +616,9 @@ class PanelTests(unittest.TestCase):
         self.native.allow_restore = False
         self.hub.run("photoshop.undo")
         self.assertEqual(len(self.native.sent), 1)
-        self.assertTrue(self.hub.panel.retry_btn.isVisible())
+        self.assertTrue(self.hub.panel._retry_available)
+        self.assertTrue(self.hub.panel.wheel.isVisible())
+        self.assertEqual(self.hub.panel.layout().count(), 1)
 
     def test_transform_runs_and_cancel_discards_late_clipboard_result(self):
         QApplication.clipboard().setText("A\n\nB  ")
@@ -608,7 +636,13 @@ class PanelTests(unittest.TestCase):
         with patch("action_hub.transform_text", side_effect=delayed):
             self.hub.run("text.clean")
             self.assertTrue(started.wait(1))
-            self.hub.cancel()
+            panel = self.hub.panel
+            self.assertTrue(panel.wheel.isVisible())
+            self.assertEqual(panel.layout().count(), 1)
+            self.assertEqual(panel.wheel.index_at(panel.wheel.slot_point(0)), -1)
+            QTest.mouseClick(panel.wheel, Qt.LeftButton, pos=panel.wheel.geometry_values()[0].toPoint())
+            self.assertFalse(panel.busy)
+            self.assertTrue(panel._retry_available)
             gate.set()
             self.hub.worker.future.result(2)
             APP.processEvents()
@@ -621,8 +655,11 @@ class PanelTests(unittest.TestCase):
             self.hub.run("text.json")
             wait_until(lambda: not self.hub.worker.busy)
         self.assertEqual(self.hub.context.text, '{"a":1}')
-        self.assertTrue(self.hub.panel.retry_btn.isVisible())
-        self.hub.retry()
+        self.assertTrue(self.hub.panel._retry_available)
+        self.assertTrue(self.hub.panel.wheel.isVisible())
+        self.assertEqual(self.hub.panel.layout().count(), 1)
+        panel = self.hub.panel
+        QTest.mouseClick(panel.wheel, Qt.LeftButton, pos=panel.wheel.geometry_values()[0].toPoint())
         wait_until(lambda: not self.hub.worker.busy)
         self.assertEqual(json.loads(QApplication.clipboard().text()), {"a": 1})
 

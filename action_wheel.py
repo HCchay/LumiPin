@@ -27,6 +27,9 @@ class ActionWheel(QWidget):
         self.highlight = 1.0
         self._text_cache = {}
         self.motion_enabled = True
+        self.busy = False
+        self.feedback_title = ""
+        self.feedback_hint = ""
         # 跟随 Windows“动画效果”偏好；读取失败时仍可正常使用轮盘。
         try:
             import ctypes
@@ -161,7 +164,7 @@ class ActionWheel(QWidget):
                        center.y()+math.sin(angle)*radius).toPoint()
 
     def index_at(self, point):
-        if not self.isEnabled():
+        if not self.isEnabled() or self.busy:
             return -1
         point = self._logical_point(point)
         for slot in range(self.PAGE_SIZE):
@@ -177,7 +180,7 @@ class ActionWheel(QWidget):
         return math.hypot(point.x()-center.x(), point.y()-center.y()) < inner-S(5)
 
     def turn_page(self, step):
-        if not self.isEnabled() or self.pages < 2:
+        if not self.isEnabled() or self.busy or self.pages < 2:
             return
         self.page = (self.page + step) % self.pages
         self.hovered = -1
@@ -256,7 +259,7 @@ class ActionWheel(QWidget):
         painter.setOpacity(opacity)
         for slot in range(self.PAGE_SIZE):
             index = self.page*self.PAGE_SIZE+slot
-            ring_opacity = self.ring_opacity(slot) * (1 if self.isEnabled() else .45)
+            ring_opacity = self.ring_opacity(slot) * (1 if self.isEnabled() and not self.busy else .45)
             if index >= len(self.items):
                 painter.setOpacity(ring_opacity*.28)
                 painter.setBrush(QColor(surface))
@@ -299,10 +302,10 @@ class ActionWheel(QWidget):
         active = self.items[self.hovered] if 0 <= self.hovered < len(self.items) else None
         painter.setPen(QColor(fg))
         painter.setFont(make_font(12*factor, True))
-        title = active.title if active else "快捷轮盘"
+        title = self.feedback_title or (active.title if active else "快捷轮盘")
         box = QRectF(center.x()-inner+S(10), center.y()-S(25)*factor, inner*2-S(20), S(45)*factor)
         self._draw_text(painter, box, Qt.AlignCenter | Qt.TextWordWrap, title)
         painter.setPen(QColor(muted))
         painter.setFont(make_font(10*factor))
         self._draw_text(painter, QRectF(center.x()-inner, center.y()+S(25)*factor, inner*2, S(20)*factor),
-                        Qt.AlignCenter, "点击取消")
+                        Qt.AlignCenter, self.feedback_hint or "点击取消")

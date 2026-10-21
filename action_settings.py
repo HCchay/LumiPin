@@ -55,7 +55,7 @@ class ActionSettingsPage(QWidget):
         root.addWidget(card)
         note = QLabel("避让按进程名匹配，以逗号分隔；侧键仍可使用。\n"
                       "普通右键点击保留。侧键需在鼠标驱动中映射为原始前进/后退键。\n"
-                      "轮盘每圈 8 项；右键轮盘可搜索、收藏或进入排序管理。", self)
+                      "轮盘每圈 8 项；右键动作可收藏或调整顺序，右键中心可打开设置。", self)
         note.setObjectName("pageHeaderDesc")
         note.setWordWrap(True)
         root.addWidget(note)
