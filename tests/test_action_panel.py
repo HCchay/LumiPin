@@ -587,6 +587,41 @@ class PanelTests(unittest.TestCase):
         self.hub._outside_clicked((corner.x(), corner.y()))
         self.assertFalse(panel.isVisible())
 
+    def test_background_keeps_transparent_corners_and_reuses_scaled_image(self):
+        panel = self.hub.panel
+        source = Path(self.tmp.name) / "background.png"
+        sample = QImage(300, 200, QImage.Format_RGB32)
+        sample.fill(QColor("#205080"))
+        sample.save(str(source))
+        panel.wheel.set_background(source)
+        source.unlink()  # 后续唤出不应重新读文件。
+        self.show()
+        wheel = panel.wheel
+        wheel.motion_enabled = True
+        for cycle in range(3):
+            wheel.animate_open()
+            wheel.open_animation.pause()
+            alphas = []
+            for ms in range(0, wheel.OPEN_MS+1, 20):
+                wheel.open_animation.setCurrentTime(ms)
+                rendered = panel.grab().toImage()
+                center = wheel.mapTo(panel, wheel.geometry_values()[0].toPoint())
+                alphas.append(rendered.pixelColor(center).alpha())
+                self.assertEqual(rendered.pixelColor(1, 1).alpha(), 0)
+            self.assertLess(alphas[0], 100)
+            self.assertEqual(alphas[-1], 255)
+            self.assertEqual(alphas, sorted(alphas))
+            cached = wheel._background_scaled.cacheKey()
+            panel.grab()
+            self.assertEqual(wheel._background_scaled.cacheKey(), cached)
+            panel.hide()
+            self.show()
+        wheel.set_background(Path(self.tmp.name) / "missing.png")
+        self.assertTrue(wheel._background.isNull())
+        wheel.motion_enabled = False
+        wheel.animate_open()
+        self.assertEqual(panel.grab().toImage().pixelColor(1, 1).alpha(), 0)
+
     def test_wheel_fits_small_work_area_at_200_percent(self):
         from action_panel import ActionPanel
         old = ui_theme._scale_cache

@@ -21,7 +21,7 @@ from action_context import WindowContext
 import ui_theme
 
 
-def probe():
+def probe(background_path=None):
     app = QApplication.instance() or QApplication([])
     app.setQuitOnLastWindowClosed(False)
     ui_theme._scale_cache = 1
@@ -41,6 +41,8 @@ def probe():
                                  execute_command=lambda command: None, open_settings=lambda **kw: None)
     hub = ActionHub(controller, start=False)
     panel = hub.panel
+    if background_path:
+        panel.wheel.set_background(background_path)
     rows = []
 
     def sample():
@@ -83,6 +85,9 @@ def probe():
             hub._mouse_open(WindowContext(), (point.x(), point.y()))
             QTest.qWait(320)
             rows[-1]["settled"] = sample()
+            pixel = panel.wheel.mapTo(panel, panel.wheel.geometry_values()[0].toPoint()) + QPoint(25, 20)
+            color = panel.grab().toImage().pixelColor(pixel)
+            rows[-1]["expected"] = [color.red(), color.green(), color.blue()]
             if cycle % 2:
                 panel.hide()
             QTest.qWait(30 if cycle % 2 else 150)
@@ -90,10 +95,11 @@ def probe():
         for row in rows:
             assert all(abs(c-32) <= 2 for c in row["before_paint"]), row
             if row["motion"]:
-                assert all(45 <= c <= 90 for c in row["first_frame"]), row
+                assert all(32+(expected-32)*.05 <= actual <= 32+(expected-32)*.42
+                           for actual, expected in zip(row["first_frame"], row["expected"])), row
             else:
-                assert min(row["first_frame"]) >= 245, row
-            assert min(row["settled"]) >= 245, row
+                assert all(abs(a-b) <= 3 for a, b in zip(row["first_frame"], row["expected"])), row
+            assert all(abs(a-b) <= 3 for a, b in zip(row["settled"], row["expected"])), row
         print("PASS: 8 native compositor cycles, one-press reanchor, short reopen and reduced motion")
     finally:
         hub.close()
@@ -102,4 +108,4 @@ def probe():
 
 
 if __name__ == "__main__":
-    probe()
+    probe(sys.argv[1] if len(sys.argv) > 1 else None)

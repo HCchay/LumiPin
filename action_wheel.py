@@ -26,6 +26,9 @@ class ActionWheel(QWidget):
         self.reveal = 1.0
         self.highlight = 1.0
         self._text_cache = {}
+        self._background = QPixmap()
+        self._background_scaled = QPixmap()
+        self._background_size = None
         self.motion_enabled = True
         self.busy = False
         self.feedback_title = ""
@@ -54,6 +57,31 @@ class ActionWheel(QWidget):
     def _reveal_changed(self, value):
         self.reveal = float(value)
         self.update()
+
+    def set_background(self, path):
+        """只在更换图片时读取文件，动画期间复用已缩放的位图。"""
+        self._background = QPixmap(str(path)) if path else QPixmap()
+        self._background_scaled = QPixmap()
+        self._background_size = None
+        self.update()
+
+    def _paint_background(self, painter, center, outer):
+        dpr = self.devicePixelRatioF()
+        side = max(1, round(outer * 2 * dpr))
+        key = (side, dpr)
+        if self._background_size != key:
+            scaled = self._background.scaled(side, side, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+            self._background_scaled = scaled.copy((scaled.width()-side)//2, (scaled.height()-side)//2, side, side)
+            self._background_scaled.setDevicePixelRatio(dpr)
+            self._background_size = key
+        painter.save()
+        clip = QPainterPath()
+        radius = outer * (.32 + .68 * self.ring_growth(8))
+        clip.addEllipse(center, radius, radius)
+        painter.setClipPath(clip)
+        painter.drawPixmap(QRectF(center.x()-outer, center.y()-outer, outer*2, outer*2),
+                           self._background_scaled, QRectF(self._background_scaled.rect()))
+        painter.restore()
 
     def _highlight_changed(self, value):
         self.highlight = float(value)
@@ -257,6 +285,9 @@ class ActionWheel(QWidget):
         factor = min(1, outer / max(1, S(242)))
         opacity = self.display_opacity() * (1 if self.isEnabled() else .45)
         painter.setOpacity(opacity)
+        textured = not self._background.isNull()
+        if textured:
+            self._paint_background(painter, center, outer)
         for slot in range(self.PAGE_SIZE):
             index = self.page*self.PAGE_SIZE+slot
             ring_opacity = self.ring_opacity(slot) * (1 if self.isEnabled() and not self.busy else .45)
@@ -274,6 +305,8 @@ class ActionWheel(QWidget):
                 target = QColor("#173f64" if dark else "#e2efff")
                 fill = QColor(*(round(a+(b-a)*self.highlight) for a, b in
                                 zip(fill.getRgb()[:3], target.getRgb()[:3])))
+            if textured:
+                fill.setAlpha(210 if active else (180 if dark else 150))
             painter.setBrush(fill)
             painter.setPen(QPen(QColor(blue if active else border), 1.5 if active else 1))
             painter.drawPath(self.sector(slot))
@@ -296,7 +329,10 @@ class ActionWheel(QWidget):
                                        S(18)*factor, S(18)*factor), Qt.AlignCenter, "★")
             painter.restore()
         painter.setOpacity(opacity)
-        painter.setBrush(QColor("#232731" if dark else "#ffffff"))
+        center_fill = QColor("#232731" if dark else "#ffffff")
+        if textured:
+            center_fill.setAlpha(205 if dark else 180)
+        painter.setBrush(center_fill)
         painter.setPen(QPen(QColor(border), 1))
         painter.drawEllipse(center, inner-S(5), inner-S(5))
         active = self.items[self.hovered] if 0 <= self.hovered < len(self.items) else None

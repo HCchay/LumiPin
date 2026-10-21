@@ -26,7 +26,9 @@ class ActionHub(QObject):
         self.controller = controller
         self.native = native or WindowsInput()
         self.registry = ActionRegistry()
-        self.panel = ActionPanel(self.registry)
+        base_dir = getattr(controller.config, "base_dir", None)
+        background = Path(base_dir) / "Assets" / "action-wheel-background.png" if base_dir else None
+        self.panel = ActionPanel(self.registry, background_path=background)
         self.selection = SelectionCapture(self.native, self)
         self.worker = LatestTask(self, "LumiAction")
         self.settings = action_settings(controller.config)

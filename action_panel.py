@@ -15,7 +15,7 @@ class ActionPanel(QDialog):
     cancelled = pyqtSignal()
     retryRequested = pyqtSignal()
 
-    def __init__(self, registry, parent=None):
+    def __init__(self, registry, parent=None, background_path=None):
         super().__init__(parent)
         self.registry = registry
         self.profile, self.order, self.favorites = "general", [], []
@@ -34,6 +34,8 @@ class ActionPanel(QDialog):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
         self.wheel = ActionWheel(self)
+        if background_path:
+            self.wheel.set_background(background_path)
         self.wheel.activated.connect(self.run)
         self.wheel.cancelled.connect(self._center_clicked)
         self.wheel.installEventFilter(self)
