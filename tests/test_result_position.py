@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import QApplication, QDialog
 from PyQt5 import sip
 from pin_window import OcrResultDialog
 from pro_features import ProHudDialog, TranslateDialog
-from window_layout import fit_dialog_to_screen, set_dialog_anchor
+from window_layout import beside_source, fit_dialog_to_screen, set_dialog_anchor
 
 APP = QApplication.instance() or QApplication([])
 
@@ -24,13 +24,14 @@ class ResultPositionTests(unittest.TestCase):
         self.addCleanup(lambda: sip.delete(dialog))
         return dialog
 
-    def test_center_on_source_and_keep_manual_position_on_refit(self):
+    def test_beside_source_and_keep_manual_position_on_refit(self):
         dialog = self.dialog()
         source = QRect(1000, 500, 200, 100)
         set_dialog_anchor(dialog, source)
         area = QRect(0, 0, 1920, 1080)
         fit_dialog_to_screen(dialog, QSize(600, 400), area)
-        self.assertEqual(dialog.geometry().center(), source.center())
+        self.assertEqual(dialog.x(), source.right()+13)
+        self.assertFalse(dialog.geometry().intersects(source))
         dialog.move(220, 120)
         fit_dialog_to_screen(dialog, QSize(600, 400), area)
         self.assertEqual(dialog.pos(), QPoint(220, 120))
@@ -43,6 +44,40 @@ class ResultPositionTests(unittest.TestCase):
                 set_dialog_anchor(dialog, QRect(corner, QSize(20, 20)))
                 safe = fit_dialog_to_screen(dialog, size, area)
                 self.assertTrue(safe.contains(dialog.geometry()), str(dialog.geometry()))
+
+    def test_each_side_avoids_source_when_space_is_available(self):
+        safe = QRect(8, 8, 1584, 884)
+        size = QSize(600, 400)
+        cases = [(QRect(30, 200, 300, 200), 'right'),
+                 (QRect(1260, 200, 300, 200), 'left'),
+                 (QRect(400, 30, 800, 200), 'bottom'),
+                 (QRect(400, 660, 800, 200), 'top')]
+        for source, side in cases:
+            rect = QRect(beside_source(source, size, safe), size)
+            self.assertTrue(safe.contains(rect))
+            self.assertFalse(rect.intersects(source))
+            if side == 'right':
+                self.assertEqual(rect.left(), source.right()+13)
+            elif side == 'left':
+                self.assertEqual(rect.right(), source.left()-13)
+            elif side == 'bottom':
+                self.assertEqual(rect.top(), source.bottom()+13)
+            else:
+                self.assertEqual(rect.bottom(), source.top()-13)
+
+    def test_crowded_screen_minimizes_overlap_against_all_possible_positions(self):
+        safe = QRect(-20, 5, 30, 25)
+        size = QSize(19, 18)
+        for source in (QRect(-16, 9, 22, 17), QRect(-25, 0, 40, 40), QRect(-18, 7, 15, 15)):
+            def covered(rect):
+                overlap = rect.intersected(source)
+                return max(0, overlap.width())*max(0, overlap.height())
+            rect = QRect(beside_source(source, size, safe), size)
+            minimum = min(covered(QRect(QPoint(x, y), size))
+                          for x in range(safe.left(), safe.right()-size.width()+2)
+                          for y in range(safe.top(), safe.bottom()-size.height()+2))
+            self.assertTrue(safe.contains(rect))
+            self.assertEqual(covered(rect), minimum)
 
     def test_cross_screen_uses_largest_source_overlap_not_cursor(self):
         left = QRect(-1920, 0, 1920, 1080)
@@ -59,7 +94,7 @@ class ResultPositionTests(unittest.TestCase):
 
     def test_real_ocr_and_translation_show_at_source_without_slide(self):
         area = APP.primaryScreen().availableGeometry()
-        source = QRect(area.center()-QPoint(60, 30), QSize(120, 60))
+        source = QRect(area.topLeft()+QPoint(25, 25), QSize(120, 60))
         for cls, args in ((OcrResultDialog, ('测试',)), (TranslateDialog, (QImage(), 'test'))):
             with patch('pro_features.QTimer.singleShot'):
                 dialog = self.dialog(cls, *args)
@@ -67,7 +102,7 @@ class ResultPositionTests(unittest.TestCase):
             dialog.show()
             safe = area.adjusted(8, 8, -8, -8)
             self.assertTrue(safe.contains(dialog.geometry()), str(dialog.geometry()))
-            self.assertLessEqual((dialog.geometry().center()-source.center()).manhattanLength(), 2)
+            self.assertFalse(dialog.geometry().intersects(source))
             animation = dialog._lumipin_enter_anim
             self.assertEqual(animation.animationCount(), 1)  # 只有淡入，没有改变位置的动画。
             self.assertEqual(dialog.pos(), dialog._lumipin_target_pos)
