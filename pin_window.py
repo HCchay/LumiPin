@@ -167,7 +167,7 @@ class OcrResultDialog(ProHudDialog):
         layout.addLayout(btn_row)
         self._content_timer = QTimer(self)
         self._content_timer.setSingleShot(True)
-        self._content_timer.setInterval(120)
+        self._content_timer.setInterval(60)
         self._content_timer.timeout.connect(self._resize_content)
         self.editor.textChanged.connect(self._content_timer.start)
         if auto_start:

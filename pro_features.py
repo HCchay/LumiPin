@@ -1944,6 +1944,12 @@ class ProHudDialog(QDialog):
         anchored = getattr(self, "_lumipin_source_rect", None) is not None
         animate_window_entrance(self, slide_dy=0 if anchored else S(10), duration_ms=195, spring=False)
 
+    def hideEvent(self, event):
+        animation = getattr(self, "_lumipin_resize_anim", None)
+        if animation is not None:
+            animation.stop()
+        super().hideEvent(event)
+
     def refresh_hud_theme(self) -> None:
         self.setStyleSheet(_base_pro_dialog_qss())
         for child in self.findChildren(QWidget):
@@ -1997,6 +2003,9 @@ class ProHudDialog(QDialog):
         if event.button() == Qt.LeftButton:
             child = self.childAt(event.pos())
             if child is None or isinstance(child, (QLabel, HudIconBadge)):
+                animation = getattr(self, "_lumipin_resize_anim", None)
+                if animation is not None:
+                    animation.stop()
                 self._drag_offset = event.globalPos() - self.frameGeometry().topLeft()
                 event.accept()
                 return
@@ -2279,7 +2288,7 @@ class TranslateDialog(ProHudDialog):
 
         self._content_timer = QTimer(self)
         self._content_timer.setSingleShot(True)
-        self._content_timer.setInterval(120)
+        self._content_timer.setInterval(60)
         self._content_timer.timeout.connect(self._resize_content)
         self.dst_edit.textChanged.connect(self._content_timer.start)
         self.source_toggle.toggled.connect(lambda checked: self._content_timer.start())

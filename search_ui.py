@@ -237,8 +237,9 @@ class SearchWindow(ProHudDialog):
             QTabBar::tab:focus {{border: 1px solid {accent};}}
         """)
 
-    def present(self, folders_only=False, initial="", scope="files"):
+    def present(self, folders_only=False, initial="", scope="files", saving=False):
         self.folder_mode = folders_only
+        self.saving = bool(folders_only and saving)
         self.scope.blockSignals(True)
         self.scope.setCurrentIndex(max(0, self.scope.findData(scope)))
         self.scope.blockSignals(False)
@@ -246,11 +247,11 @@ class SearchWindow(ProHudDialog):
         self._context = FileAppPluginHost.capture_foreground_context(
             {int(w.winId()) for w in QApplication.topLevelWidgets()})
         self._refresh_context = True
-        self.hud_title_lbl.setText("选择保存目录" if folders_only else "搜索")
+        self.hud_title_lbl.setText("选择保存目录" if self.saving else ("打开文件夹" if folders_only else "搜索"))
         self.query.setPlaceholderText("搜索文件夹或粘贴完整目录路径" if folders_only else "搜索文件、图片、应用 · 支持拼音与 ext: / pic:")
         self.browse_btn.setVisible(folders_only)
-        self.open_btn.setText("选择此目录" if folders_only else "打开")
-        self.help.setText("Enter 选择目录   Esc 取消" if folders_only else "↑↓ 选择   Enter 打开   Tab 操作   Alt+P 预览")
+        self.open_btn.setText("选择此目录" if self.saving else "打开")
+        self.help.setText("Enter 选择目录   Esc 取消" if self.saving else "↑↓ 选择   Enter 打开   Tab 操作   Alt+P 预览")
         self.query.setText(initial)
         if not folders_only:
             self._scope_changed()
@@ -484,7 +485,7 @@ class SearchWindow(ProHudDialog):
         self.refresh()
 
     def _browse(self):
-        folder = QFileDialog.getExistingDirectory(self, "选择保存目录")
+        folder = QFileDialog.getExistingDirectory(self, "选择保存目录" if self.saving else "选择文件夹")
         if folder:
             self.hide()
             self.folderChosen.emit(folder)
@@ -656,7 +657,7 @@ class SearchSettingsPage(QWidget):
         self.double_ctrl = QCheckBox("双击 Ctrl 呼出搜索", self)
         self.double_ctrl.setChecked(settings["double_ctrl"])
         launch.addWidget(self.double_ctrl)
-        self.explorer = QCheckBox("资源管理器空白处双击或中键呼出搜索", self)
+        self.explorer = QCheckBox("资源管理器空白处中键呼出搜索", self)
         self.explorer.setChecked(settings["explorer_menu"])
         launch.addWidget(self.explorer)
         self.follow = QCheckBox("打开 / 保存对话框跟随资源管理器目录", self)

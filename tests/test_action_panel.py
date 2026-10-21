@@ -208,7 +208,9 @@ class ContextTests(unittest.TestCase):
         QApplication.clipboard().setText("原剪贴板")
 
     def tearDown(self):
-        self.capture.cancel()
+        self.capture.close()
+        if self.capture.file_task:
+            self.capture.file_task._pool.shutdown(wait=True)
 
     def test_selected_text_is_returned_and_original_clipboard_restored(self):
         self.capture.start(self.native.window, "selection_text")
@@ -221,6 +223,63 @@ class ContextTests(unittest.TestCase):
         self.capture.start(self.native.window, "selection_files")
         self.assertEqual(self.results[0].files, self.native.copy_files)
         self.assertEqual(QApplication.clipboard().text(), "原剪贴板")
+
+    def test_explorer_selection_reads_all_file_types_without_copy_or_image_decode(self):
+        paths = (r"C:\素材\角色 图.png", r"C:\素材\说明.pdf", r"C:\素材\无扩展名", r"C:\素材\目录")
+        self.native.selected_files = Mock(return_value=paths)
+        self.capture.start(self.native.window, "selection_files")
+        wait_until(lambda: bool(self.results))
+        self.assertEqual(self.results[0].files, paths)
+        self.assertEqual(self.native.sent, [])
+        self.assertEqual(QApplication.clipboard().text(), "原剪贴板")
+
+    def test_explorer_reader_filters_by_source_window_not_extension(self):
+        native = WindowsInput()
+        window = WindowContext(101, 12345, "explorer.exe", "文件夹")
+        paths = (r"C:\素材\角色.png", r"C:\素材\文件.zip", r"C:\素材\目录")
+        items = SimpleNamespace(Count=len(paths), Item=lambda i: SimpleNamespace(Path=paths[i], IsFileSystem=True))
+        view = SimpleNamespace(HWND=101, Document=SimpleNamespace(SelectedItems=lambda: items))
+        other = SimpleNamespace(HWND=999, Document=SimpleNamespace(SelectedItems=Mock(side_effect=AssertionError('其他窗口'))))
+        with patch.object(native, 'valid', return_value=True), \
+                patch('win32com.client.Dispatch', return_value=SimpleNamespace(Windows=lambda: [other, view])):
+            self.assertEqual(native.selected_files(window, threading.Event()), paths)
+        with patch.object(native, 'valid', return_value=True), \
+                patch('win32com.client.Dispatch', return_value=SimpleNamespace(Windows=lambda: [view, view])):
+            self.assertIsNone(native.selected_files(window, threading.Event()))
+
+    def test_file_copy_fallback_waits_for_urls_and_does_not_decode_image(self):
+        self.native.selected_files = Mock(return_value=None)
+        self.native.copy_changes = False
+        self.capture.start(self.native.window, "selection_files")
+        wait_until(lambda: self.capture.sent)
+        self.native.sequence += 1
+        QApplication.clipboard().setText('')
+        self.capture._poll()
+        self.assertTrue(self.capture.active)
+        self.assertFalse(self.errors)
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(r"C:\素材\角色.png")])
+        mime.setImageData(QImage(10, 10, QImage.Format_RGB32))
+        QApplication.clipboard().setMimeData(mime)
+        with patch.object(QApplication.clipboard(), 'image', side_effect=AssertionError('文件路径不解码图片')):
+            self.capture._poll()
+        self.assertEqual(self.results[0].files, (r"C:\素材\角色.png",))
+
+    def test_file_read_does_not_use_empty_or_stale_selection(self):
+        gate = threading.Event()
+        self.native.selected_files = lambda window, cancel: (gate.wait(2), (r'C:\stale.png',))[1]
+        self.capture.start(self.native.window, 'selection_files')
+        self.native.current = 999
+        gate.set()
+        wait_until(lambda: bool(self.errors))
+        self.assertFalse(self.results)
+        self.assertFalse(self.native.sent)
+        self.native.current = 101
+        self.native.selected_files = Mock(return_value=())
+        self.capture.start(self.native.window, 'selection_files')
+        wait_until(lambda: not self.capture.active)
+        self.assertFalse(self.results)
+        self.assertFalse(self.native.sent)
 
     def test_no_copy_change_never_uses_unrelated_old_clipboard(self):
         self.native.copy_changes = False

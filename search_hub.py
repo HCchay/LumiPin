@@ -122,7 +122,7 @@ class SearchHub(QObject):
         self._pending_image = image.copy()
         self._saved_callback = saved_callback
         self._save_title = title
-        self.window.present(folders_only=True)
+        self.window.present(folders_only=True, saving=True)
 
     def quick_save(self, image, title="保存图片", saved_callback=None):
         """首轮选择位置，此后直接保存为新文件；另存为仍走目录选择。"""

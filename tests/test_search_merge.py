@@ -126,6 +126,15 @@ class BrandingMigrationTests(unittest.TestCase):
 
 
 class CoreTests(unittest.TestCase):
+    def test_opening_files_or_folders_never_triggers_explorer_gesture(self):
+        from search_core.shell_extras import ExplorerGesture
+        gesture = ExplorerGesture(lambda *args: None)
+        for message in (0x201, 0x202, 0x203, 0x204, 0x205):
+            self.assertFalse(gesture.accepts_message(message))
+        self.assertTrue(gesture.accepts_message(0x207))
+        gesture.middle_enabled = False
+        self.assertFalse(gesture.accepts_message(0x207))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
@@ -461,7 +470,11 @@ class InteractionTests(unittest.TestCase):
         self.window.present(folders_only=True)
         self.window.debounce.stop()
         self.assertTrue(self.window.browse_btn.isVisible())
+        self.assertEqual(self.window.open_btn.text(), "打开")
+        self.assertEqual(self.window.hud_title_lbl.text(), "打开文件夹")
+        self.hub.save_image(QImage(str(self.image_path)))
         self.assertEqual(self.window.open_btn.text(), "选择此目录")
+        self.assertEqual(self.window.hud_title_lbl.text(), "选择保存目录")
 
     def test_async_directory_query_and_cancel_old_result(self):
         received = []

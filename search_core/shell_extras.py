@@ -7,7 +7,6 @@ import queue
 import struct
 import subprocess
 import threading
-import time
 import zlib
 
 log = logging.getLogger(__name__)
@@ -86,12 +85,14 @@ class ExplorerGesture:
         self.events = queue.Queue(maxsize=4)
         self.stop_event = threading.Event()
         self.thread_id = 0
-        self.last_click = (0, 0, 0, 0)
         self.error = ""
 
     def start(self):
         threading.Thread(target=self._hook, daemon=True, name="LumiPinExplorerMouse").start()
         threading.Thread(target=self._worker, daemon=True, name="LumiPinExplorerHitTest").start()
+
+    def accepts_message(self, message):
+        return self.enabled and self.middle_enabled and message == 0x207
 
     def _hook(self):
         user = ctypes.WinDLL("user32", use_last_error=True)
@@ -114,7 +115,7 @@ class ExplorerGesture:
         hook = None
         def handler(code, wp, lp):
             try:
-                if code >= 0 and self.enabled and (wp == 0x201 or (wp == 0x207 and self.middle_enabled)):
+                if code >= 0 and self.accepts_message(wp):
                     event = ctypes.cast(lp, ctypes.POINTER(MOUSE)).contents
                     if not event.flags & 2:
                         point = event.pt
@@ -122,15 +123,12 @@ class ExplorerGesture:
                         name = ctypes.create_unicode_buffer(128)
                         user.GetClassNameW(hwnd, name, 128)
                         if name.value in ("CabinetWClass", "ExploreWClass"):
-                            now = time.monotonic()
-                            last_time, lx, ly, last_hwnd = self.last_click
-                            double = wp == 0x201 and hwnd == last_hwnd and 0 < now-last_time <= user.GetDoubleClickTime()/1000 and abs(lx-point.x) <= 4 and abs(ly-point.y) <= 4
-                            self.last_click = (0 if double else now, point.x, point.y, hwnd)
-                            if wp == 0x207 or double:
-                                try:
-                                    self.events.put_nowait((point.x, point.y, hwnd))
-                                except queue.Full:
-                                    pass
+                            # 双击会先导航再进行异步命中检查，可能把新目录空白误判成手势。
+                            # 只保留中键入口，普通左键单击/双击始终交给资源管理器。
+                            try:
+                                self.events.put_nowait((point.x, point.y, hwnd))
+                            except queue.Full:
+                                pass
             except Exception:
                 log.exception("Explorer 鼠标事件失败")
             return user.CallNextHookEx(hook, code, wp, lp)

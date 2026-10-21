@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """将浮动面板限制在当前显示器工作区，内容溢出交给滚动区域处理。"""
-from PyQt5.QtCore import QPoint, QRect, QSize
+from PyQt5.QtCore import QPoint, QRect, QSize, QPropertyAnimation, QEasingCurve
 from PyQt5.QtGui import QCursor, QGuiApplication, QTextDocument, QTextOption
-from PyQt5.QtWidgets import QPlainTextEdit
+from PyQt5.QtWidgets import QPlainTextEdit, QLayout
 
 
 class ContentResultEdit(QPlainTextEdit):
@@ -71,6 +71,8 @@ def fit_text_result(dialog, editor, minimum_width=460, preview_width=0):
     available = dialog_work_area(dialog)
     safe = available.adjusted(8, 8, -8, -8)
     layout = dialog.layout()
+    # 尺寸由有界内容测量决定，避免 Qt 最小尺寸在动画开始前先把窗口撑大。
+    layout.setSizeConstraint(QLayout.SetNoConstraint)
     layout.invalidate()
     minimum = max(S(minimum_width), layout.minimumSize().width())
     text = editor.toPlainText()
@@ -119,13 +121,15 @@ def fit_text_result(dialog, editor, minimum_width=460, preview_width=0):
         height = max(height, layout.totalHeightForWidth(width))
     desired = QSize(width, min(height, safe.height()))
     if desired != dialog.size() or getattr(dialog, "_lumipin_anchor_pending", False):
-        fit_dialog_to_screen(dialog, desired, available)
+        fit_dialog_to_screen(dialog, desired, available,
+                             animate=dialog.isVisible() and getattr(dialog, "_lumipin_content_ready", False))
+    dialog._lumipin_content_ready = True
 
 
-def fit_dialog_to_screen(dialog, preferred, available=None):
+def fit_dialog_to_screen(dialog, preferred, available=None, animate=False):
     # 重新适配时停止尚未结束的入场位移动画，避免其回调把窗口移回旧位置。
     animation = getattr(dialog, "_lumipin_enter_anim", None)
-    if animation is not None:
+    if animation is not None and (not animate or animation.animationCount() > 1):
         animation.stop()
         dialog.setWindowOpacity(1.0)
     if available is None:
@@ -135,10 +139,26 @@ def fit_dialog_to_screen(dialog, preferred, available=None):
     height = max(1, min(preferred.height(), safe.height()))
     dialog.setMinimumSize(0, 0)
     dialog.setMaximumSize(QSize(safe.width(), safe.height()))
-    dialog.resize(width, height)
+    target = QRect(dialog.pos(), QSize(width, height))
     if getattr(dialog, "_lumipin_anchor_pending", False):
-        dialog.move(beside_source(dialog._lumipin_source_rect, dialog.size(), safe))
+        target.moveTopLeft(beside_source(dialog._lumipin_source_rect, target.size(), safe))
         dialog._lumipin_anchor_pending = False
-    dialog.move(max(safe.left(), min(dialog.x(), safe.right() - dialog.width() + 1)),
-                max(safe.top(), min(dialog.y(), safe.bottom() - dialog.height() + 1)))
+    target.moveTopLeft(QPoint(max(safe.left(), min(target.x(), safe.right()-width+1)),
+                             max(safe.top(), min(target.y(), safe.bottom()-height+1))))
+    resize_animation = getattr(dialog, "_lumipin_resize_anim", None)
+    if resize_animation is not None:
+        if animate and resize_animation.state() == resize_animation.Running and resize_animation.endValue() == target:
+            return safe
+        resize_animation.stop()
+    if animate and dialog.geometry() != target:
+        if resize_animation is None:
+            resize_animation = QPropertyAnimation(dialog, b"geometry", dialog)
+            resize_animation.setDuration(100)
+            resize_animation.setEasingCurve(QEasingCurve.OutCubic)
+            dialog._lumipin_resize_anim = resize_animation
+        resize_animation.setStartValue(QRect(dialog.geometry()))
+        resize_animation.setEndValue(target)
+        resize_animation.start()
+    else:
+        dialog.setGeometry(target)
     return safe

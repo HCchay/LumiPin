@@ -7,6 +7,7 @@ import time
 from PyQt5.QtCore import QObject, QTimer, QMimeData, pyqtSignal
 from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QApplication
+from background_tasks import LatestTask, check_cancelled
 
 
 class KEYBDINPUT(ctypes.Structure):
@@ -164,14 +165,44 @@ class WindowsInput:
     def clipboard_owner_pid(self):
         return self.pid(self.user.GetClipboardOwner())
 
+    def selected_files(self, window, cancel):
+        """后台读取来源 Explorer 的选区，不依赖文件复制的剪贴板格式。"""
+        if window.executable != "explorer.exe" or not self.valid(window):
+            return None
+        import pythoncom
+        import win32com.client
+        pythoncom.CoInitialize()
+        try:
+            check_cancelled(cancel)
+            shell = win32com.client.Dispatch("Shell.Application")
+            views = [view for view in shell.Windows() if int(view.HWND) == window.hwnd]
+            # 多标签无法唯一匹配时交给来源窗口复制，不拼接其他标签的选区。
+            if len(views) != 1:
+                return None
+            items = views[0].Document.SelectedItems()
+            paths = []
+            for index in range(items.Count):
+                check_cancelled(cancel)
+                item = items.Item(index)
+                path = str(item.Path)
+                if item.IsFileSystem and os.path.isabs(path):
+                    paths.append(os.path.normpath(path))
+            return tuple(paths)
+        except (pythoncom.com_error, AttributeError):
+            return None
+        finally:
+            pythoncom.CoUninitialize()
 
-def clipboard_context(window, clipboard=None):
+
+def clipboard_context(window, clipboard=None, files_only=False):
     clipboard = clipboard or QApplication.clipboard()
     mime = clipboard.mimeData()
     if mime is None:
         return ActionContext(window)
-    return ActionContext(window, mime.text() if mime.hasText() else "",
-                         tuple(os.path.normpath(url.toLocalFile()) for url in mime.urls() if url.isLocalFile()),
+    files = tuple(os.path.normpath(url.toLocalFile()) for url in mime.urls() if url.isLocalFile())
+    if files_only:
+        return ActionContext(window, files=files)
+    return ActionContext(window, mime.text() if mime.hasText() else "", files,
                          clipboard.image().copy() if mime.hasImage() else QImage())
 
 
@@ -188,6 +219,7 @@ class SelectionCapture(QObject):
         self.timer.timeout.connect(self._poll)
         self.active = False
         self.original = None
+        self.file_task = None
 
     def start(self, window, kind):
         self.cancel()
@@ -200,8 +232,31 @@ class SelectionCapture(QObject):
         self.window, self.kind = window, kind
         self.active, self.sent = True, False
         self.deadline = time.monotonic() + 1.2
+        if kind == "selection_files" and hasattr(self.native, "selected_files"):
+            if self.file_task is None:
+                self.file_task = LatestTask(self, "LumiFileSelection")
+                self.file_task.succeeded.connect(self._files_ready)
+                self.file_task.failed.connect(lambda message: self._files_ready(None))
+            self.file_task.start(lambda cancel: self.native.selected_files(window, cancel))
+            return
         self.timer.start()
         self._poll()
+
+    def _files_ready(self, files):
+        if not self.active:
+            return
+        if not self.native.valid(self.window) or self.native.foreground() != self.window.hwnd:
+            self._fail("原窗口已切换，已停止获取选区")
+            return
+        if files is None:
+            self.deadline = time.monotonic() + 1.2
+            self.timer.start()
+            self._poll()
+        elif not files:
+            self._fail("未选中文件，请在资源管理器中选择文件后重试")
+        else:
+            self.active = False
+            self.ready.emit(ActionContext(self.window, files=tuple(files), source="selection"))
 
     def _poll(self):
         if not self.active:
@@ -235,7 +290,9 @@ class SelectionCapture(QObject):
             if self.native.clipboard_owner_pid() != self.window.pid:
                 self._fail("剪贴板被其他程序更新，已停止读取")
                 return
-            result = clipboard_context(self.window)
+            result = clipboard_context(self.window, files_only=self.kind == "selection_files")
+            if self.kind == "selection_files" and not result.files and time.monotonic() < self.deadline:
+                return  # Explorer 延迟发布文件列表时，等待完整数据，不把第一帧空数据当成失败。
             result.source = "selection"
             self.active = False
             self.timer.stop()
@@ -260,3 +317,10 @@ class SelectionCapture(QObject):
         self.timer.stop()
         self.active = False
         self.original = None
+        if self.file_task is not None:
+            self.file_task.cancel()
+
+    def close(self):
+        self.cancel()
+        if self.file_task is not None:
+            self.file_task.close()

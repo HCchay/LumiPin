@@ -359,6 +359,7 @@ class ActionHub(QObject):
         self.closed = True
         self.watch.stop()
         self.cancel()
+        self.selection.close()
         self.worker.close()
         self.mouse.stop()
         self.panel.hide()

@@ -36,17 +36,17 @@ class ResultPositionTests(unittest.TestCase):
             editor = dialog.editor if cls is OcrResultDialog else dialog.dst_edit
             editor.setPlainText('请点击保存。')
             dialog.show()
-            QTest.qWait(150)
+            QTest.qWait(230)
             compact = dialog.size()
             self.assertLessEqual(compact.width(), 520)
             self.assertLess(compact.height(), 390)
             self.assertEqual(editor.verticalScrollBar().maximum(), 0)
             editor.setPlainText('这是一段较长内容，需要自动换行并在超出窗口高度后滚动查看。\n'*100)
-            QTest.qWait(150)
+            QTest.qWait(230)
             self.assertGreater(dialog.height(), compact.height())
             self.assertGreater(editor.verticalScrollBar().maximum(), 0)
             editor.setPlainText('请点击保存。')
-            QTest.qWait(150)
+            QTest.qWait(230)
             self.assertEqual(dialog.size(), compact)
             dialog.hide()
 
@@ -66,13 +66,13 @@ class ResultPositionTests(unittest.TestCase):
                     dialog.show()
                     editor = dialog.editor if cls is OcrResultDialog else dialog.dst_edit
                     editor.setPlainText('需要对照的内容。\n'*25)
-                    QTest.qWait(150)
+                    QTest.qWait(230)
                     if cls is OcrResultDialog:
                         self.assertTrue(dialog.preview_lbl.isHidden())
                         dialog.preview_toggle.click()
                     else:
                         dialog.source_toggle.click()
-                    QTest.qWait(150)
+                    QTest.qWait(230)
                     self.assertTrue(area.adjusted(8, 8, -8, -8).contains(dialog.geometry()), (scale, cls.__name__, dialog.geometry(), dialog.minimumSize()))
                     copy_rect = QRect(dialog.copy_btn.mapTo(dialog, QPoint()), dialog.copy_btn.size())
                     self.assertTrue(dialog.rect().contains(copy_rect), (scale, copy_rect, dialog.size()))
@@ -96,7 +96,7 @@ class ResultPositionTests(unittest.TestCase):
             dialog.move(400, 200)
             position = dialog.pos()
             dialog.editor.setPlainText('较长的识别结果。\n'*50)
-            QTest.qWait(150)
+            QTest.qWait(230)
             self.assertEqual(dialog.pos(), position)
             dialog.hide()
 
@@ -111,6 +111,37 @@ class ResultPositionTests(unittest.TestCase):
         dialog.move(220, 120)
         fit_dialog_to_screen(dialog, QSize(600, 400), area)
         self.assertEqual(dialog.pos(), QPoint(220, 120))
+
+    def test_resize_animation_is_fast_continuous_and_retargets_from_current_frame(self):
+        dialog = self.dialog(ProHudDialog)
+        dialog.setGeometry(200, 150, 460, 250)
+        dialog.show()
+        dialog._lumipin_enter_anim.stop()
+        dialog.setGeometry(200, 150, 460, 250)
+        area = QRect(0, 0, 1920, 1080)
+        start = QRect(dialog.geometry())
+        fit_dialog_to_screen(dialog, QSize(640, 540), area, animate=True)
+        animation = dialog._lumipin_resize_anim
+        self.assertEqual(animation.duration(), 100)
+        self.assertEqual(dialog.geometry(), start)
+        animation.pause()
+        frames = []
+        for ms in (20, 40, 60):
+            animation.setCurrentTime(ms)
+            frames.append(dialog.height())
+            self.assertTrue(area.contains(dialog.geometry()))
+        self.assertEqual(frames, sorted(frames))
+        self.assertTrue(start.height() < frames[0] < frames[-1] < 540)
+        intermediate = QRect(dialog.geometry())
+        fit_dialog_to_screen(dialog, QSize(480, 280), area, animate=True)
+        self.assertEqual(animation.startValue(), intermediate)
+        self.assertEqual(dialog.geometry(), intermediate)
+        animation.pause()
+        animation.setCurrentTime(100)
+        self.assertEqual(dialog.size(), QSize(480, 280))
+        fit_dialog_to_screen(dialog, QSize(640, 540), area, animate=True)
+        dialog.hide()
+        self.assertEqual(animation.state(), animation.Stopped)
 
     def test_edges_negative_coordinates_and_large_dialog(self):
         area = QRect(-1366, -100, 1366, 728)
