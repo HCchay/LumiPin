@@ -1876,6 +1876,8 @@ class LumiPinController:
             self.search.show()
         elif low == "actions":
             self.actions.toggle()
+        elif low in ("video-gif", "spine-export", "spine-bake"):
+            self.actions.show_conversion({'video-gif':'gif','spine-export':'spine','spine-bake':'bake'}[low])
         elif low == "history":
             self.search.show(scope="history")
         elif low in ("capture", "shot"):
@@ -1955,6 +1957,11 @@ class LumiPinController:
             icon_color="#FF9F0A",
         )
         act_ocr.triggered.connect(lambda checked=False: self.start_capture_with_delay(auto_ocr=True))
+
+        for label, kind, icon in (("视频转 GIF…", "gif", "gif"), ("Spine 单页导出…", "spine", "save"),
+                                  ("Spine 烘焙…", "bake", "play")):
+            conversion_action = self.tray_menu.add_vector_action(label, icon_name=icon, icon_color="#0A84FF")
+            conversion_action.triggered.connect(lambda checked=False, k=kind: self.actions.show_conversion(k))
 
         self.tray_menu.addSeparator()
 
@@ -2339,6 +2346,8 @@ class LumiPinController:
         dlg.exec_()
 
     def quit_app(self) -> None:
+        if not self.actions.prepare_quit():
+            return
         self.actions.close()
         self.search.close()
         if hasattr(self, "_theme_watch_timer") and self._theme_watch_timer.isActive():

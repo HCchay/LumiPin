@@ -100,6 +100,16 @@ class BatchRenameDialog(ProHudDialog):
         self.refresh_hud_theme()
         self._schedule_preview()
 
+    def set_targets(self, paths):
+        """重复唤出载入当前选区；写入中保持原批次，绝不换掉正在执行的目标。"""
+        if self.operation:
+            return False
+        self.paths = [Path(p).absolute() for p in paths]
+        self.notice = ''
+        # 保留规则方便连续处理；立即作废旧预览，新的异步预览完成前禁止应用。
+        self._schedule_preview()
+        return True
+
     def refresh_hud_theme(self):
         super().refresh_hud_theme()
         if hasattr(self, 'start'):

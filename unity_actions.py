@@ -30,10 +30,10 @@ class UnityMenu:
             if label in labels:
                 matches.append(index)
         if len(matches) != 1:
-            raise ValueError('未找到 Unity 原生复制路径菜单，请在 Project 窗口选择资源后重试')
+            raise ValueError('未找到 Unity 对应的资源菜单，请在 Project 窗口选择资源后重试')
         return matches[0]
 
-    def find(self, window):
+    def find(self, window, labels=None):
         owner = window.hwnd
         menu = self.user.GetMenu(owner)
         if not menu:
@@ -47,26 +47,35 @@ class UnityMenu:
             raise ValueError('无法读取 Unity 菜单，请回到 Unity 主窗口重试')
         assets_index = self._item(menu, {'Assets', '资源', '资产'})
         assets = self.user.GetSubMenu(menu, assets_index)
-        copy_index = self._item(assets, {'Copy Path', '复制路径', '复制资源路径'})
+        copy_index = self._item(assets, labels or {'Copy Path', '复制路径', '复制资源路径'})
         command = self.user.GetMenuItemID(assets, copy_index)
         state = self.user.GetMenuState(assets, copy_index, 0x400)
         if state == 0xFFFFFFFF or state & 3 or not 0 < command < 65536:
-            raise ValueError('当前不能复制资源路径，请在 Unity 的 Project 窗口选择资源')
+            raise ValueError('当前资源动作不可用，请在 Unity 的 Project 窗口选择资源')
         return owner, command
 
     def invoke(self, owner, command):
         if not self.user.PostMessageW(owner, 0x111, command, 0):  # WM_COMMAND，ID 来自本次菜单读取。
-            raise ValueError('Unity 未接受复制路径命令，请检查权限或稍后重试')
+            raise ValueError('Unity 未接受资源菜单命令，请检查权限或稍后重试')
+
+
+def _invoke_asset_menu(window, native, menus=None, labels=None):
+    if window.executable != 'unity.exe' or not native.valid(window) or native.foreground() != window.hwnd:
+        raise ValueError('原 Unity 窗口已切换，未执行资源动作')
+    menus = menus or UnityMenu()
+    owner, command = menus.find(window) if labels is None else menus.find(window, labels)
+    if not native.valid(window) or native.foreground() != window.hwnd:
+        raise ValueError('原 Unity 窗口已切换，未执行资源动作')
+    menus.invoke(owner, command)
 
 
 def copy_asset_paths(window, native, menus=None):
-    if window.executable != 'unity.exe' or not native.valid(window) or native.foreground() != window.hwnd:
-        raise ValueError('原 Unity 窗口已切换，未执行复制')
-    menus = menus or UnityMenu()
-    owner, command = menus.find(window)
-    if not native.valid(window) or native.foreground() != window.hwnd:
-        raise ValueError('原 Unity 窗口已切换，未执行复制')
-    menus.invoke(owner, command)
+    _invoke_asset_menu(window, native, menus)
+
+
+def reveal_asset_folder(window, native, menus=None):
+    _invoke_asset_menu(window, native, menus, {'Show in Explorer', 'Reveal in Explorer',
+                       '在资源管理器中显示', '在文件资源管理器中显示', '在资源管理器中查看'})
 
 
 def valid_asset_paths(text):

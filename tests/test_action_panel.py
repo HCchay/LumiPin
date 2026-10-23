@@ -224,6 +224,39 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(self.results[0].files, self.native.copy_files)
         self.assertEqual(QApplication.clipboard().text(), "原剪贴板")
 
+    def test_feishu_delayed_text_from_same_app_helper_is_accepted(self):
+        self.native.window = WindowContext(101, 12345, 'feishu.exe', '飞书')
+        self.native.copy_changes = False
+        self.native.clipboard_belongs_to = Mock(return_value=True)
+        self.capture.start(self.native.window, 'selection_optional_text')
+        self.native.owner = 23456
+        self.native.sequence += 1
+        QApplication.clipboard().setText('')
+        self.capture._poll()
+        self.assertTrue(self.capture.active)
+        self.assertFalse(self.results)
+        QApplication.clipboard().setText('event 168')
+        self.capture._poll()
+        self.assertEqual(self.results[0].text, 'event 168')
+        self.assertEqual(QApplication.clipboard().text(), '原剪贴板')
+
+    def test_feishu_process_family_does_not_trust_other_instances_or_programs(self):
+        from process_family import same_app_family
+        tree = {10:(1,'feishu.exe'), 11:(10,'feishu.exe'), 12:(10,'feishu.exe'),
+                20:(1,'feishu.exe'), 21:(20,'feishu.exe'), 30:(10,'other.exe')}
+        self.assertTrue(same_app_family(11, 12, 'feishu.exe', tree))
+        self.assertFalse(same_app_family(11, 21, 'feishu.exe', tree))
+        self.assertFalse(same_app_family(11, 30, 'feishu.exe', tree))
+        native = WindowsInput()
+        window = WindowContext(101, 11, 'feishu.exe')
+        with patch.object(native, 'clipboard_owner_pid', return_value=12), \
+                patch.object(native, '_process_image', side_effect=['c:/feishu/feishu.exe','c:/fake/feishu.exe']):
+            self.assertFalse(native.clipboard_belongs_to(window))
+        with patch.object(native, 'clipboard_owner_pid', return_value=12), \
+                patch.object(native, '_process_image', return_value='c:/feishu/feishu.exe'), \
+                patch('process_family.process_snapshot', return_value=tree):
+            self.assertTrue(native.clipboard_belongs_to(window))
+
     def test_explorer_selection_reads_all_file_types_without_copy_or_image_decode(self):
         paths = (r"C:\素材\角色 图.png", r"C:\素材\说明.pdf", r"C:\素材\无扩展名", r"C:\素材\目录")
         self.native.selected_files = Mock(return_value=paths)
@@ -304,6 +337,77 @@ class ContextTests(unittest.TestCase):
         self.capture._poll()
         self.assertFalse(self.capture.active)
 
+    def test_unity_native_copy_accepts_ownerless_resource_paths(self):
+        self.native.window = WindowContext(101, 12345, 'unity.exe', '工程')
+        self.native.copy_changes = False
+        self.native.owner = 0
+        self.native.clipboard_belongs_to = Mock(return_value=False)
+        with patch('unity_actions.copy_asset_paths') as invoke:
+            self.capture.start(self.native.window, 'selection_unity_paths')
+            invoke.assert_called_once_with(self.native.window, self.native)
+        self.native.sequence += 1
+        QApplication.clipboard().setText('Assets\\UI\\按钮.png\nPackages/example/test.asset')
+        self.capture._poll()
+        self.assertEqual(self.results[0].text, 'Assets/UI/按钮.png\nPackages/example/test.asset')
+        self.assertFalse(self.errors)
+        self.assertEqual(QApplication.clipboard().text(), '原剪贴板')
+        self.assertFalse(self.native.sent, 'Unity 路径不使用 Ctrl+C')
+
+    def test_unity_ownerless_delayed_text_waits_but_invalid_text_is_not_accepted(self):
+        self.native.window = WindowContext(101, 12345, 'unity.exe', '工程')
+        self.native.owner = 0
+        self.native.copy_changes = False
+        with patch('unity_actions.copy_asset_paths'):
+            self.capture.start(self.native.window, 'selection_unity_paths')
+        self.native.sequence += 1
+        QApplication.clipboard().setText('')
+        self.capture._poll()
+        self.assertTrue(self.capture.active)
+        self.assertFalse(self.errors)
+        QApplication.clipboard().setText('外部更新的无关文字')
+        self.capture.deadline = 0
+        self.capture._poll()
+        self.assertFalse(self.results)
+        self.assertTrue(self.errors)
+        self.assertEqual(QApplication.clipboard().text(), '外部更新的无关文字')
+
+    def test_unity_ownerless_exception_does_not_trust_stale_other_app_or_changed_source(self):
+        self.native.window = WindowContext(101, 12345, 'unity.exe', '工程')
+        self.native.owner = 0
+        self.native.copy_changes = False
+        QApplication.clipboard().setText('Assets/stale.png')
+        with patch('unity_actions.copy_asset_paths'):
+            self.capture.start(self.native.window, 'selection_unity_paths')
+        self.capture.deadline = 0
+        self.capture._poll()
+        self.assertFalse(self.results, '没有新的剪贴板序列不能使用旧路径')
+        self.errors.clear()
+        with patch('unity_actions.copy_asset_paths'):
+            self.capture.start(self.native.window, 'selection_unity_paths')
+        self.native.owner = 9999
+        self.native.sequence += 1
+        QApplication.clipboard().setText('Assets/from_other_program.png')
+        self.capture._poll()
+        self.assertFalse(self.results)
+        self.assertIn('其他程序', self.errors[-1])
+        self.native.owner = 0
+        with patch('unity_actions.copy_asset_paths'):
+            self.capture.start(self.native.window, 'selection_unity_paths')
+        self.native.sequence += 1
+        self.native.current = 999
+        self.capture._poll()
+        self.assertFalse(self.results)
+
+    def test_ownerless_clipboard_not_accepted_by_general_selection(self):
+        self.native.copy_changes = False
+        self.native.owner = 0
+        self.capture.start(self.native.window, 'selection_text')
+        self.native.sequence += 1
+        QApplication.clipboard().setText('Assets/not_a_unity_command.png')
+        self.capture._poll()
+        self.assertFalse(self.results)
+        self.assertIn('其他程序', self.errors[-1])
+
     def test_terminal_never_receives_ctrl_c_and_held_modifiers_wait(self):
         self.capture.start(WindowContext(101, 12345, "pwsh.exe"), "selection_text")
         self.assertEqual(self.native.sent, [])
@@ -364,7 +468,7 @@ class PanelTests(unittest.TestCase):
         self.controller = SimpleNamespace(config=self.config, active_overlay=None,
             execute_command=Mock(), open_settings=Mock(), hud_toast=SimpleNamespace(show_toast=Mock()),
             pin_from_file=Mock(return_value=True), create_pin_window=Mock(),
-            search=SimpleNamespace(gesture=SimpleNamespace(middle_enabled=True)))
+            search=SimpleNamespace(gesture=SimpleNamespace(middle_enabled=True), show=Mock()))
         self.hub = ActionHub(self.controller, start=False, native=self.native)
         self.hub.panel.setAttribute(Qt.WA_DontShowOnScreen)
 
@@ -419,6 +523,23 @@ class PanelTests(unittest.TestCase):
         self.assertNotIn("photoshop.clear_guides", [a.id for a in self.hub.panel.wheel.items])
         with patch("action_hub.run_photoshop_action") as run:
             self.hub.run("photoshop.clear_guides")
+            run.assert_not_called()
+
+    def test_photoshop_export_png_is_contextual_and_closes_after_success(self):
+        self.show()
+        self.assertIn('photoshop.export_png', [a.id for a in self.hub.panel.wheel.items])
+        QApplication.clipboard().setText('保留剪贴板')
+        with patch('action_hub.run_photoshop_action', return_value='已导出 PNG：test.png') as run:
+            self.hub.run('photoshop.export_png')
+            wait_until(lambda: not self.hub.worker.busy)
+            self.assertEqual(run.call_args.args[0], 'export_png')
+        self.assertFalse(self.hub.panel.isVisible())
+        self.assertEqual(QApplication.clipboard().text(), '保留剪贴板')
+        self.native.window = WindowContext(202, 12346, 'unity.exe')
+        self.show()
+        self.assertNotIn('photoshop.export_png', [a.id for a in self.hub.panel.wheel.items])
+        with patch('action_hub.run_photoshop_action') as run:
+            self.hub.run('photoshop.export_png')
             run.assert_not_called()
 
     def test_mouse_click_runs_single_action_and_release_can_run_hovered_action(self):
@@ -491,11 +612,13 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(stored["order"][2], "capture")
         previous = list(self.hub.settings["order"])
         panel.move_action(0, 1)  # 收藏不能跨入非收藏组。
-        panel.move_action(8, 9)  # 通用动作不能跨入软件专属组。
+        boundary = next(i for i, action in enumerate(panel.wheel.items) if action.profile != 'general')
+        panel.move_action(boundary-1, boundary)  # 通用动作不能跨入软件专属组。
         self.assertEqual(self.hub.settings["order"], previous)
 
     def test_wheel_pages_center_gaps_and_release_guard(self):
-        self.hub.show(point=QPoint(700, 700), mouse=True)
+        opening = APP.primaryScreen().availableGeometry().center()
+        self.hub.show(point=opening, mouse=True)
         APP.processEvents()
         panel = self.hub.panel
         wheel = panel.wheel
@@ -505,16 +628,17 @@ class PanelTests(unittest.TestCase):
                                                 Qt.NoButton, Qt.NoButton, Qt.NoModifier))
         self.assertEqual(wheel.hovered, 2)
         self.assertEqual(panel.wheel.hovered, 2)
-        self.assertLess((wheel.mapToGlobal(center)-QPoint(700, 700)).manhattanLength(), 3)
+        self.assertLess((wheel.mapToGlobal(center)-opening).manhattanLength(), 3)
         self.hub.settings["release_to_run"] = True
-        self.hub._mouse_release((700, 700))
+        self.hub._mouse_release((opening.x(), opening.y()))
         self.controller.execute_command.assert_not_called()
         self.assertTrue(panel.isVisible())
         self.assertEqual(wheel.pages, 1)
         QTest.qWait(60)  # 等外圈显现；未显示的动作不应被误触。
-        self.assertEqual(wheel.index_at(wheel.slot_point(9)), 9)
+        save_index = next(i for i, action in enumerate(wheel.items) if action.id == 'photoshop.save')
+        self.assertEqual(wheel.index_at(wheel.slot_point(save_index)), save_index)
         self.assertEqual(wheel.index_at(wheel.slot_point(15)), -1)
-        point = wheel.mapToGlobal(wheel.slot_point(9))
+        point = wheel.mapToGlobal(wheel.slot_point(save_index))
         self.hub._mouse_release((point.x(), point.y()))
         self.assertEqual(self.native.sent, [(101, "Ctrl+S")])
         self.show()
@@ -815,19 +939,80 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(QApplication.clipboard().text(), "A\nB")
 
     def test_transform_failure_preserves_input_for_retry(self):
-        QApplication.clipboard().setText('{"a":1}')
+        QApplication.clipboard().setText('A\n\nB')
         self.show()
         with patch("action_hub.transform_text", side_effect=ValueError("临时失败")):
-            self.hub.run("text.json")
+            self.hub.run("text.clean")
             wait_until(lambda: not self.hub.worker.busy)
-        self.assertEqual(self.hub.context.text, '{"a":1}')
+        self.assertEqual(self.hub.context.text, 'A\n\nB')
         self.assertTrue(self.hub.panel._retry_available)
         self.assertTrue(self.hub.panel.wheel.isVisible())
         self.assertEqual(self.hub.panel.layout().count(), 1)
         panel = self.hub.panel
         QTest.mouseClick(panel.wheel, Qt.LeftButton, pos=panel.wheel.geometry_values()[0].toPoint())
         wait_until(lambda: not self.hub.worker.busy)
-        self.assertEqual(json.loads(QApplication.clipboard().text()), {"a": 1})
+        self.assertEqual(QApplication.clipboard().text(), 'A\nB')
+
+    def test_search_uses_selected_text_and_preserves_clipboard(self):
+        self.native.copy_text = '  角色\n  按钮  '
+        QApplication.clipboard().setText('之前的剪贴板')
+        self.show()
+        self.hub.run('search')
+        self.controller.search.show.assert_called_once_with(initial='角色 按钮')
+        self.assertEqual(QApplication.clipboard().text(), '之前的剪贴板')
+        self.assertFalse(self.hub.panel.isVisible())
+
+    def test_search_without_selection_opens_blank_instead_of_old_clipboard(self):
+        self.native.copy_changes = False
+        QApplication.clipboard().setText('不应搜索的旧内容')
+        self.show()
+        self.hub.run('search')
+        self.hub.selection.deadline = 0
+        self.hub.selection._poll()
+        self.controller.search.show.assert_called_once_with(initial='')
+        self.assertEqual(QApplication.clipboard().text(), '不应搜索的旧内容')
+
+    def test_search_of_file_selection_and_terminal_does_not_use_paths_or_interrupt(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        self.native.copy_files = (r'C:\素材\按钮.png',)
+        self.show()
+        self.hub.run('search')
+        self.controller.search.show.assert_called_once_with(initial='')
+        self.controller.search.show.reset_mock()
+        self.native.sent.clear()
+        self.native.window = WindowContext(101, 12345, 'pwsh.exe', '终端')
+        self.show()
+        self.hub.run('search')
+        self.assertFalse(self.native.sent)
+        self.controller.search.show.assert_called_once_with(initial='')
+
+    def test_search_source_switch_does_not_open_or_steal_focus(self):
+        self.native.copy_changes = False
+        self.show()
+        self.hub.run('search')
+        self.native.current = 999
+        self.hub.selection._poll()
+        self.controller.search.show.assert_not_called()
+        self.assertFalse(self.hub.panel.isVisible())
+
+    def test_unity_search_slot_becomes_native_reveal_with_same_order_and_favorite(self):
+        self.native.window = WindowContext(101, 12345, 'unity.exe', '工程')
+        self.hub.settings['order'] = ['search', 'capture']
+        self.hub.settings['favorites'] = ['search']
+        self.show()
+        items = self.hub.panel.wheel.items
+        self.assertEqual(items[0].id, 'search')
+        self.assertEqual(items[0].title, '定位文件')
+        with patch('unity_actions.reveal_asset_folder') as reveal, patch.object(self.hub.selection, 'start') as capture:
+            self.hub.run('search')
+            capture.assert_not_called()
+            reveal.assert_called_once_with(self.native.window, self.native)
+        self.assertFalse(self.native.sent)
+        self.controller.search.show.assert_not_called()
+        self.native.window = WindowContext(101, 12345, 'photoshop.exe', '文档')
+        self.show()
+        self.assertEqual(self.hub.panel.wheel.items[0].id, 'search')
+        self.assertEqual(self.hub.panel.wheel.items[0].title, '搜索文件')
 
     def test_new_clipboard_during_processing_is_not_overwritten(self):
         QApplication.clipboard().setText("input")
@@ -904,6 +1089,37 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(QApplication.clipboard().text(), 'Assets/old.png')
         self.assertTrue(self.hub.panel._retry_available)
 
+    def test_late_selection_failure_does_not_reopen_wheel_after_app_switch(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.native.selected_files = lambda window, cancel: (gate.wait(2), (r'C:\素材\角色.png',))[1]
+        self.show()
+        with patch.object(self.hub, '_present', wraps=self.hub._present) as present:
+            self.hub.run('explorer.paths')
+            self.native.current = 999  # 读取期间用户主动切到另一个软件。
+            gate.set()
+            wait_until(lambda: not self.hub.selection.active)
+            self.assertFalse(self.hub.panel.isVisible())
+            present.assert_not_called()
+            self.assertEqual(self.native.current, 999)
+            self.assertTrue(self.hub.panel._retry_available)
+
+    def test_unity_retry_reads_new_selection_after_invalid_result(self):
+        self.native.window = WindowContext(101, 12345, 'unity.exe', '测试工程')
+        self.show()
+        copies = iter(('场景中的物体', 'Assets/UI/按钮.png'))
+        def copy(window, native):
+            QApplication.clipboard().setText(next(copies))
+            native.sequence += 1
+        with patch('unity_actions.copy_asset_paths', side_effect=copy) as invoke:
+            self.hub.run('unity.paths')
+            self.assertTrue(self.hub.panel._retry_available)
+            self.hub.retry()
+            self.assertEqual(invoke.call_count, 2)
+        self.assertEqual(QApplication.clipboard().text(), 'Assets/UI/按钮.png')
+        self.assertFalse(self.hub.panel.isVisible())
+
     def test_explorer_rename_dialog_single_instance_and_release(self):
         self.native.window = WindowContext(101, 12345, "explorer.exe", "素材")
         path = Path(self.tmp.name)/'角色.png'
@@ -929,6 +1145,151 @@ class PanelTests(unittest.TestCase):
             dialog.preview_task._pool.shutdown(wait=True)
             dialog.write_task._pool.shutdown(wait=True)
             self.assertIsNone(self.hub._rename_dialog)
+
+    def test_explorer_rename_retargets_existing_dialog_to_current_selection(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        old, new = Path(self.tmp.name)/'上一批.png', Path(self.tmp.name)/'新一批.png'
+        old.write_bytes(b'old')
+        new.write_bytes(b'new')
+        self.native.copy_files = (str(old),)
+        from rename_dialog import BatchRenameDialog
+        def make_dialog(*args):
+            dialog = BatchRenameDialog(*args)
+            dialog.setAttribute(Qt.WA_DontShowOnScreen)
+            return dialog
+        self.show()
+        with patch('rename_dialog.BatchRenameDialog', side_effect=make_dialog) as create:
+            self.hub.run('explorer.rename')
+            dialog = self.hub._rename_dialog
+            try:
+                wait_until(lambda: bool(dialog.rows))
+                dialog.prefix.setText('UI_')
+                wait_until(lambda: dialog.apply_btn.isEnabled())
+                self.native.copy_files = (str(new),)
+                self.show()
+                self.hub.run('explorer.rename')
+                self.assertEqual(create.call_count, 1)
+                self.assertEqual(dialog.paths, [new])
+                self.assertFalse(dialog.apply_btn.isEnabled())
+                wait_until(lambda: dialog.apply_btn.isEnabled())
+                dialog._apply()
+                wait_until(lambda: dialog.operation is None)
+                self.assertEqual(old.read_bytes(), b'old')
+                self.assertFalse(new.exists())
+                self.assertEqual((new.parent/'UI_新一批.png').read_bytes(), b'new')
+            finally:
+                dialog.preview_task._pool.shutdown(wait=True)
+                dialog.write_task._pool.shutdown(wait=True)
+                APP.processEvents()
+                dialog.reject()
+
+    def test_conversion_entries_use_current_explorer_snapshot_and_fit_first_page(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        video = Path(self.tmp.name)/'中文 视频.mp4'
+        project = Path(self.tmp.name)/'角色.spine'
+        video.touch()
+        project.touch()
+        self.native.copy_files = (str(video), str(project))
+        from conversion_dialog import ConversionDialog
+        def create(*args):
+            dialog = ConversionDialog(*args)
+            dialog.setAttribute(Qt.WA_DontShowOnScreen)
+            return dialog
+        self.show()
+        actions = self.hub.panel.wheel.items
+        self.assertLessEqual(len(actions), 16)
+        self.assertIn('explorer.video_gif', [a.id for a in actions])
+        self.assertIn('explorer.spine_export', [a.id for a in actions])
+        with patch('conversion_dialog.ConversionDialog', side_effect=create):
+            self.hub.run('explorer.video_gif')
+            gif = self.hub._conversion_dialogs['gif']
+            self.assertEqual(gif.paths, (str(video),))
+            self.assertEqual(gif.skipped, (str(project),))
+            self.assertFalse(self.hub.panel.busy)
+            self.assertFalse(gif.job.busy)
+            self.show()
+            self.hub.run('explorer.spine_export')
+            spine = self.hub._conversion_dialogs['spine']
+            self.assertEqual(spine.paths, (str(project),))
+            self.assertIsNot(gif.job, spine.job)
+
+    def test_busy_conversion_reopens_without_recapturing_or_replacing_queue(self):
+        from conversion_dialog import ConversionDialog
+        from video_gif import GifBatchResult, GifFileResult
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        video = Path(self.tmp.name)/'视频.mp4'
+        video.touch()
+        self.native.copy_files = (str(video),)
+        def create(*args):
+            dialog = ConversionDialog(*args)
+            dialog.setAttribute(Qt.WA_DontShowOnScreen)
+            return dialog
+        gate = threading.Event()
+        def work(selection, options, ffmpeg, cancel, progress):
+            gate.wait(4)
+            return GifBatchResult((GifFileResult(str(video), 'ok', str(video.with_suffix('.gif'))),))
+        self.show()
+        with patch('conversion_dialog.ConversionDialog', side_effect=create), \
+                patch('conversion_dialog.resolve_ffmpeg', return_value='ffmpeg'), \
+                patch('conversion_dialog.convert_batch', side_effect=work):
+            self.hub.run('explorer.video_gif')
+            dialog = self.hub._conversion_dialogs['gif']
+            try:
+                dialog._start()
+                dialog.reject()
+                self.show()
+                with patch.object(self.hub.selection, 'start') as capture:
+                    self.hub.run('explorer.video_gif')
+                    capture.assert_not_called()
+                self.assertTrue(dialog.isVisible())
+                self.assertTrue(dialog.job.busy)
+                # 退出前先展示任务，禁止丢掉正在执行的批次。
+                self.assertFalse(self.hub.prepare_quit())
+                self.controller.execute_command.assert_not_called()
+                self.hub.run('capture')
+                self.controller.execute_command.assert_called_once_with('capture')
+            finally:
+                gate.set()
+                wait_until(lambda: not dialog.job.busy)
+            self.assertTrue(self.hub.prepare_quit())
+            self.assertEqual(dialog.table.item(0, 1).text(), '成功')
+
+    def test_video_gif_real_encoding_through_explorer_action_and_ui_click(self):
+        from video_gif import resolve_ffmpeg, run_process, verify_gif
+        from conversion_dialog import ConversionDialog
+        source = Path(self.tmp.name)/"中文 & '视频.mp4"
+        ffmpeg = resolve_ffmpeg()
+        code, _, error = run_process([ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error',
+            '-f', 'lavfi', '-i', 'testsrc2=size=96x64:rate=30', '-t', '0.6', '-c:v', 'mpeg4', '-y', str(source)], None, 15)
+        self.assertEqual(code, 0, error)
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        self.native.copy_files = (str(source),)
+        self.config.set('Actions.mouse_button', 'x2')
+        self.config.set('Actions.right_drag', False)
+        self.config.set('Actions.order', ['explorer.paths', 'pin'])
+        self.config.set('Actions.favorites', ['explorer.paths'])
+        before = dict(self.config.get('Actions'))
+        self.hub.apply_settings()
+        def create(*args):
+            dialog = ConversionDialog(*args)
+            dialog.setAttribute(Qt.WA_DontShowOnScreen)
+            return dialog
+        self.show()
+        with patch('conversion_dialog.ConversionDialog', side_effect=create):
+            self.hub.run('explorer.video_gif')
+            dialog = self.hub._conversion_dialogs['gif']
+            QTest.mouseClick(dialog.start_btn, Qt.LeftButton)
+            self.assertTrue(dialog.job.busy)
+            QTest.keyClick(dialog, Qt.Key_Escape)
+            self.assertFalse(dialog.isVisible())
+            wait_until(lambda: not dialog.job.busy, timeout=15)
+            verify_gif(source.with_suffix('.gif'))
+            self.show()
+            self.hub.run('explorer.video_gif')
+            self.assertIs(self.hub._conversion_dialogs['gif'], dialog)
+            self.assertEqual(dialog.table.item(0, 1).text(), '成功')
+            self.assertTrue(dialog.open_btn.isEnabled())
+            self.assertEqual(self.config.get('Actions'), before)
 
     def test_plain_text_translation_uses_snapshot_without_requiring_screenshot(self):
         self.native.copy_text = "Player settings"

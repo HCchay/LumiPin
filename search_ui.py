@@ -313,7 +313,8 @@ class SearchWindow(ProHudDialog):
             "还没有截图记录" if scope == "history" else "开始查找")
         self.results.empty_detail = (
             "试试其他名称、日期或已识别的文字" if scope == "history" else
-            "换个关键词，或到设置中检查索引目录")
+            "全盘索引仍在建立，结果会自动补充" if self.service.global_index and self.service.global_index.indexing else
+            "换个关键词，或到设置中检查搜索范围")
         from PyQt5.QtGui import QIcon
         self.results.blockSignals(True)
         self.results.clear()
@@ -335,7 +336,9 @@ class SearchWindow(ProHudDialog):
         self._selection_changed()
         self.status.setText(f"{len(items)} 项结果" + (" · 继续输入可缩小范围" if len(items) >= 100 else "")
                             if items else ("暂无匹配截图；可通过操作菜单命名或识字后搜索内容。"
-                            if self.scope.currentData() == "history" else "未找到匹配项；请调整关键词。"))
+                            if self.scope.currentData() == "history" else "未找到匹配项；请检查关键词或搜索范围。"))
+        if scope == "files" and self.service.global_index:
+            self.status.setText(self.status.text() + " · " + self.service.global_index.status_text)
 
     def current(self):
         item = self.results.currentItem()
@@ -665,9 +668,9 @@ class SearchSettingsPage(QWidget):
         launch.addWidget(self.follow)
 
         folders = section("文件索引")
-        folders.addWidget(QLabel("索引目录", self))
+        folders.addWidget(QLabel("搜索范围（留空为全盘）", self))
         self.roots = QPlainTextEdit("\n".join(settings["roots"] or []), self)
-        self.roots.setPlaceholderText("每行一个目录；留空使用默认目录")
+        self.roots.setPlaceholderText("默认搜索全部本机固定磁盘；填写目录可缩小范围，每行一个")
         self.roots.setFixedHeight(S(86))
         folders.addWidget(self.roots)
         add = RecorderVectorButton("添加目录", self, icon_name="save")
@@ -678,7 +681,8 @@ class SearchSettingsPage(QWidget):
         self.rules.setPlaceholderText("每行一项，例如 *.tmp 或 node_modules")
         self.rules.setFixedHeight(S(62))
         folders.addWidget(self.rules)
-        tip = QLabel("离线目录会保留配置，恢复连接后可保存设置补扫。", self)
+        tip = QLabel("首次全盘索引在后台建立，随后保存并跟随文件变更更新。按文件名与目录搜索，不读取文件正文。"
+                     "系统目录、回收站、版本库元数据及临时缓存不索引；网络盘与移动盘请手动添加目录。", self)
         tip.setObjectName("searchSettingsHint")
         folders.addWidget(tip)
 

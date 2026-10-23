@@ -14,6 +14,8 @@ from background_tasks import LatestTask
 from photoshop_actions import run_photoshop_action
 from ui_theme import S
 
+CONVERSIONS = {'video_gif':'gif', 'spine_export':'spine', 'spine_bake':'bake'}
+
 
 class ActionHub(QObject):
     mouseOpened = pyqtSignal(object, object)
@@ -38,6 +40,7 @@ class ActionHub(QObject):
         self.last_show_ms = 0
         self._active_dialogs = set()
         self._rename_dialog = None
+        self._conversion_dialogs = {}
         self._keyboard_job = None
         self._keyboard_timer = QTimer(self)
         self._keyboard_timer.setInterval(15)
@@ -188,9 +191,15 @@ class ActionHub(QObject):
     def run(self, action_id):
         if self.closed or self.panel.busy or action_id not in self.registry.actions:
             return
-        action = self.registry.actions[action_id]
+        action = self.registry.resolve(action_id, EXECUTABLES.get(self.source.executable, 'general'))
         if action.profile not in ("general", EXECUTABLES.get(self.source.executable, "general")):
             return
+        if action.kind in CONVERSIONS:
+            kind = CONVERSIONS[action.kind]
+            existing = self._conversion_dialogs.get(kind)
+            if existing and existing.job.busy:
+                self.show_conversion(kind)  # 不重新获取选区、不替换运行中的批次。
+                return
         self.last_action = action
         self.panel.hide()
         self.mouse.panel_visible = False
@@ -213,7 +222,16 @@ class ActionHub(QObject):
                 raise ValueError("没有可用输入，请重新唤出动作台")
             if action.input == "clipboard_text" and not context.text.strip():
                 raise ValueError("剪贴板中没有文字，请复制后重新唤出面板")
-            if action.kind == "command":
+            if action.kind == 'search':
+                self.panel.set_busy(False)
+                self.controller.search.show(initial=' '.join(context.text.split())[:4096])
+            elif action.kind == 'unity_reveal':
+                from unity_actions import reveal_asset_folder
+                if not self.native.restore(context.window):
+                    raise ValueError('无法恢复 Unity 窗口，未打开资源文件夹')
+                reveal_asset_folder(context.window, self.native)
+                self._done('已调用 Unity 打开所选资源所在文件夹')
+            elif action.kind == "command":
                 self.panel.set_busy(False)
                 self.native.restore(context.window)
                 self.controller.execute_command(action.value)
@@ -231,7 +249,7 @@ class ActionHub(QObject):
             elif action.kind == "photoshop":
                 if not self.native.restore(context.window):
                     raise ValueError("无法恢复 Photoshop 窗口，未执行动作")
-                self.panel.set_busy(True, "正在清除参考线…")
+                self.panel.set_busy(True, "正在导出 PNG…" if action.value == 'export_png' else "正在清除参考线…")
                 self.worker.start(lambda cancel: run_photoshop_action(action.value, context.window, self.native, cancel))
             elif action.kind == "translate":
                 if not context.text.strip() and context.image.isNull():
@@ -265,19 +283,28 @@ class ActionHub(QObject):
                 from explorer_actions import open_in_photoshop
                 self.panel.set_busy(True, "正在交给 Photoshop 打开…")
                 self.worker.start(lambda cancel: open_in_photoshop(context.files, cancel))
+            elif action.kind in CONVERSIONS:
+                self.show_conversion(CONVERSIONS[action.kind], context.files)
             elif action.kind == "rename_files":
+                from window_layout import set_dialog_anchor, fit_dialog_to_screen
+                from PyQt5.QtCore import QRect
+                anchor = QRect(self.panel._opening_point.x(), self.panel._opening_point.y(), 1, 1)
                 if self._rename_dialog is None:
                     from rename_dialog import BatchRenameDialog
-                    from window_layout import set_dialog_anchor
-                    from PyQt5.QtCore import QRect
                     self._rename_dialog = BatchRenameDialog(context.files, self.controller.config.base_dir)
-                    set_dialog_anchor(self._rename_dialog, QRect(self.panel._opening_point.x(), self.panel._opening_point.y(), 1, 1))
+                    set_dialog_anchor(self._rename_dialog, anchor)
                     self._show_dialog(self._rename_dialog)
                 else:
                     self.panel.set_busy(False)
-                    self._rename_dialog.show()
-                    self._rename_dialog.raise_()
-                    self._rename_dialog.activateWindow()
+                    dialog = self._rename_dialog
+                    if dialog.set_targets(context.files):
+                        set_dialog_anchor(dialog, anchor)
+                        fit_dialog_to_screen(dialog, dialog.size(), animate=True)
+                    else:
+                        self.controller.hud_toast.show_toast("批量重命名", "正在处理上一批文件，本次未切换选区", duration_ms=3000)
+                    dialog.show()
+                    dialog.raise_()
+                    dialog.activateWindow()
             else:
                 raise ValueError("动作尚未接入执行器")
         except Exception as exc:
@@ -310,6 +337,50 @@ class ActionHub(QObject):
         self._active_dialogs.discard(dialog)
         if dialog is self._rename_dialog:
             self._rename_dialog = None
+
+    def show_conversion(self, kind, files=None):
+        if self.closed:
+            return
+        from conversion_dialog import ConversionDialog
+        from window_layout import set_dialog_anchor, fit_dialog_to_screen
+        from PyQt5.QtCore import QRect
+        dialog = self._conversion_dialogs.get(kind)
+        if dialog is None:
+            if kind == 'bake':
+                from spine_bake_dialog import SpineBakeDialog
+                dialog = SpineBakeDialog(self.controller.config)
+            else:
+                dialog = ConversionDialog(kind, self.controller.config)
+            dialog.batchSucceeded.connect(lambda message, title=dialog.title:
+                self.controller.hud_toast.show_toast(title, message, duration_ms=2200))
+            self._conversion_dialogs[kind] = dialog
+        if files is not None:
+            if kind != 'bake' or files or not dialog.paths:
+                dialog.set_files(tuple(files))
+            point = self.panel._opening_point
+            set_dialog_anchor(dialog, QRect(point.x(), point.y(), 1, 1))
+            if dialog.isVisible():
+                fit_dialog_to_screen(dialog, dialog.size(), animate=True)
+        elif not dialog.isVisible():
+            fit_dialog_to_screen(dialog, dialog.size())
+        self.panel.set_busy(False)
+        self.panel.hide()
+        self.mouse.panel_visible = False
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def prepare_quit(self):
+        from spine_bake import has_pending_cleanup
+        if has_pending_cleanup():
+            self.controller.hud_toast.show_toast('Spine 烘焙仍在清理', '当前任务进程停止尚未确认，请稍后再退出', duration_ms=4000)
+            return False
+        for kind, dialog in self._conversion_dialogs.items():
+            if dialog.job.busy:
+                self.show_conversion(kind)
+                self.controller.hud_toast.show_toast('后台任务仍在运行', '请等待完成，或点击“取消任务”后再退出 LumiPin', duration_ms=4000)
+                return False
+        return True
 
     def _send_keys(self):
         if not self._keyboard_job:
@@ -354,7 +425,14 @@ class ActionHub(QObject):
     def _failed(self, message):
         if not self.closed:
             self.panel.error(message)
-            self._present()
+            # 延迟的失败只能在原窗口或轮盘仍是前台时重新显示；用户切走后不抢回焦点。
+            foreground = self.native.foreground()
+            if (self.native.valid(self.source) and foreground in (self.source.hwnd, int(self.panel.winId()))
+                    and not self._blocked()):
+                self._present()
+            else:
+                self.panel.hide()
+                self.mouse.panel_visible = False
             self.controller.hud_toast.show_toast("动作未完成", message, icon_name="close",
                                                  badge_color="#FF9F0A", duration_ms=4000)
 
@@ -363,8 +441,10 @@ class ActionHub(QObject):
             action = self.last_action
             self.panel.hide()
             self.panel.set_busy(True, "正在重试…")
-            # 已取得的输入快照保留；失败在获取选区之前才重新读取。
-            if action.input.startswith("selection_") and (not self.context or self.context.source != "selection"):
+            # Unity 复制路径必须重新调用原生命令；不能反复校验上次的无效文本。
+            # 其他动作保留已取得的快照，获取选区之前失败才重新读取。
+            if action.input.startswith("selection_") and (action.input in ("selection_unity_paths", "selection_optional_text")
+                    or not self.context or self.context.source != "selection"):
                 self.selection.start(self.source, action.input)
             else:
                 self._execute(self.context)
@@ -390,3 +470,7 @@ class ActionHub(QObject):
         self.panel.hide()
         for dialog in list(self._active_dialogs):
             dialog.reject()
+        for dialog in self._conversion_dialogs.values():
+            dialog.job.close()
+            dialog.hide()
+            dialog.deleteLater()

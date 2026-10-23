@@ -11,6 +11,7 @@ import threading
 from PyQt5.QtCore import QObject, pyqtSignal
 from search_core.engine import FileSearchEngine
 from search_core.live_index import LiveIndex
+from search_core.global_index import GlobalFileIndex
 from search_core.interop import FileAppPluginHost
 from legacy_import import search_source
 
@@ -21,6 +22,7 @@ TOOL_ACTIONS = (
     ("ocr", "截图识字", "框选屏幕并识别文字 · OCR shizi"),
     ("restore", "恢复最近截图", "将最近截图重新贴到屏幕 · restore huifu"),
     ("history", "搜索截图历史", "按名称、日期或已识别文字查找 · history lishi"),
+    ("spine-bake", "Spine 烘焙", "物理骨骼 · 批量生成新工程 · spine bake hongbei"),
     ("settings", "打开设置", "快捷键、外观与搜索联动 · settings shezhi"),
 )
 
@@ -40,7 +42,7 @@ def validate_settings(data):
     if roots is not None:
         if not isinstance(roots, list) or not roots or not all(
                 isinstance(p, str) and p.strip() and os.path.isabs(p) for p in roots):
-            raise ValueError("索引目录请填写完整路径，每行一个；留空使用默认目录。")
+            raise ValueError("索引目录请填写完整路径，每行一个；留空搜索全部本机固定磁盘。")
         result["roots"] = list(dict.fromkeys(os.path.abspath(p) for p in roots))
     if not isinstance(result["exclude_rules"], list) or not all(
             isinstance(p, str) for p in result["exclude_rules"]):
@@ -96,6 +98,8 @@ class SearchService(QObject):
         self.engine = FileSearchEngine(db, [Path(p) for p in self.settings["roots"]] if self.settings["roots"] else None)
         self.closed = threading.Event()
         self.live = None
+        self.global_index = None
+        self._query_cancel = threading.Event()
         self.opened_folders = []
         self._query_pool = ThreadPoolExecutor(1, thread_name_prefix="LumiSearchQuery")
         self._maintenance = ThreadPoolExecutor(1, thread_name_prefix="LumiSearchIndex")
@@ -129,6 +133,9 @@ class SearchService(QObject):
 
     def _configure(self, settings):
         try:
+            if self.global_index:
+                self.global_index.stop()
+                self.global_index = None
             if self.live:
                 self.live.stop()
             if self.closed.is_set():
@@ -148,18 +155,30 @@ class SearchService(QObject):
                 message += f" · {len(unavailable)} 个目录暂不可用"
             self.statusChanged.emit(message)
             self.indexChanged.emit()
+            if settings["roots"] is None and not self.closed.is_set():
+                self.statusChanged.emit("正在准备全盘搜索，结果会自动补充…")
+                self.global_index = GlobalFileIndex(
+                    self.engine.db_path.parent / "global.db", exclude_rules=settings["exclude_rules"],
+                    status=lambda text: None if self.closed.is_set() else self.statusChanged.emit(text),
+                    changed=lambda: None if self.closed.is_set() else self.indexChanged.emit(), cancel=self.closed)
+                self.global_index.start()
+                if self.closed.is_set():
+                    self.global_index.stop()
         except Exception as exc:
-            logging.exception("搜索索引更新失败")
-            self.statusChanged.emit(f"索引更新失败：{exc}")
+            if not self.closed.is_set():
+                logging.exception("搜索索引更新失败")
+                self.statusChanged.emit(f"索引更新失败：{exc}")
 
     def search(self, token, query, folders_only=False, refresh_context=False, scope="files"):
         if self.closed.is_set():
             return
         if self._future:
             self._future.cancel()
-        self._future = self._query_pool.submit(self._search, token, query, folders_only, refresh_context, scope)
+        self._query_cancel.set()
+        self._query_cancel = threading.Event()
+        self._future = self._query_pool.submit(self._search, token, query, folders_only, refresh_context, scope, self._query_cancel)
 
-    def _search(self, token, query, folders_only, refresh_context, scope="files"):
+    def _search(self, token, query, folders_only, refresh_context, scope="files", cancel=None):
         try:
             if not folders_only and (scope == "tools" or query.lstrip().startswith(">")):
                 from search_core.engine import SearchResultItem, ResultCategory
@@ -186,7 +205,14 @@ class SearchService(QObject):
                 return
             if refresh_context:
                 self.opened_folders = FileAppPluginHost.query_opened_explorer_folders()
-            items = self.engine.search(query, limit=100, opened_folders=self.opened_folders, folders_only=folders_only)
+            candidates = []
+            global_index = self.global_index
+            if global_index and query.strip():
+                candidates = global_index.candidates(query, folders_only, cancel=cancel)
+            if cancel and cancel.is_set():
+                return
+            items = self.engine.search(query, limit=100, opened_folders=self.opened_folders,
+                                       folders_only=folders_only, extra_entries=candidates)
             if folders_only:
                 items = [item for item in items if item.is_dir and os.path.isdir(item.path)]
                 # 显式根目录也可以作为保存目标；原引擎不把根本身放入索引。
@@ -243,6 +269,10 @@ class SearchService(QObject):
         if self.closed.is_set():
             return
         self.closed.set()
+        self._query_cancel.set()
+        if self.global_index:
+            self.global_index.stop_event.set()
+            self.global_index._wake.set()
         self.engine.cancel_event.set()
         if self.live:
             self.live.stop_event.set()
@@ -253,5 +283,7 @@ class SearchService(QObject):
         self._maintenance.shutdown(wait=False, cancel_futures=False)
 
     def _stop_watchers(self):
+        if self.global_index:
+            self.global_index.stop()
         if self.live:
             self.live.stop()

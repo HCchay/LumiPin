@@ -126,6 +126,21 @@ class BrandingMigrationTests(unittest.TestCase):
 
 
 class CoreTests(unittest.TestCase):
+    def test_event_number_finds_matching_names_and_related_files_in_folder(self):
+        folder = self.root/'Event168'
+        folder.mkdir()
+        asset = folder/'背景.png'
+        asset.write_bytes(b'fixture')
+        named = self.root/'Event168Main.prefab'
+        named.touch()
+        unrelated = self.root/'Event169.prefab'
+        unrelated.touch()
+        self.live.sync_paths([str(folder), str(asset), str(named), str(unrelated)])
+        found = {item.path for item in self.engine.search('event 168')}
+        self.assertIn(str(named), found)
+        self.assertIn(str(asset), found)
+        self.assertNotIn(str(unrelated), found)
+
     def test_opening_files_or_folders_never_triggers_explorer_gesture(self):
         from search_core.shell_extras import ExplorerGesture
         gesture = ExplorerGesture(lambda *args: None)
@@ -290,6 +305,27 @@ class CoreTests(unittest.TestCase):
 
 
 class InteractionTests(unittest.TestCase):
+    def test_show_can_seed_selected_text_and_default_clears_old_query(self):
+        self.hub.show(initial='参考图')
+        self.assertEqual(self.window.query.text(), '参考图')
+        self.hub.show()
+        self.assertEqual(self.window.query.text(), '')
+
+    def test_g_never_opens_search_even_with_stale_ctrl_state(self):
+        import ctypes
+        from search_core.interop import KBDLLHOOKSTRUCT, VK_G, WM_KEYDOWN
+        self.assertIsNone(self.hub.hook.on_ctrl_g)
+        self.window.hide()
+        event = KBDLLHOOKSTRUCT()
+        event.vkCode = VK_G
+        # 重放漏掉 Ctrl 松开事件后的 G，以及正常单按 G；不发送系统按键。
+        for ctrl_down in (False, True):
+            self.hub.hook._ctrl_down = ctrl_down
+            with patch('search_core.interop.user32.CallNextHookEx', return_value=0):
+                self.hub.hook._low_level_handler(0, WM_KEYDOWN, ctypes.addressof(event))
+            APP.processEvents()
+            self.assertFalse(self.window.isVisible())
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)

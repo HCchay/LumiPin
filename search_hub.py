@@ -44,7 +44,6 @@ class SearchHub(QObject):
         self.command.connect(self._handle_command)
         self.hook = DoubleCtrlHookListener(
             lambda: self.command.emit("toggle") if self.service.settings["double_ctrl"] else None,
-            on_ctrl_g=lambda: self.command.emit("show"),
         )
         self.gesture = ExplorerGesture(lambda *_: self.command.emit("folders"))
         self.gesture.enabled = self.service.settings["explorer_menu"]
@@ -72,14 +71,14 @@ class SearchHub(QObject):
         else:
             self.toggle()
 
-    def show(self, scope="files"):
+    def show(self, scope="files", initial=""):
         if self._closed:
             return
         overlay = self.controller.active_overlay
         if (overlay and overlay.isVisible()) or QApplication.activeModalWidget():
             return
         self._cancel_save()
-        self.window.present(scope=scope)
+        self.window.present(scope=scope, initial=initial)
 
     def run_tool(self, command):
         """只分发内置动作；让搜索窗口收起后再进行屏幕抓取。"""

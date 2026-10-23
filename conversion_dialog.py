@@ -1,0 +1,341 @@
+"""GIF / Spine 的轻量批量工作台；关窗隐藏，任务及结果由宿主持有。"""
+import os
+from pathlib import Path
+from PyQt5.QtCore import Qt, QUrl, pyqtSignal
+from PyQt5.QtGui import QDesktopServices
+from PyQt5.QtWidgets import (QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QWidget,
+                             QSpinBox, QCheckBox, QLineEdit, QFileDialog, QComboBox,
+                             QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QProgressBar,
+                             QScrollArea, QFrame, QLayout)
+from pro_features import ProHudDialog, RecorderVectorButton
+from ui_theme import S, FS, is_dark_mode
+from video_gif import GifOptions, select_videos, resolve_ffmpeg, convert_batch
+from conversion_jobs import ConversionJob
+
+
+class ConversionDialog(ProHudDialog):
+    batchSucceeded = pyqtSignal(str)
+
+    def __init__(self, kind, config, job=None):
+        super().__init__()
+        if kind not in ('gif', 'spine', 'bake'):
+            raise ValueError('未知转换类型')
+        self.kind, self.config = kind, config
+        self.job = job or ConversionJob(self)
+        self.paths, self.skipped = (), ()
+        self._last_result = None
+        self._outputs = {}
+        self.namespace = {'gif': 'VideoGif', 'spine': 'SpineExport', 'bake': 'SpineBake'}[kind]
+        saved = config.get(self.namespace, {}) or {}
+        if not isinstance(saved, dict):
+            saved = {}
+        self.title = {'gif': '视频转 GIF', 'spine': 'Spine 单页导出', 'bake': 'Spine 烘焙'}[kind]
+        self.setWindowTitle('LumiPin · '+self.title)
+        self.setAttribute(Qt.WA_DeleteOnClose, False)
+        root = QVBoxLayout(self)
+        root.setSizeConstraint(QLayout.SetNoConstraint)
+        root.setContentsMargins(S(30), S(26), S(30), S(26))
+        root.setSpacing(S(10))
+        root.addLayout(self.build_hud_header({'gif':'gif','spine':'save','bake':'play'}[kind], '#0A84FF', self.title))
+        self.scroll = QScrollArea(self)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setMinimumHeight(S(100))
+        self.scroll.setStyleSheet('QScrollArea, QScrollArea > QWidget > QWidget {background:transparent;}')
+        body = QWidget(self)
+        content = QVBoxLayout(body)
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(S(10))
+        self.scroll.setWidget(body)
+        root.addWidget(self.scroll, 1)
+        self.selection_label = QLabel(self)
+        self.selection_label.setWordWrap(True)
+        content.addWidget(self.selection_label)
+        self.settings = QWidget(self)
+        grid = QGridLayout(self.settings)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(S(8))
+
+        def spin(key, default, low, high):
+            widget = QSpinBox(self)
+            widget.setRange(low, high)
+            try:
+                widget.setValue(int(saved.get(key, default)))
+            except (ValueError, TypeError):
+                widget.setValue(default)
+            return widget
+
+        if kind == 'gif':
+            self.fps = spin('fps', 30, 1, 60)
+            self.width = spin('max_width', 720, 0, 10000)
+            self.width.setSpecialValueText('原宽')
+            grid.addWidget(QLabel('帧率'), 0, 0)
+            grid.addWidget(self.fps, 0, 1)
+            grid.addWidget(QLabel('最大宽度'), 0, 2)
+            grid.addWidget(self.width, 0, 3)
+            self.overwrite = QCheckBox('覆盖同名 GIF（关闭时自动编号）', self)
+            self.overwrite.setChecked(bool(saved.get('overwrite', False)))
+            grid.addWidget(self.overwrite, 1, 0, 1, 4)
+            hint = '输出在原视频旁 · 只缩小不放大'
+        else:
+            self.page = QComboBox(self)
+            for number in (512, 1024, 2048):
+                self.page.addItem(str(number), number)
+            self.page.setCurrentIndex(max(0, self.page.findData(saved.get('max_page', 1024))))
+            self.packing = QComboBox(self)
+            for text, data in (('多边形', 'polygons'), ('矩形', 'rectangles')):
+                self.packing.addItem(text, data)
+            self.packing.setCurrentIndex(max(0, self.packing.findData(saved.get('packing', 'polygons'))))
+            grid.addWidget(QLabel('单页上限'), 0, 0)
+            grid.addWidget(self.page, 0, 1)
+            grid.addWidget(QLabel('打包方式'), 0, 2)
+            grid.addWidget(self.packing, 0, 3)
+            hint = 'Spine 3.8.84 · 输出“骨架名_导出” · 原输出先备份 · 不降级其他版本工程'
+        self.timeout = spin('timeout', 1800 if kind == 'gif' else 900, 1, 86400)
+        self.timeout.setSuffix(' 秒')
+        grid.addWidget(QLabel('每文件超时' if kind == 'gif' else '单工程超时'), 2, 0)
+        grid.addWidget(self.timeout, 2, 1, 1, 3)
+        self.executable = QLineEdit(str(saved.get('executable', '') or ''), self)
+        self.executable.setPlaceholderText('自动查找本机 FFmpeg' if kind == 'gif' else '自动查找本机 Spine 3.8')
+        self.browse = RecorderVectorButton('选择 FFmpeg' if kind == 'gif' else '选择 Spine', self)
+        self.browse.clicked.connect(self._browse)
+        grid.addWidget(self.executable, 3, 0, 1, 3)
+        grid.addWidget(self.browse, 3, 3)
+        self.add_btn = RecorderVectorButton('添加文件' if kind == 'gif' else '添加工程', self, icon_name='plus')
+        self.add_btn.clicked.connect(self._add_files)
+        grid.addWidget(self.add_btn, 4, 0, 1, 4)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        content.addWidget(self.settings)
+        self.hint = QLabel(hint, self)
+        self.hint.setWordWrap(True)
+        content.addWidget(self.hint)
+        self.table = QTableWidget(0, 3, self)
+        self.table.setHorizontalHeaderLabels(['源文件', '状态', '输出'])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(S(30))
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setMinimumHeight(S(130))
+        self.table.setShowGrid(False)
+        self.table.itemSelectionChanged.connect(self._show_detail)
+        content.addWidget(self.table, 1)
+        self.progress = QProgressBar(self)
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(0)
+        root.addWidget(self.progress)
+        self.status = QLabel(self)
+        self.status.setWordWrap(True)
+        root.addWidget(self.status)
+        self.detail = QLabel(self)
+        self.detail.setWordWrap(True)
+        self.detail.setMaximumHeight(S(66))
+        self.detail.hide()
+        root.addWidget(self.detail)
+        footer = QHBoxLayout()
+        self.open_btn = RecorderVectorButton('打开输出位置', self, icon_name='redo')
+        self.open_btn.clicked.connect(self._open_output)
+        footer.addWidget(self.open_btn)
+        footer.addStretch()
+        self.cancel_btn = RecorderVectorButton('取消任务', self, icon_name='close')
+        self.cancel_btn.clicked.connect(self.job.cancel)
+        footer.addWidget(self.cancel_btn)
+        self.start_btn = RecorderVectorButton({'gif':'开始转换','spine':'开始导出','bake':'开始烘焙'}[kind], self,
+                                              primary=True, icon_name='play')
+        self.start_btn.clicked.connect(self._start)
+        footer.addWidget(self.start_btn)
+        root.addLayout(footer)
+        self.job.changed.connect(self._refresh)
+        self.resize(S(640), S(620))
+        self.refresh_hud_theme()
+        self.set_files(())
+
+    def refresh_hud_theme(self):
+        super().refresh_hud_theme()
+        if hasattr(self, 'settings'):
+            dark = is_dark_mode()
+            bg, fg, border = ('#1c1c1e', '#f5f5f7', '#38383a') if dark else ('#ffffff', '#1d1d1f', '#d1d1d6')
+            self.settings.setStyleSheet(
+                f'QSpinBox, QComboBox {{color:{fg}; background:{bg}; border:1px solid {border};'
+                f'border-radius:{S(7)}px; padding:{S(6)}px; font-size:{FS(12)}px; min-height:{S(24)}px;}}')
+        if hasattr(self, 'progress'):
+            self.progress.setStyleSheet(
+                f'QProgressBar {{color:{fg}; background:{bg}; border:1px solid {border};'
+                f'border-radius:{S(5)}px; min-height:{S(18)}px; font-size:{FS(11)}px; text-align:center;}}'
+                f'QProgressBar::chunk {{background:#0A84FF; border-radius:{S(4)}px;}}')
+
+    def _browse(self):
+        path, _ = QFileDialog.getOpenFileName(self, '选择已安装的程序', self.executable.text(), '程序 (*.exe)')
+        if path:
+            self.executable.setText(path)
+
+    def _add_files(self):
+        if self.job.busy:
+            return
+        from video_gif import VIDEO_EXTENSIONS
+        file_filter = ('视频 ('+' '.join('*'+ext for ext in sorted(VIDEO_EXTENSIONS))+')'
+                       if self.kind == 'gif' else 'Spine 工程 (*.spine)')
+        files, _ = QFileDialog.getOpenFileNames(self, '添加视频' if self.kind == 'gif' else '添加 Spine 工程',
+                                               '', file_filter)
+        if files:
+            self.set_files((*self.paths, *files))
+
+    def set_files(self, paths):
+        if self.job.busy:
+            return False
+        selection = select_videos(paths) if self.kind == 'gif' else self._spine_selection(paths)
+        if (selection.videos == self.paths and selection.skipped == self.skipped
+                and (self.job.result is not None or self.job.error or self.job.cancelled)):
+            return True  # 同一选区再次唤出用于查看结果；显式点击开始才重新执行。
+        self.paths, self.skipped = selection.videos, selection.skipped
+        self.job.reset()
+        self._last_result, self._outputs = None, {}
+        self.detail.hide()
+        self.table.setRowCount(len(self.paths))
+        for index, source in enumerate(self.paths):
+            self._cell(index, 0, Path(source).name, source)
+            self._cell(index, 1, '待处理')
+            self._cell(index, 2, '—')
+        self.selection_label.setText(f'已选 {len(self.paths)} 个'+('视频' if self.kind == 'gif' else 'Spine 工程')+
+                                     (f' · 已跳过 {len(self.skipped)} 项非支持文件/文件夹' if self.skipped else ''))
+        self.selection_label.setToolTip('\n'.join(self.skipped))
+        self.progress.setValue(0)
+        self._refresh()
+        return True
+
+    @staticmethod
+    def _spine_selection(paths):
+        from video_gif import VideoSelection
+        good, skipped, seen = [], [], set()
+        for raw in paths:
+            path = Path(raw).absolute()
+            key = os.path.normcase(str(path))
+            if key not in seen:
+                seen.add(key)
+                (good if path.is_file() and path.suffix.lower() == '.spine' else skipped).append(str(path))
+        return VideoSelection(tuple(good), tuple(skipped))
+
+    def _cell(self, row, column, text, detail=''):
+        item = QTableWidgetItem(str(text))
+        item.setToolTip(str(detail or text))
+        self.table.setItem(row, column, item)
+
+    def _start(self):
+        if self.kind == 'bake':
+            self.status.setText('Spine 烘焙请从对应烘焙入口打开，未调用单页导出')
+            return
+        if self.job.busy or not self.paths:
+            return
+        paths, skipped, executable = tuple(self.paths), tuple(self.skipped), self.executable.text().strip()
+        if self.kind == 'gif':
+            options = GifOptions(self.fps.value(), self.width.value(), self.timeout.value(), self.overwrite.isChecked())
+            saved = dict(fps=options.fps, max_width=options.max_width, timeout=options.timeout,
+                         overwrite=options.overwrite, executable=executable)
+            def work(cancel, progress):
+                from video_gif import VideoSelection
+                progress({'message': '正在检查本机 FFmpeg…'})
+                ffmpeg = resolve_ffmpeg(executable, cancel)
+                return convert_batch(VideoSelection(paths, skipped), options, ffmpeg, cancel, progress)
+        else:
+            from spine_export import SpineOptions, export_spine_batch
+            options = SpineOptions(max_page=self.page.currentData(), packing=self.packing.currentData(),
+                                   spine_exe=executable or None, timeout=self.timeout.value())
+            saved = dict(max_page=options.max_page, packing=options.packing, timeout=options.timeout, executable=executable)
+            def work(cancel, progress):
+                return export_spine_batch(paths, options, cancel, progress)
+        try:
+            self.config.set(self.namespace, saved)
+        except OSError as exc:
+            self.status.setText('设置保存失败：'+str(exc))
+            return
+        self._last_result, self._outputs = None, {}
+        for index in range(len(paths)):
+            self._cell(index, 1, '待处理')
+            self._cell(index, 2, '—')
+        self.detail.hide()
+        self.progress.setValue(0)
+        self.job.start(work)
+
+    def _refresh(self):
+        busy = self.job.busy
+        self.settings.setEnabled(not busy)
+        self.start_btn.setEnabled(not busy and bool(self.paths))
+        self.cancel_btn.setEnabled(busy and not self.job.cancel_event.is_set())
+        self.open_btn.setEnabled(bool(self._outputs))
+        if busy:
+            event = self.job.progress or {}
+            index = int(event.get('index', 0)) - (1 if self.kind == 'spine' else 0)
+            message = event.get('message', '')
+            if 0 <= index < len(self.paths) and ('index' in event):
+                status = event.get('status', '')
+                stage = {'palette': '生成调色板', 'encode': '编码 GIF'}.get(event.get('stage'), '处理中')
+                if self.kind in ('gif', 'bake') and status in ('ok', 'success', 'failed', 'cancelled'):
+                    self._file_result(index, event['result'])
+                    self.progress.setValue(round((index+1)*1000/max(1, len(self.paths))))
+                else:
+                    text = message or f'{stage} · 已运行 {event.get("elapsed", 0):.0f} 秒'
+                    self._cell(index, 1, text, text)
+                    fraction = event.get('fraction') or 0
+                    self.progress.setValue(round((index+fraction)*1000/max(1, len(self.paths))))
+                detail = (message or stage) if status not in ('ok', 'failed', 'cancelled') else '处理完成'
+                message = f'{index+1}/{len(self.paths)} · '+Path(self.paths[index]).name+' · '+detail
+            self.status.setText('正在取消，等待当前进程退出并清理临时文件…' if self.job.cancel_event.is_set()
+                                else (message or '正在准备…')+' · 关闭窗口后继续后台处理')
+        elif self.job.result is not None:
+            result = self.job.result
+            if self._last_result is not result:
+                self._last_result = result
+                items = result.files if self.kind == 'gif' else result.items
+                for index, item in enumerate(items):
+                    self._file_result(index, item)
+                if (not self.job.cancelled and not getattr(result, 'error', '') and len(items) == len(self.paths) and items
+                        and len(self._outputs) == len(items)
+                        and all(item.status in ('ok', 'success') for item in items)):
+                    # 只在新批次全部成功时收起；重新打开查看历史结果时不再次自动隐藏。
+                    self.hide()
+                    self.batchSucceeded.emit(f'已成功输出 {len(items)} 项')
+            summary = result.summary if self.kind == 'gif' else (
+                f'成功 {result.success} · 失败 {result.failed} · 取消 {result.cancelled} · 跳过 {result.skipped+len(self.skipped)}')
+            self.status.setText(('已取消 · ' if self.job.cancelled else '处理结束 · ')+summary)
+            self.progress.setValue(1000)
+        elif self.job.error:
+            self.status.setText(self.job.error)
+        elif self.job.cancelled:
+            self.status.setText('已取消，未开始的文件未处理')
+        else:
+            self.status.setText('就绪，点击开始。' if self.paths else '请在资源管理器选中文件，再通过 X2 轮盘调用此动作。')
+        self.open_btn.setEnabled(bool(self._outputs))
+
+    def _file_result(self, index, item):
+        status = item.status
+        error = item.error or ''
+        output = item.output if self.kind == 'gif' else item.output_dir
+        label = {'ok': '成功', 'success': '成功', 'failed': '失败', 'cancelled': '已取消', 'skipped': '未处理'}.get(status, status)
+        self._cell(index, 1, label, error or label)
+        self._cell(index, 2, Path(output).name if output else '—', output or error)
+        if output and status in ('ok', 'success'):
+            self._outputs[index] = str(output)
+
+    def _show_detail(self):
+        row = self.table.currentRow()
+        item = self.table.item(row, 1)
+        text = item.toolTip() if item and item.text() in ('失败', '已取消', '未处理') else ''
+        self.detail.setText(text[:400])
+        self.detail.setToolTip(text)
+        self.detail.setVisible(bool(text))
+
+    def _open_output(self):
+        output = self._outputs.get(self.table.currentRow()) or next(iter(self._outputs.values()), '')
+        if output:
+            path = Path(output)
+            folder = path.parent if self.kind == 'gif' else path
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def reject(self):
+        self.hide()  # 窗口与任务独立；不取消、不销毁、保留进度和结果。
+
+    def closeEvent(self, event):
+        self.hide()
+        event.accept()

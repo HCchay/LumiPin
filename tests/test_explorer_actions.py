@@ -242,6 +242,56 @@ class DialogTests(TempFileCase):
         self.assertIn('图四.png', [p.name for _, p in dialog.rows])
         self.assertTrue(a.exists() and b.exists())
 
+    def test_retarget_does_not_replace_a_batch_during_write(self):
+        dialog, a, b = self.dialog()
+        new = self.file('下一批.png', 'next')
+        gate, started = threading.Event(), threading.Event()
+        real_apply = dialog.history.apply
+        def blocked(rows):
+            started.set()
+            gate.wait(3)
+            return real_apply(rows)
+        dialog.prefix.setText('已改_')
+        wait_for(lambda: dialog.apply_btn.isEnabled())
+        with patch.object(dialog.history, 'apply', side_effect=blocked):
+            try:
+                dialog._apply()
+                wait_for(started.is_set)
+                self.assertFalse(dialog.set_targets([new]))
+                self.assertEqual(dialog.paths, [a, b])
+                self.assertFalse(dialog.apply_btn.isEnabled())
+            finally:
+                gate.set()
+            wait_for(lambda: dialog.operation is None and bool(dialog.rows))
+        self.assertEqual(new.read_text(), 'next')
+        self.assertFalse(a.exists())
+        self.assertEqual((self.root/'已改_图一.png').read_text(), 'one')
+
+    def test_retarget_discards_a_late_preview_for_previous_selection(self):
+        dialog, a, b = self.dialog()
+        new = self.file('下一批.png', 'next')
+        gate, started = threading.Event(), threading.Event()
+        def slow_preview(paths, **options):
+            if paths == [a, b]:
+                started.set()
+                gate.wait(3)
+            return rename_preview(paths, **options)
+        with patch('rename_dialog.rename_preview', side_effect=slow_preview):
+            try:
+                dialog.prefix.setText('UI_')
+                wait_for(started.is_set)
+                old_future = dialog.preview_task.future
+                self.assertTrue(dialog.set_targets([new]))
+                self.assertFalse(dialog.apply_btn.isEnabled())
+                wait_for(lambda: dialog.apply_btn.isEnabled())
+                self.assertEqual(dialog.rows, [(new, self.root/'UI_下一批.png')])
+            finally:
+                gate.set()
+            old_future.result(timeout=3)
+            QTest.qWait(30)
+            self.assertEqual(dialog.rows, [(new, self.root/'UI_下一批.png')])
+        self.assertTrue(a.exists() and b.exists() and new.exists())
+
     def test_layout_light_dark_scaling(self):
         old_scale, old_theme = ui_theme._scale_cache, ui_theme.get_theme_mode()
         self.addCleanup(setattr, ui_theme, '_scale_cache', old_scale)

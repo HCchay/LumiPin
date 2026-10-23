@@ -5,7 +5,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
-from unity_actions import UnityMenu, copy_asset_paths, valid_asset_paths
+from unity_actions import UnityMenu, copy_asset_paths, valid_asset_paths, reveal_asset_folder
 
 
 class UnityTests(unittest.TestCase):
@@ -66,6 +66,21 @@ class UnityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '原 Unity 主窗口'):
             menu.find(SimpleNamespace(hwnd=101, pid=456))
         menu.user.PostMessageW.assert_not_called()
+
+    def test_reveal_uses_native_show_in_explorer_and_checks_source(self):
+        menu, native = Mock(), Mock()
+        window = SimpleNamespace(hwnd=101, pid=456, executable='unity.exe')
+        native.valid.return_value = True
+        native.foreground.return_value = 101
+        menu.find.return_value = (101, 50012)
+        reveal_asset_folder(window, native, menu)
+        self.assertIn('Show in Explorer', menu.find.call_args.args[1])
+        menu.invoke.assert_called_once_with(101, 50012)
+        menu.invoke.reset_mock()
+        native.foreground.side_effect = [101, 202]
+        with self.assertRaises(ValueError):
+            reveal_asset_folder(window, native, menu)
+        menu.invoke.assert_not_called()
 
 
 if __name__ == '__main__':

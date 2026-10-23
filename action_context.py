@@ -165,6 +165,31 @@ class WindowsInput:
     def clipboard_owner_pid(self):
         return self.pid(self.user.GetClipboardOwner())
 
+    def _process_image(self, pid):
+        handle = self.kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ''
+        try:
+            buffer, size = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
+            if self.kernel.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+                return os.path.normcase(buffer.value)
+            return ''
+        finally:
+            self.kernel.CloseHandle(handle)
+
+    def clipboard_belongs_to(self, window):
+        owner = self.clipboard_owner_pid()
+        if owner == window.pid:
+            return True
+        if window.executable not in ('feishu.exe', 'lark.exe') or not owner:
+            return False
+        # 不能仅凭同名放行：必须同安装路径、同一应用实例的父子/兄弟进程。
+        source_image = self._process_image(window.pid)
+        if not source_image or source_image != self._process_image(owner):
+            return False
+        from process_family import process_snapshot, same_app_family
+        return same_app_family(window.pid, owner, window.executable, process_snapshot())
+
     def selected_files(self, window, cancel):
         """后台读取来源 Explorer 的选区，不依赖文件复制的剪贴板格式。"""
         if window.executable != "explorer.exe" or not self.valid(window):
@@ -223,16 +248,19 @@ class SelectionCapture(QObject):
 
     def start(self, window, kind):
         self.cancel()
-        if window.executable in self.TERMINALS:
+        if window.executable in self.TERMINALS and kind != 'selection_optional_text':
             self.failed.emit("终端中请先复制内容，再使用剪贴板动作")
             return
         if not self.native.restore(window):
             self.failed.emit("无法恢复原窗口，未读取选区；请重新唤出面板")
             return
+        if window.executable in self.TERMINALS:
+            self.ready.emit(ActionContext(window, source='selection'))
+            return  # 搜索允许没有选区；终端不发送 Ctrl+C，以免中断命令。
         self.window, self.kind = window, kind
         self.active, self.sent = True, False
         self.deadline = time.monotonic() + 1.2
-        if kind == "selection_files" and hasattr(self.native, "selected_files"):
+        if kind in ("selection_files", "selection_optional_files") and hasattr(self.native, "selected_files"):
             if self.file_task is None:
                 self.file_task = LatestTask(self, "LumiFileSelection")
                 self.file_task.succeeded.connect(self._files_ready)
@@ -253,7 +281,11 @@ class SelectionCapture(QObject):
             self.timer.start()
             self._poll()
         elif not files:
-            self._fail("未选中文件，请在资源管理器中选择文件后重试")
+            if self.kind == 'selection_optional_files':
+                self.active = False
+                self.ready.emit(ActionContext(self.window, source='selection'))
+            else:
+                self._fail("未选中文件，请在资源管理器中选择文件后重试")
         else:
             self.active = False
             self.ready.emit(ActionContext(self.window, files=tuple(files), source="selection"))
@@ -288,14 +320,46 @@ class SelectionCapture(QObject):
                 self._fail(str(exc))
                 return
             self.sent = True
-            self.deadline = time.monotonic() + .8
+            optional_fast = self.kind == 'selection_optional_text' and self.window.executable not in ('feishu.exe', 'lark.exe')
+            self.deadline = time.monotonic() + (.3 if optional_fast else .8)
         sequence = self.native.clipboard_sequence()
         if sequence != self.sequence:
-            if self.native.clipboard_owner_pid() != self.window.pid:
+            belongs = (self.native.clipboard_belongs_to(self.window) if hasattr(self.native, 'clipboard_belongs_to')
+                       else self.native.clipboard_owner_pid() == self.window.pid)
+            # Unity 的原生 Copy Path 会使用无所有者剪贴板，GetClipboardOwner 为 NULL。
+            # 只在本次明确调用该命令、来源窗口仍是前台且序列已更新时，校验资源路径后接收。
+            unity_ownerless = (not belongs and self.kind == 'selection_unity_paths'
+                               and self.window.executable == 'unity.exe'
+                               and self.native.clipboard_owner_pid() == 0)
+            if unity_ownerless:
+                from unity_actions import valid_asset_paths
+                mime = QApplication.clipboard().mimeData()
+                try:
+                    if mime is None or not mime.hasText() or mime.hasUrls():
+                        raise ValueError('没有资源路径文本')
+                    text = '\n'.join(valid_asset_paths(mime.text()))
+                except ValueError:
+                    if time.monotonic() < self.deadline:
+                        return  # 等待可能的延迟文本；不读取旧内容、不覆盖外部更新。
+                    self._fail('未取得 Unity 资源路径，请在 Project 窗口选择资源后重试')
+                    return
+                if self.native.clipboard_sequence() != sequence:
+                    return  # 文本读取期间又被更新，下一帧重新判断来源。
+                belongs = True
+            if not belongs:
                 self._fail("剪贴板被其他程序更新，已停止读取")
                 return
-            result = clipboard_context(self.window, files_only=self.kind == "selection_files")
-            if self.kind == "selection_files" and not result.files and time.monotonic() < self.deadline:
+            if unity_ownerless:
+                result = ActionContext(self.window, text=text)
+            elif self.kind == 'selection_optional_text':
+                mime = QApplication.clipboard().mimeData()
+                text = mime.text() if mime and mime.hasText() and not mime.hasUrls() else ''
+                if not text and mime and not mime.hasUrls() and time.monotonic() < self.deadline:
+                    return  # 飞书可能先发布剪贴板格式，再由辅助进程补上选中文字。
+                result = ActionContext(self.window, text=text)
+            else:
+                result = clipboard_context(self.window, files_only=self.kind in ("selection_files", "selection_optional_files"))
+            if self.kind in ("selection_files", "selection_optional_files") and not result.files and time.monotonic() < self.deadline:
                 return  # Explorer 延迟发布文件列表时，等待完整数据，不把第一帧空数据当成失败。
             result.source = "selection"
             self.active = False
@@ -311,7 +375,13 @@ class SelectionCapture(QObject):
             else:
                 self.ready.emit(result)
         elif time.monotonic() > self.deadline:
-            self._fail("未取得新的复制内容，请先选择内容或使用剪贴板动作")
+            if self.kind in ('selection_optional_text', 'selection_optional_files'):
+                self.timer.stop()
+                self.active = False
+                self.original = None
+                self.ready.emit(ActionContext(self.window, source='selection'))
+            else:
+                self._fail("未取得新的复制内容，请先选择内容或使用剪贴板动作")
 
     def _fail(self, message):
         self.cancel()

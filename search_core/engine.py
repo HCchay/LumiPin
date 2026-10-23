@@ -918,7 +918,8 @@ class FileSearchEngine:
         self.db_path = db_path or (base_dir / "index.db")
         # 数据库位置在引擎生命周期内不变，避免每个文件的祖先检查都访问文件系统。
         database_names = {os.path.normcase(os.path.abspath(self.db_path)),
-                          os.path.normcase(str(self.db_path.resolve()))}
+                          os.path.normcase(str(self.db_path.resolve())),
+                          os.path.normcase(str(self.db_path.parent / "global.db"))}
         self._internal_paths = frozenset(name+suffix for name in database_names
                                         for suffix in ("", "-wal", "-shm", "-journal"))
         self._internal_directories = frozenset(os.path.dirname(name) for name in database_names)
@@ -1569,6 +1570,7 @@ class FileSearchEngine:
         limit: int = 30,
         opened_folders: Optional[List[Tuple[str, str]]] = None,
         folders_only: bool = False,
+        extra_entries: Optional[List[IndexEntry]] = None,
     ) -> List[SearchResultItem]:
         r"""
         综合检索入口
@@ -1614,6 +1616,11 @@ class FileSearchEngine:
             usage_snapshot = PathLookup(self._use_counts)
             pinned_snapshot = PathLookup(self._pinned_paths)
             excluded_snapshot = PathIdentitySet(self._excluded_paths)
+
+        if extra_entries:
+            known = {os.path.normcase(entry.path) for entry in entries_snapshot}
+            entries_snapshot.extend(entry for entry in extra_entries
+                                    if os.path.normcase(entry.path) not in known)
 
         # 1. 若存在当前打开的资源管理器路径，优先匹配 Quick Switch 候选
         if opened_folders and not parsed.files_only and not parsed.apps_only and not parsed.include_exts:
@@ -1789,8 +1796,12 @@ class FileSearchEngine:
                         elif tok_sc <= 0 and tok.lower() not in full_target:
                             all_matched = False
                             break
-                    if not all_matched or best_name_score <= 0:
+                    if not all_matched:
                         continue
+                    # 多个关键词可能全部位于所属目录，例如 Event168/背景.png。
+                    # 目录关联结果保留，但优先级低于文件名直接命中。
+                    if best_name_score <= 0:
+                        best_name_score = 85.0
                     base_match_score = best_name_score + 14.0 * (len(parsed.keywords) - 1)
                     matched_indices = best_indices
             elif not parsed.exact_phrases:
