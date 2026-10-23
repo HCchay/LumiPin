@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import logging
 import os
 import subprocess
 import threading
@@ -17,6 +18,22 @@ import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
+
+
+_folder_follow_trace_states: Dict[int, Tuple[str, str]] = {}
+
+
+def _trace_folder_follow(hwnd: int, event: str, target: str = "") -> None:
+    """临时诊断只记录状态变化；默认关闭，不随后台轮询重复写日志。"""
+    if os.environ.get("LUMIPIN_TRACE_FOLDER_FOLLOW") != "1":
+        return
+    state = (event, target)
+    if _folder_follow_trace_states.get(hwnd) == state:
+        return
+    _folder_follow_trace_states[hwnd] = state
+    if len(_folder_follow_trace_states) > 64:
+        _folder_follow_trace_states.pop(next(iter(_folder_follow_trace_states)))
+    logging.warning("LumiPin folder follow hwnd=%s event=%s target=%s", hwnd, event, target)
 
 
 # ============================================================================
@@ -147,6 +164,8 @@ user32.SendMessageTimeoutW.argtypes = [
 ]
 user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
 SMTO_ABORTIFHUNG = 0x0002
+user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+user32.GetClientRect.restype = wintypes.BOOL
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
@@ -794,6 +813,19 @@ class FileAppPluginHost:
         return found_addr[0] if found_addr else ""
 
     @classmethod
+    def is_legacy_folder_dialog(cls, dialog_hwnd: int) -> bool:
+        found = [False]
+
+        def check(child: int, _: int) -> bool:
+            if cls.get_window_class(child) == "SHBrowseForFolder ShellNameSpace Control":
+                found[0] = True
+                return False
+            return True
+
+        user32.EnumChildWindows(wintypes.HWND(dialog_hwnd), WNDENUMPROC(check), 0)
+        return found[0]
+
+    @classmethod
     def is_dialog_ready(cls, dialog_hwnd: int) -> bool:
         """
         判断对话框是否已完成自身的初始导航（可安全跳转）：
@@ -808,17 +840,7 @@ class FileAppPluginHost:
             return False
         if cls.get_dialog_current_folder(dialog_hwnd):
             return True
-        legacy = [False]
-
-        def _enum_c(ch: int, _: int) -> bool:
-            if cls.get_window_class(ch) == "SHBrowseForFolder ShellNameSpace Control":
-                legacy[0] = True
-                return False
-            return True
-
-        cb = WNDENUMPROC(_enum_c)
-        user32.EnumChildWindows(wintypes.HWND(dialog_hwnd), cb, 0)
-        return legacy[0]
+        return cls.is_legacy_folder_dialog(dialog_hwnd)
 
     @staticmethod
     def get_shell_display_name(path: str) -> str:
@@ -857,6 +879,155 @@ class FileAppPluginHost:
         return False
 
     @classmethod
+    def _address_edit_matches(cls, edit_hwnd: int, target_dir: str) -> bool:
+        """有界读取地址输入框，避免宿主挂起或路径已被用户改写时继续操作。"""
+        if not user32.IsWindow(wintypes.HWND(edit_hwnd)) or not user32.IsWindowVisible(wintypes.HWND(edit_hwnd)):
+            return False
+        buf = ctypes.create_unicode_buffer(len(target_dir) + 2)
+        copied = ctypes.c_size_t()
+        if not user32.SendMessageTimeoutW(
+            wintypes.HWND(edit_hwnd), WM_GETTEXT, len(buf), ctypes.addressof(buf),
+            SMTO_ABORTIFHUNG, 500, ctypes.byref(copied),
+        ):
+            return False
+        return bool(buf.value) and os.path.normcase(os.path.normpath(buf.value)) == os.path.normcase(os.path.normpath(target_dir))
+
+    @staticmethod
+    def _accessible_dispatch(control_hwnd: int):
+        """取得本进程中的辅助功能 COM 代理；由 pywin32 管理 VARIANT 与引用。"""
+        import pythoncom
+
+        accessibility = ctypes.OleDLL("oleacc")
+        accessibility.AccessibleObjectFromWindow.argtypes = [
+            wintypes.HWND, wintypes.DWORD, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        accessibility.AccessibleObjectFromWindow.restype = ctypes.c_long
+        pointer = ctypes.c_void_p()
+        hr = accessibility.AccessibleObjectFromWindow(
+            wintypes.HWND(control_hwnd), 0xFFFFFFFC, ctypes.byref(IID_IDispatch), ctypes.byref(pointer),
+        )  # OBJID_CLIENT
+        if hr < 0 or not pointer.value:
+            return None
+        try:
+            # ObjectFromAddress 内部 QueryInterface，会为返回的 Python 对象单独增加引用。
+            return pythoncom.ObjectFromAddress(pointer.value, pythoncom.IID_IDispatch)
+        finally:
+            _com_release(pointer.value)
+
+    @classmethod
+    def _invoke_address_go(cls, toolbar_hwnd: int, validate: Callable[[], bool]) -> bool:
+        """只调用地址区段里明确命名的“转到”按钮，绝不调用对话框默认确认。"""
+        import pythoncom
+
+        pythoncom.CoInitialize()
+        dispatch = None
+        try:
+            dispatch = cls._accessible_dispatch(toolbar_hwnd)
+            if dispatch is None:
+                _trace_folder_follow(toolbar_hwnd, "accessibility-unavailable")
+                return False
+
+            def prop(name: str, *args):
+                return dispatch.Invoke(dispatch.GetIDsOfNames(name), 0, DISPATCH_PROPERTYGET, True, *args)
+
+            observed = {}
+
+            def is_go(child: int) -> bool:
+                name = str(prop("accName", child) or "").strip().lower()
+                role = prop("accRole", child)
+                state = prop("accState", child)
+                observed[child] = (name, role, state)
+                return (
+                    name.startswith(("转到", "go to ")) and role == 43
+                    and isinstance(state, int) and not (state & (0x1 | 0x8000 | 0x10000))
+                )
+
+            count = prop("accChildCount")
+            if not isinstance(count, int) or not 0 < count <= 32:
+                return False
+            for child in range(1, count + 1):
+                if is_go(child) and validate() and is_go(child):
+                    dispatch.Invoke(dispatch.GetIDsOfNames("accDoDefaultAction"), 0, DISPATCH_METHOD, False, child)
+                    return True
+            _trace_folder_follow(toolbar_hwnd, "address-button-state", repr(observed))
+            return False
+        except Exception as exc:
+            _trace_folder_follow(toolbar_hwnd, "accessibility-error", str(exc))
+            return False
+        finally:
+            dispatch = None
+            pythoncom.CoUninitialize()
+
+    @classmethod
+    def navigate_dialog_via_address_bar(cls, dialog_hwnd: int, target_dir: str) -> bool:
+        """
+        通过顶部地址栏与其“转到”按钮跳转目录。
+        「选择文件夹」对话框（如 Photoshop 的 Folder.selectDialog）收到「文件夹:」框路径 + 确定时
+        会直接把该路径当作选择结果并关闭，因此这类对话框只能走地址栏。
+        不发送回车、WM_CHAR 或对话框 IDOK；控件未准备好时保留待跟随目录。
+        """
+        breadcrumb = [0]
+        address_edit = [0]
+        address_toolbar = [0]
+
+        def _enum_child(child_hwnd: int, _: int) -> bool:
+            c_cls = cls.get_window_class(child_hwnd)
+            if c_cls == "ToolbarWindow32":
+                parent = user32.GetParent(wintypes.HWND(child_hwnd))
+                if user32.GetDlgCtrlID(wintypes.HWND(child_hwnd)) == 1001 and cls.get_window_class(parent) == "Breadcrumb Parent":
+                    breadcrumb[0] = child_hwnd
+                elif cls.get_window_class(parent) == "msctls_progress32" and cls.get_window_class(
+                    user32.GetParent(wintypes.HWND(parent))
+                ) == "Address Band Root":
+                    address_toolbar[0] = child_hwnd
+            elif c_cls == "Edit" and user32.GetDlgCtrlID(wintypes.HWND(child_hwnd)) == 41477 and not address_edit[0]:
+                combo = user32.GetParent(wintypes.HWND(child_hwnd))
+                if cls.get_window_class(combo) == "ComboBox" and cls.get_window_class(
+                    user32.GetParent(wintypes.HWND(combo))
+                ) == "ComboBoxEx32":
+                    address_edit[0] = child_hwnd
+            return True
+
+        cb = WNDENUMPROC(_enum_child)
+        user32.EnumChildWindows(wintypes.HWND(dialog_hwnd), cb, 0)
+        if not breadcrumb[0] or not address_edit[0] or not address_toolbar[0]:
+            _trace_folder_follow(dialog_hwnd, "address-controls-unavailable", target_dir)
+            return False
+
+        edit = wintypes.HWND(address_edit[0])
+        if not user32.IsWindowVisible(edit):
+            # 点击面包屑最右侧空白处，让地址栏切换为可编辑输入框（不抢占系统前台焦点）。
+            rc = RECT()
+            user32.GetClientRect(wintypes.HWND(breadcrumb[0]), ctypes.byref(rc))
+            x = max(1, rc.right - 4)
+            y = max(1, (rc.bottom - rc.top) // 2)
+            lparam = (y << 16) | (x & 0xFFFF)
+            user32.PostMessageW(wintypes.HWND(breadcrumb[0]), 0x0201, 1, lparam)  # WM_LBUTTONDOWN
+            user32.PostMessageW(wintypes.HWND(breadcrumb[0]), 0x0202, 0, lparam)  # WM_LBUTTONUP
+            for _ in range(5):
+                time.sleep(0.03)
+                if user32.IsWindowVisible(edit):
+                    break
+        if not user32.IsWindowVisible(edit):
+            _trace_folder_follow(dialog_hwnd, "address-edit-still-hidden", target_dir)
+            return False
+
+        path_buf = ctypes.create_unicode_buffer(target_dir)
+        handled = ctypes.c_size_t()
+        if not user32.SendMessageTimeoutW(
+            edit, WM_SETTEXT, 0, ctypes.addressof(path_buf), SMTO_ABORTIFHUNG, 500, ctypes.byref(handled),
+        ) or not handled.value:
+            _trace_folder_follow(dialog_hwnd, "address-text-not-accepted", target_dir)
+            return False
+
+        def still_current() -> bool:
+            return bool(user32.IsWindow(wintypes.HWND(dialog_hwnd))) and cls._address_edit_matches(address_edit[0], target_dir)
+
+        started = cls._invoke_address_go(address_toolbar[0], still_current)
+        _trace_folder_follow(dialog_hwnd, "address-go-invoked" if started else "address-go-unavailable", target_dir)
+        return started
+
+    @classmethod
     def jump_file_dialog_to_path(cls, dialog_hwnd: int, target_path: str) -> bool:
         """
         【File Dialog 文件夹自动跟随 / Quick Switch】:
@@ -882,30 +1053,32 @@ class FileAppPluginHost:
 
         # 检查是否为传统 SHBrowseForFolder 树形选择文件夹对话框
         has_legacy_browse = [False]
+        has_folder_edit = [False]
         edit_candidates: List[Tuple[int, int]] = []  # (priority, child_hwnd)
 
         def _enum_child(child_hwnd: int, _: int) -> bool:
             c_cls = cls.get_window_class(child_hwnd)
             if c_cls == "SHBrowseForFolder ShellNameSpace Control":
                 has_legacy_browse[0] = True
-            elif c_cls == "Edit" and user32.IsWindowVisible(wintypes.HWND(child_hwnd)):
+            elif c_cls == "Button" and user32.GetDlgCtrlID(wintypes.HWND(child_hwnd)) == 1:
+                # 某些宿主复用文件名控件 ID；“选择文件夹”默认按钮仍必须禁止 IDOK 导航。
+                label = cls.get_window_title(child_hwnd).replace("&", "").strip().lower()
+                if label in ("选择文件夹", "选择文件夹(s)", "select folder", "select a folder"):
+                    has_folder_edit[0] = True
+            elif c_cls == "Edit":
                 ctrl_id = user32.GetDlgCtrlID(wintypes.HWND(child_hwnd))
-                parent = user32.GetParent(wintypes.HWND(child_hwnd))
-                p_cls = cls.get_window_class(parent)
-                # 优先级 0: 标准文件名/文件夹名输入框 (ID 1148 为文件名框，ID 1152 为“选择文件夹”对话框的底部“文件夹:”框)
-                if ctrl_id in (1148, 1152):
+                # 导航后底部控件可能隐藏；窗口类型不能随可见状态改变。
+                if ctrl_id == 1152:
+                    has_folder_edit[0] = True
+                elif ctrl_id == 1148 and user32.IsWindowVisible(wintypes.HWND(child_hwnd)):
                     edit_candidates.append((0, child_hwnd))
-                elif p_cls in ("ComboBox", "ComboBoxEx32"):
-                    edit_candidates.append((1, child_hwnd))
-                else:
-                    edit_candidates.append((2, child_hwnd))
             return True
 
         cb = WNDENUMPROC(_enum_child)
         user32.EnumChildWindows(wintypes.HWND(dialog_hwnd), cb, 0)
 
         # 情况 A: 传统 SHBrowseForFolder 弹窗
-        if has_legacy_browse[0] and not edit_candidates:
+        if has_legacy_browse[0]:
             path_buf = ctypes.create_unicode_buffer(target_dir)
             user32.SendMessageW(
                 wintypes.HWND(dialog_hwnd),
@@ -915,13 +1088,14 @@ class FileAppPluginHost:
             )
             return True
 
+        if has_folder_edit[0]:
+            # 不同宿主对「文件夹:」框 + 确定 的处理不一致（Photoshop 会直接确认关闭），只走地址栏。
+            return cls.navigate_dialog_via_address_bar(dialog_hwnd, target_dir)
+
+        # 仅已识别的文件名框可使用文件对话框导航；地址栏或未知 Edit 绝不进入 IDOK 分支。
         if not edit_candidates:
             return False
-
-        edit_candidates.sort(key=lambda x: x[0])
         filename_edit = edit_candidates[0][1]
-        # 「选择文件夹」对话框：底部只有「文件夹:」框（ID 1152），没有文件名框（ID 1148）。
-        is_pick_folder = user32.GetDlgCtrlID(wintypes.HWND(filename_edit)) == 1152
 
         # 读取原有输入框文本以便跳转目录后恢复（防止覆盖另存为对话框里的默认文件名）
         orig_len = user32.SendMessageW(
@@ -962,9 +1136,6 @@ class FileAppPluginHost:
         if not delivered:
             # 宿主忙或卡住：IDOK 仍可能稍后处理，此时绝不改动输入框，交给下一轮重试校验。
             return False
-        if is_pick_folder:
-            # 选择文件夹框导航后会自己把「文件夹:」框刷新成新目录名，不需要也不应该写回旧文本。
-            return True
 
         # IDOK 已处理完毕，再恢复原文件名（或当用户直接选了具体文件时填入该文件名）
         def _restore_text() -> None:
@@ -1027,6 +1198,8 @@ class FileDialogAutoSwitchMonitor:
         self._switched_dialog_hwnds: Dict[int, str] = {}
         # 记录 (dlg_hwnd, target_folder_lower) 的重试次数，避免宿主软件初始目录慢加载覆盖首次跳转
         self._switch_attempts: Dict[Tuple[int, str], int] = {}
+        self._switch_retry_after: Dict[Tuple[int, str], float] = {}
+        self._requested_dialog_folders: Dict[int, str] = {}
         self._active_dialog_hwnd: int = 0
         self._last_fg_was_explorer: bool = False
 
@@ -1041,6 +1214,34 @@ class FileDialogAutoSwitchMonitor:
 
     def stop(self) -> None:
         self._running = False
+
+    def _try_switch_dialog(self, dlg_hwnd: int, target_folder: str) -> None:
+        """失败保持待跟随状态；只在地址匹配后记录成功，重试有间隔。"""
+        attempt_key = (dlg_hwnd, target_folder.lower())
+        now = time.monotonic()
+        if now < self._switch_retry_after.get(attempt_key, 0):
+            return
+        self._switch_retry_after[attempt_key] = now + 0.75
+        started = FileAppPluginHost.jump_file_dialog_to_path(dlg_hwnd, target_folder)
+        if not started:
+            return
+        attempts = self._switch_attempts.get(attempt_key, 0) + 1
+        self._switch_attempts[attempt_key] = attempts
+        time.sleep(0.16)
+        if not user32.IsWindow(wintypes.HWND(dlg_hwnd)):
+            return
+        after_dir = FileAppPluginHost.get_dialog_current_folder(dlg_hwnd)
+        if FileAppPluginHost.dialog_folder_matches(after_dir, target_folder) or (
+            not after_dir and FileAppPluginHost.is_legacy_folder_dialog(dlg_hwnd)
+        ):
+            self._switched_dialog_hwnds[dlg_hwnd] = target_folder
+            self._switch_attempts.pop(attempt_key, None)
+            self._switch_retry_after.pop(attempt_key, None)
+            _trace_folder_follow(dlg_hwnd, "navigation-verified", target_folder)
+        elif attempts >= 6:
+            # 暂停后可重试，不能将“重试用尽”当成“已到达目录”。
+            self._switch_attempts[attempt_key] = 0
+            self._switch_retry_after[attempt_key] = time.monotonic() + 3.0
 
     def _poll_loop(self) -> None:
         ShellInterop.attach_to_default_desktop()
@@ -1100,6 +1301,13 @@ class FileDialogAutoSwitchMonitor:
                             )
                         )
                         target_folder = opened_folders[0][1] if opened_folders else ""
+                        requested = target_folder.lower()
+                        if self._requested_dialog_folders.get(dlg_hwnd) != requested:
+                            self._requested_dialog_folders[dlg_hwnd] = requested
+                            self._switched_dialog_hwnds.pop(dlg_hwnd, None)
+                            # A→B→A 仍须重新核对地址，不能沿用之前 A 的成功记录。
+                            self._switch_attempts.pop((dlg_hwnd, requested), None)
+                            self._switch_retry_after.pop((dlg_hwnd, requested), None)
 
                         # 若用户在对话框打开期间刚去点击过 Explorer 窗口，现在切回对话框，允许重新同步
                         if self._last_fg_was_explorer and fg_hwnd == dlg_hwnd:
@@ -1109,6 +1317,7 @@ class FileDialogAutoSwitchMonitor:
                                 self._switch_attempts.pop(
                                     (dlg_hwnd, target_folder.lower()), None
                                 )
+                                self._switch_retry_after.pop((dlg_hwnd, target_folder.lower()), None)
 
                         prev_switched_folder = self._switched_dialog_hwnds.get(dlg_hwnd)
                         is_new_dialog = dlg_hwnd not in self._switched_dialog_hwnds
@@ -1129,36 +1338,9 @@ class FileDialogAutoSwitchMonitor:
                                 cur_dlg_dir, target_folder
                             ):
                                 self._switched_dialog_hwnds[dlg_hwnd] = target_folder
+                                _trace_folder_follow(dlg_hwnd, "already-at-target", target_folder)
                             elif self.auto_switch_on_open and target_folder:
-                                attempt_key = (dlg_hwnd, target_folder.lower())
-                                attempts = self._switch_attempts.get(attempt_key, 0)
-                                if attempts < 6:
-                                    self._switch_attempts[attempt_key] = attempts + 1
-                                    FileAppPluginHost.jump_file_dialog_to_path(
-                                        dlg_hwnd, target_folder
-                                    )
-                                    # 等待 160ms 校验地址栏是否已真正切过去
-                                    time.sleep(0.16)
-                                    after_dir = (
-                                        FileAppPluginHost.get_dialog_current_folder(
-                                            dlg_hwnd
-                                        )
-                                    )
-                                    # 读不到地址栏时，只有对话框仍然存在才算跳转完成；
-                                    # 跳转只切换目录，从不替用户点「确定」。
-                                    if (
-                                        FileAppPluginHost.dialog_folder_matches(
-                                            after_dir, target_folder
-                                        )
-                                        or (not after_dir and user32.IsWindow(wintypes.HWND(dlg_hwnd)))
-                                    ):
-                                        self._switched_dialog_hwnds[dlg_hwnd] = (
-                                            target_folder
-                                        )
-                                else:
-                                    self._switched_dialog_hwnds[dlg_hwnd] = (
-                                        target_folder
-                                    )
+                                self._try_switch_dialog(dlg_hwnd, target_folder)
                             else:
                                 self._switched_dialog_hwnds[dlg_hwnd] = target_folder
 
@@ -1191,6 +1373,13 @@ class FileDialogAutoSwitchMonitor:
                 for old_hwnd in list(self._switched_dialog_hwnds.keys()):
                     if not user32.IsWindow(wintypes.HWND(old_hwnd)):
                         self._switched_dialog_hwnds.pop(old_hwnd, None)
+                for old_hwnd in list(self._requested_dialog_folders):
+                    if not user32.IsWindow(wintypes.HWND(old_hwnd)):
+                        self._requested_dialog_folders.pop(old_hwnd, None)
+                for attempt_key in list(self._switch_retry_after):
+                    if not user32.IsWindow(wintypes.HWND(attempt_key[0])):
+                        self._switch_retry_after.pop(attempt_key, None)
+                        self._switch_attempts.pop(attempt_key, None)
 
             except Exception:
                 pass
