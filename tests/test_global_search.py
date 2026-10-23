@@ -93,6 +93,24 @@ class GlobalSearchTests(unittest.TestCase):
             self.assertFalse(db.execute("SELECT 1 FROM files WHERE path LIKE ?", (str(folder)+"%",)).fetchone())
         self.assertFalse(reopened.candidates("Document"))
 
+    def test_removing_one_root_keeps_other_root_entries(self):
+        second = self.base / "removable"
+        second.mkdir()
+        (self.root / "KeepMe.png").touch()
+        (second / "DropMe.png").touch()
+        both = GlobalFileIndex(self.db_path, [self.root, second])
+        self.drain(both)
+        self.assertTrue(both.candidates("KeepMe"))
+        self.assertTrue(both.candidates("DropMe"))
+        # 模拟移动硬盘拔出：根目录集合减少，但排除规则不变。
+        only_first = GlobalFileIndex(self.db_path, [self.root])
+        with closing(only_first._connect()) as db:
+            only_first._prepare(db)
+            paths = {row[0] for row in db.execute("SELECT path FROM files")}
+        self.assertIn(str(self.root / "KeepMe.png"), paths)
+        self.assertNotIn(str(second / "DropMe.png"), paths)
+        self.assertEqual(only_first.count, len(paths))
+
     def test_metadata_notifications_do_not_rescan_existing_subtrees(self):
         folder = self.root / "Nested"
         folder.mkdir()

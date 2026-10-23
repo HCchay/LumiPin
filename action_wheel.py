@@ -25,7 +25,6 @@ class ActionWheel(QWidget):
         self.hovered = -1
         self.reveal = 1.0
         self.highlight = 1.0
-        self._text_cache = {}
         self._background = QPixmap()
         self._background_scaled = QPixmap()
         self._background_size = None
@@ -263,25 +262,11 @@ class ActionWheel(QWidget):
         event.accept()
 
     def _draw_text(self, painter, rect, flags, text, elide=False):
-        """文字栅格化只做一次；动画帧复用有界缓存，仍随扇区变换和裁剪。"""
-        font, color = painter.font(), painter.pen().color()
-        width, height = max(1, math.ceil(rect.width())), max(1, math.ceil(rect.height()))
-        key = (font.toString(), color.rgba(), width, height, int(flags), text, elide)
-        cached = self._text_cache.get(key)
-        if cached is None:
-            cached = QPixmap(width, height)
-            cached.fill(Qt.transparent)
-            ink = QPainter(cached)
-            ink.setFont(font)
-            ink.setPen(color)
-            if elide:
-                text = ink.fontMetrics().elidedText(text, Qt.ElideRight, width)
-            ink.drawText(QRectF(0, 0, width, height), flags, text)
-            ink.end()
-            if len(self._text_cache) >= 64:
-                self._text_cache.pop(next(iter(self._text_cache)))
-            self._text_cache[key] = cached
-        painter.drawPixmap(rect.topLeft(), cached)
+        """文字纯矢量直绘，随扇区变换和高分屏缩放保持清晰，不先栅格化为位图。"""
+        painter.setRenderHint(QPainter.TextAntialiasing)
+        if elide:
+            text = painter.fontMetrics().elidedText(text, Qt.ElideRight, max(1, math.ceil(rect.width())))
+        painter.drawText(rect, flags, text)
 
     def paintEvent(self, event):
         painter = QPainter(self)

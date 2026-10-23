@@ -6,6 +6,7 @@ from ctypes import wintypes
 from functools import lru_cache
 from contextlib import nullcontext
 import fnmatch
+import json
 import logging
 import os
 from pathlib import Path
@@ -247,16 +248,36 @@ class GlobalFileIndex:
             "SELECT 1 FROM pending_dirs LIMIT 1").fetchone()
         if resume:
             return
+        roots = [str(root) for root in self.custom_roots]
+        rules = repr(self.exclude_rules)
+        changed = previous.get("signature") != signature
+        # 排除规则不变、只是根目录增减（如移动硬盘插拔）时，只清理被移除的根，
+        # 保留其余磁盘的已有索引，避免每次插拔都从零重扫全盘。
+        incremental = False
+        old_roots = []
+        if changed and previous.get("rules") == rules and previous.get("roots"):
+            try:
+                old_roots = [str(path) for path in json.loads(previous["roots"])]
+                incremental = True
+            except (TypeError, ValueError):
+                incremental = False
         with db:
             db.execute("DELETE FROM pending_dirs")
             # 变更范围只清理索引，绝不修改源文件。
-            if previous.get("signature") != signature:
+            if changed and incremental:
+                current = {os.path.normcase(os.path.abspath(path)) for path in roots}
+                for old in old_roots:
+                    if os.path.normcase(os.path.abspath(old)) not in current:
+                        self._remove_tree(db, old)
+            elif changed:
                 db.execute("DELETE FROM files")
                 db.execute("DELETE FROM directory_state")
             db.execute("INSERT OR REPLACE INTO state VALUES('signature',?)", (signature,))
+            db.execute("INSERT OR REPLACE INTO state VALUES('roots',?)", (json.dumps(roots),))
+            db.execute("INSERT OR REPLACE INTO state VALUES('rules',?)", (rules,))
             db.executemany("INSERT OR IGNORE INTO pending_dirs VALUES(?,1)",
-                           [(str(root),) for root in self.custom_roots])
-        if previous.get("signature") != signature:
+                           [(root,) for root in roots])
+        if changed and not incremental:
             self.count = 0
 
     def _remove_tree(self, db, path):

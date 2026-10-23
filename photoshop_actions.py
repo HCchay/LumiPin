@@ -70,19 +70,9 @@ def _png_export_script(document_id, output):
 
 
 def _publish_png(temporary, destination):
-    """Windows rename 原子提交且拒绝覆盖；编号在提交时检查，避免竞争覆盖。"""
-    for number in range(1, 10001):
-        target = destination if number == 1 else destination.with_name(f'{destination.stem}-{number}.png')
-        try:
-            if os.name == 'nt':
-                os.rename(temporary, target)
-            else:
-                os.link(temporary, target)
-                temporary.unlink()
-            return target
-        except FileExistsError:
-            continue
-    raise ValueError('同名 PNG 过多，请换一个文件名或保存位置')
+    """用户已在 Photoshop 保存框中确认文件名（含覆盖提示），这里按所选路径原子替换写入。"""
+    os.replace(temporary, destination)
+    return destination
 
 
 def _export_png(app, window, native, cancel):

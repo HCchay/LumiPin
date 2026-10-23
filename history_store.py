@@ -76,8 +76,17 @@ class HistoryStore:
             finally:
                 with suppress(OSError):
                     temporary.unlink()
-            self.cleanup(max_count)
+            # 旧记录清理要遍历并删除多个文件，放到后台线程，避免截图保存时卡住界面。
+            self._cleanup_thread = threading.Thread(target=self.cleanup, args=(max_count,),
+                                                    daemon=True, name="LumiHistoryCleanup")
+            self._cleanup_thread.start()
             return str(path)
+
+    def wait_cleanup(self, timeout=5):
+        """等待最近一次后台清理结束（测试与退出前使用）。"""
+        thread = getattr(self, "_cleanup_thread", None)
+        if thread is not None:
+            thread.join(timeout)
 
     def ensure_image(self, image, preferred_path="", max_count=25):
         """同一像素快照复用历史，标注或翻译替换后的图像另存记录。"""

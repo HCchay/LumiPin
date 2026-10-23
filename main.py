@@ -133,7 +133,7 @@ from search_ui import SearchSettingsPage
 from search_hub import SearchHub
 from action_hub import ActionHub
 from action_settings import ActionSettingsPage
-from pro_features import RecorderVectorButton, RecorderVectorComboBox, VectorCardFrame
+from pro_features import RecorderVectorButton, RecorderVectorComboBox, VectorCardFrame, VectorLineEdit
 from ui_theme import (
     FS,
     S,
@@ -417,85 +417,6 @@ class MacVectorMenu(QMenu):
                 p.drawText(sc_rc, Qt.AlignCenter, shortcut_txt)
 
         p.end()
-
-
-class VectorLineEdit(QLineEdit):
-    """纯矢量绘制的自适应深浅色圆角输入框（消除 QSS border-radius 造成的锯齿与双层混色）"""
-
-    def __init__(self, text: str = "", parent: Optional[QWidget] = None, mono: bool = False):
-        super().__init__(text, parent)
-        self._mono = mono
-        self._hovered = False
-        self._last_dark: Optional[bool] = None
-        self.setAttribute(Qt.WA_Hover, True)
-        self.setMinimumHeight(S(30))
-        self._sync_text_qss(is_dark_mode())
-
-    def _sync_text_qss(self, dark: bool) -> None:
-        if self._last_dark is dark:
-            return
-        self._last_dark = dark
-        font_fam = Theme.FONT_MONO if self._mono else Theme.FONT_UI
-        font_wt = "bold" if self._mono else "normal"
-        fg_hex = "#F5F5F7" if dark else "#1D1D1F"
-        self.setStyleSheet(
-            f"""
-            QLineEdit {{
-                background: transparent;
-                border: none;
-                padding: 0 {S(10)}px;
-                color: {fg_hex};
-                selection-background-color: #0A84FF;
-                selection-color: #FFFFFF;
-                font-family: "{font_fam}";
-                font-size: {FS(12)}px;
-                font-weight: {font_wt};
-            }}
-            """
-        )
-
-    def enterEvent(self, event) -> None:
-        self._hovered = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:
-        self._hovered = False
-        self.update()
-        super().leaveEvent(event)
-
-    def paintEvent(self, event) -> None:
-        dark = is_dark_mode()
-        self._sync_text_qss(dark)
-
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        rc = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        r = min(SF(7.0), rc.width() * 0.5, rc.height() * 0.5)
-        focused = self.hasFocus()
-
-        if dark:
-            bg_col = QColor("#141416") if focused else (QColor("#202022") if self._hovered else QColor("#1C1C1E"))
-            border_col = QColor("#0A84FF") if focused else (QColor("#545458") if self._hovered else QColor("#38383A"))
-        else:
-            bg_col = QColor("#FFFFFF") if focused else (QColor("#F2F2F7") if self._hovered else QColor("#F5F5F7"))
-            border_col = QColor("#007AFF") if focused else (QColor("#AEAEB2") if self._hovered else QColor("#D1D1D6"))
-
-        fill_path = QPainterPath()
-        fill_path.addRoundedRect(rc, r, r)
-        p.fillPath(fill_path, bg_col)
-
-        ring_path = QPainterPath()
-        ring_path.setFillRule(Qt.OddEvenFill)
-        ring_path.addRoundedRect(rc, r, r)
-        bw = 1.4 if focused else 1.0
-        inner_rc = rc.adjusted(bw, bw, -bw, -bw)
-        if inner_rc.width() > 2.0 and inner_rc.height() > 2.0:
-            ring_path.addRoundedRect(inner_rc, max(0.5, r - bw), max(0.5, r - bw))
-        p.fillPath(ring_path, border_col)
-        p.end()
-
-        super().paintEvent(event)
 
 
 class VectorRowDivider(QWidget):

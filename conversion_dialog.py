@@ -7,7 +7,8 @@ from PyQt5.QtWidgets import (QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QWid
                              QSpinBox, QCheckBox, QLineEdit, QFileDialog, QComboBox,
                              QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QProgressBar,
                              QScrollArea, QFrame, QLayout)
-from pro_features import ProHudDialog, RecorderVectorButton
+from pro_features import (ProHudDialog, RecorderVectorButton, RecorderVectorComboBox,
+                          VectorLineEdit, VectorProgressBar, VectorSpinBox)
 from ui_theme import S, FS, is_dark_mode
 from video_gif import GifOptions, select_videos, resolve_ffmpeg, convert_batch
 from conversion_jobs import ConversionJob
@@ -57,7 +58,7 @@ class ConversionDialog(ProHudDialog):
         grid.setSpacing(S(8))
 
         def spin(key, default, low, high):
-            widget = QSpinBox(self)
+            widget = VectorSpinBox(self)
             widget.setRange(low, high)
             try:
                 widget.setValue(int(saved.get(key, default)))
@@ -67,22 +68,23 @@ class ConversionDialog(ProHudDialog):
 
         if kind == 'gif':
             self.fps = spin('fps', 30, 1, 60)
-            self.width = spin('max_width', 720, 0, 10000)
-            self.width.setSpecialValueText('原宽')
+            # 不能命名为 self.width，否则会覆盖 QWidget.width()。
+            self.max_width = spin('max_width', 720, 0, 10000)
+            self.max_width.setSpecialValueText('原宽')
             grid.addWidget(QLabel('帧率'), 0, 0)
             grid.addWidget(self.fps, 0, 1)
             grid.addWidget(QLabel('最大宽度'), 0, 2)
-            grid.addWidget(self.width, 0, 3)
+            grid.addWidget(self.max_width, 0, 3)
             self.overwrite = QCheckBox('覆盖同名 GIF（关闭时自动编号）', self)
             self.overwrite.setChecked(bool(saved.get('overwrite', False)))
             grid.addWidget(self.overwrite, 1, 0, 1, 4)
             hint = '输出在原视频旁 · 只缩小不放大'
         else:
-            self.page = QComboBox(self)
+            self.page = RecorderVectorComboBox(self)
             for number in (512, 1024, 2048):
                 self.page.addItem(str(number), number)
             self.page.setCurrentIndex(max(0, self.page.findData(saved.get('max_page', 1024))))
-            self.packing = QComboBox(self)
+            self.packing = RecorderVectorComboBox(self)
             for text, data in (('多边形', 'polygons'), ('矩形', 'rectangles')):
                 self.packing.addItem(text, data)
             self.packing.setCurrentIndex(max(0, self.packing.findData(saved.get('packing', 'polygons'))))
@@ -95,7 +97,7 @@ class ConversionDialog(ProHudDialog):
         self.timeout.setSuffix(' 秒')
         grid.addWidget(QLabel('每文件超时' if kind == 'gif' else '单工程超时'), 2, 0)
         grid.addWidget(self.timeout, 2, 1, 1, 3)
-        self.executable = QLineEdit(str(saved.get('executable', '') or ''), self)
+        self.executable = VectorLineEdit(str(saved.get('executable', '') or ''), self)
         self.executable.setPlaceholderText('自动查找本机 FFmpeg' if kind == 'gif' else '自动查找本机 Spine 3.8')
         self.browse = RecorderVectorButton('选择 FFmpeg' if kind == 'gif' else '选择 Spine', self)
         self.browse.clicked.connect(self._browse)
@@ -122,7 +124,8 @@ class ConversionDialog(ProHudDialog):
         self.table.setShowGrid(False)
         self.table.itemSelectionChanged.connect(self._show_detail)
         content.addWidget(self.table, 1)
-        self.progress = QProgressBar(self)
+        self.progress = VectorProgressBar(self)
+        self.progress.setMinimumHeight(S(20))
         self.progress.setRange(0, 1000)
         self.progress.setValue(0)
         root.addWidget(self.progress)
@@ -154,17 +157,11 @@ class ConversionDialog(ProHudDialog):
 
     def refresh_hud_theme(self):
         super().refresh_hud_theme()
-        if hasattr(self, 'settings'):
-            dark = is_dark_mode()
-            bg, fg, border = ('#1c1c1e', '#f5f5f7', '#38383a') if dark else ('#ffffff', '#1d1d1f', '#d1d1d6')
-            self.settings.setStyleSheet(
-                f'QSpinBox, QComboBox {{color:{fg}; background:{bg}; border:1px solid {border};'
-                f'border-radius:{S(7)}px; padding:{S(6)}px; font-size:{FS(12)}px; min-height:{S(24)}px;}}')
-        if hasattr(self, 'progress'):
-            self.progress.setStyleSheet(
-                f'QProgressBar {{color:{fg}; background:{bg}; border:1px solid {border};'
-                f'border-radius:{S(5)}px; min-height:{S(18)}px; font-size:{FS(11)}px; text-align:center;}}'
-                f'QProgressBar::chunk {{background:#0A84FF; border-radius:{S(4)}px;}}')
+        # 输入框、下拉框与进度条均为纯矢量控件，按系统主题在 paintEvent 中自绘，这里只需重绘。
+        for name in ('settings', 'progress'):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.update()
 
     def _browse(self):
         path, _ = QFileDialog.getOpenFileName(self, '选择已安装的程序', self.executable.text(), '程序 (*.exe)')
@@ -230,7 +227,7 @@ class ConversionDialog(ProHudDialog):
             return
         paths, skipped, executable = tuple(self.paths), tuple(self.skipped), self.executable.text().strip()
         if self.kind == 'gif':
-            options = GifOptions(self.fps.value(), self.width.value(), self.timeout.value(), self.overwrite.isChecked())
+            options = GifOptions(self.fps.value(), self.max_width.value(), self.timeout.value(), self.overwrite.isChecked())
             saved = dict(fps=options.fps, max_width=options.max_width, timeout=options.timeout,
                          overwrite=options.overwrite, executable=executable)
             def work(cancel, progress):

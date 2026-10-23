@@ -6,7 +6,8 @@ import tempfile
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImageReader, QPixmap
 from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QLineEdit, QCheckBox, QSpinBox, QFileDialog, QMessageBox
-from pro_features import RecorderVectorComboBox, RecorderVectorButton, VectorCardFrame
+import re
+from pro_features import RecorderVectorComboBox, RecorderVectorButton, VectorCardFrame, VectorLineEdit, VectorSpinBox
 from ui_theme import S, FS, is_dark_mode
 from action_context import parse_shortcut
 from action_registry import DEFAULT_ACTION_SETTINGS
@@ -82,7 +83,7 @@ class ActionSettingsPage(QWidget):
         self.background_gaps = QCheckBox("保留块与块之间的透明间隔", appearance)
         self.background_gaps.setChecked(bool(self.original["background_gaps"]))
         look.addRow("图片显示", self.background_gaps)
-        self.background_opacity = QSpinBox(appearance)
+        self.background_opacity = VectorSpinBox(appearance)
         self.background_opacity.setRange(0, 100)
         self.background_opacity.setSuffix(" %")
         self.background_opacity.setSingleStep(5)
@@ -104,7 +105,7 @@ class ActionSettingsPage(QWidget):
         form = QFormLayout(card)
         form.setContentsMargins(S(16), S(14), S(16), S(14))
         form.setVerticalSpacing(S(16))
-        self.hotkey = QLineEdit(self.original["hotkey"], card)
+        self.hotkey = VectorLineEdit(self.original["hotkey"], card)
         form.addRow("备用快捷键", self.hotkey)
         self.mouse = RecorderVectorComboBox(card)
         for title, value in (("侧键 X1（通常为后退）", "x1"), ("侧键 X2（通常为前进）", "x2"),
@@ -115,7 +116,7 @@ class ActionSettingsPage(QWidget):
         self.drag = QCheckBox("按住右键移动时弹出", card)
         self.drag.setChecked(self.original["right_drag"])
         form.addRow("拖动唤出", self.drag)
-        self.distance = QSpinBox(card)
+        self.distance = VectorSpinBox(card)
         self.distance.setRange(8, 160)
         self.distance.setValue(self.original["drag_distance"])
         self.distance.setSuffix(" 像素")
@@ -123,7 +124,7 @@ class ActionSettingsPage(QWidget):
         self.release = QCheckBox("移到动作上松开触发键即执行", card)
         self.release.setChecked(self.original["release_to_run"])
         form.addRow("单次按住操作", self.release)
-        self.exclude = QLineEdit(", ".join(self.original["drag_exclude"]), card)
+        self.exclude = VectorLineEdit(", ".join(self.original["drag_exclude"]), card)
         form.addRow("右键拖动避让", self.exclude)
         for row in range(form.rowCount()):
             label = form.itemAt(row, QFormLayout.LabelRole)
@@ -205,11 +206,8 @@ class ActionSettingsPage(QWidget):
 
     def refresh_theme(self):
         fg, bg, border = ("#f5f5f7", "#2c2c2e", "#48484e") if is_dark_mode() else ("#1d1d1f", "#ffffff", "#d8dbe2")
+        # 输入框与数字框由 VectorLineEdit / VectorSpinBox 纯矢量自绘，不再用 QSS 圆角。
         self.setStyleSheet(f'''
-            QLineEdit, QSpinBox {{color:{fg}; background:{bg}; border:1px solid {border};
-                border-radius:{S(7)}px; padding:{S(5)}px {S(8)}px;
-                min-height:{S(24)}px; font-family:"Microsoft YaHei UI"; font-size:{FS(12)}px;}}
-            QLineEdit:focus, QSpinBox:focus {{border-color:#0071e3;}}
             QCheckBox {{color:{fg}; font-family:"Microsoft YaHei UI"; font-size:{FS(12)}px; spacing:{S(6)}px;}}
             QCheckBox::indicator {{width:{S(15)}px; height:{S(15)}px;}}
         ''')
@@ -218,7 +216,8 @@ class ActionSettingsPage(QWidget):
         hotkey = self.hotkey.text().strip()
         if hotkey:
             keys = parse_shortcut(hotkey)
-            if len(keys) < 2 and not hotkey.upper().startswith("F"):
+            # 单键只允许 F1~F24，避免单个字母“F”被注册成全局热键。
+            if len(keys) < 2 and not re.fullmatch(r"F([1-9]|1[0-9]|2[0-4])", hotkey.upper()):
                 raise ValueError("动作台快捷键请使用组合键或功能键")
         exclude = [p.strip().casefold() for p in self.exclude.text().replace("，", ",").split(",") if p.strip()]
         if any("/" in p or "\\" in p or not p.endswith(".exe") for p in exclude):

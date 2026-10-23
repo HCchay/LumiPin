@@ -44,15 +44,17 @@ class PhotoshopPngTests(unittest.TestCase):
     def export(self):
         return ps._export_png(self.app,self.window,self.native,self.cancel)
 
-    def test_png_success_and_existing_names_preserved(self):
+    def test_png_success_overwrites_confirmed_destination(self):
+        # 保存框里用户已确认覆盖同名文件，因此直接覆盖目标，不另起编号。
         self.destination.write_bytes(b'previous png')
         self.destination.with_stem(self.destination.stem+'-2').write_bytes(b'previous second')
         self.fake_export()
         message = self.export()
-        output = self.destination.with_stem(self.destination.stem+'-3')
+        output = self.destination
         self.assertIn(str(output),message)
-        self.assertEqual(self.destination.read_bytes(),b'previous png')
+        self.assertNotEqual(self.destination.read_bytes(),b'previous png')
         self.assertEqual(self.destination.with_stem(self.destination.stem+'-2').read_bytes(),b'previous second')
+        self.assertFalse(self.destination.with_stem(self.destination.stem+'-3').exists())
         with Image.open(output) as image:
             self.assertEqual(image.size,(32,24))
             self.assertEqual(image.getpixel((0,0)),(255,0,0,128))

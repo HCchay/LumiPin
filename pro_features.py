@@ -75,6 +75,7 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QSizePolicy,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSlider,
     QSpinBox,
@@ -1742,6 +1743,226 @@ class RecorderVectorComboBox(QComboBox):
         arrow_sz = SF(12.0)
         arrow_rc = QRectF(rc.right() - S(19), rc.center().y() - arrow_sz * 0.5, arrow_sz, arrow_sz)
         paint_vector_icon(p, "chevron_down", arrow_hex, arrow_rc)
+        p.end()
+
+
+def _paint_vector_field(p: QPainter, rect: QRectF, radius: float, bg: QColor, border: QColor, bw: float = 1.0) -> None:
+    """输入类控件共用的纯矢量底板：单路径填充 + 奇偶环描边，不依赖 QSS border-radius。"""
+    fill_path = QPainterPath()
+    fill_path.addRoundedRect(rect, radius, radius)
+    p.fillPath(fill_path, bg)
+    ring_path = QPainterPath()
+    ring_path.setFillRule(Qt.OddEvenFill)
+    ring_path.addRoundedRect(rect, radius, radius)
+    inner = rect.adjusted(bw, bw, -bw, -bw)
+    if inner.width() > 2.0 and inner.height() > 2.0:
+        ring_path.addRoundedRect(inner, max(0.5, radius - bw), max(0.5, radius - bw))
+    p.fillPath(ring_path, border)
+
+
+def _field_colors(dark: bool, focused: bool, hovered: bool, enabled: bool = True):
+    if not enabled:
+        return (QColor("#242426"), QColor("#2C2C2E")) if dark else (QColor("#F2F2F7"), QColor("#E5E5EA"))
+    if dark:
+        bg = QColor("#141416") if focused else (QColor("#202022") if hovered else QColor("#1C1C1E"))
+        border = QColor("#0A84FF") if focused else (QColor("#545458") if hovered else QColor("#38383A"))
+    else:
+        bg = QColor("#FFFFFF") if focused else (QColor("#F2F2F7") if hovered else QColor("#F5F5F7"))
+        border = QColor("#007AFF") if focused else (QColor("#AEAEB2") if hovered else QColor("#D1D1D6"))
+    return bg, border
+
+
+class VectorLineEdit(QLineEdit):
+    """纯矢量绘制的自适应深浅色圆角输入框（消除 QSS border-radius 造成的锯齿与双层混色）"""
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None, mono: bool = False):
+        super().__init__(text, parent)
+        self._mono = mono
+        self._hovered = False
+        self._last_dark: Optional[bool] = None
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setMinimumHeight(S(30))
+        self._sync_text_qss(is_dark_mode())
+
+    def _sync_text_qss(self, dark: bool) -> None:
+        if self._last_dark is dark:
+            return
+        self._last_dark = dark
+        font_fam = Theme.FONT_MONO if self._mono else Theme.FONT_UI
+        font_wt = "bold" if self._mono else "normal"
+        fg_hex = "#F5F5F7" if dark else "#1D1D1F"
+        self.setStyleSheet(
+            f"""
+            QLineEdit {{
+                background: transparent;
+                border: none;
+                padding: 0 {S(10)}px;
+                color: {fg_hex};
+                selection-background-color: #0A84FF;
+                selection-color: #FFFFFF;
+                font-family: "{font_fam}";
+                font-size: {FS(12)}px;
+                font-weight: {font_wt};
+            }}
+            QLineEdit:disabled {{ color: {"#636366" if dark else "#AEAEB2"}; }}
+            """
+        )
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        dark = is_dark_mode()
+        self._sync_text_qss(dark)
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        rc = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        r = min(SF(7.0), rc.width() * 0.5, rc.height() * 0.5)
+        focused = self.hasFocus()
+        bg_col, border_col = _field_colors(dark, focused, self._hovered, self.isEnabled())
+        _paint_vector_field(p, rc, r, bg_col, border_col, 1.4 if focused else 1.0)
+        p.end()
+
+        super().paintEvent(event)
+
+
+class VectorSpinBox(QSpinBox):
+    """纯矢量圆角数字输入框：底板、描边与右侧上下箭头均由 QPainterPath 直绘，不使用 QSS border-radius。"""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._hovered = False
+        self._last_dark: Optional[bool] = None
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setMinimumHeight(S(30))
+        self._sync_qss(is_dark_mode())
+
+    def _sync_qss(self, dark: bool) -> None:
+        if self._last_dark is dark:
+            return
+        self._last_dark = dark
+        fg = "#F5F5F7" if dark else "#1D1D1F"
+        muted = "#636366" if dark else "#AEAEB2"
+        self.setStyleSheet(
+            f"""
+            QSpinBox {{
+                background: transparent;
+                border: none;
+                padding: 0 {S(20)}px 0 {S(10)}px;
+                color: {fg};
+                selection-background-color: #0A84FF;
+                selection-color: #FFFFFF;
+                font-family: "{Theme.FONT_UI}";
+                font-size: {FS(12)}px;
+            }}
+            QSpinBox:disabled {{ color: {muted}; }}
+            QSpinBox::up-button, QSpinBox::down-button {{
+                subcontrol-origin: border;
+                width: {S(18)}px;
+                background: transparent;
+                border: none;
+            }}
+            QSpinBox::up-button {{ subcontrol-position: top right; }}
+            QSpinBox::down-button {{ subcontrol-position: bottom right; }}
+            QSpinBox::up-arrow, QSpinBox::down-arrow {{ image: none; width: 0; height: 0; }}
+            """
+        )
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        dark = is_dark_mode()
+        self._sync_qss(dark)
+        enabled = self.isEnabled()
+        focused = self.hasFocus() or self.lineEdit().hasFocus()
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        rc = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        r = min(SF(7.0), rc.width() * 0.5, rc.height() * 0.5)
+        bg_col, border_col = _field_colors(dark, focused, self._hovered, enabled)
+        _paint_vector_field(p, rc, r, bg_col, border_col, 1.4 if focused else 1.0)
+        p.end()
+
+        super().paintEvent(event)
+
+        # 上下箭头用纯矢量三角形直绘，按当前可增减状态变灰。
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        on = QColor("#AEAEB2") if dark else QColor("#515154")
+        off = QColor("#48484A") if dark else QColor("#C7C7CC")
+        cx = rc.right() - SF(10.0)
+        half_w, tri_h, gap = SF(3.6), SF(3.2), SF(2.2)
+        cy = rc.center().y()
+        steps = self.stepEnabled()
+        up = QPainterPath()
+        up.moveTo(cx - half_w, cy - gap)
+        up.lineTo(cx + half_w, cy - gap)
+        up.lineTo(cx, cy - gap - tri_h)
+        up.closeSubpath()
+        p.fillPath(up, on if enabled and steps & QSpinBox.StepUpEnabled else off)
+        down = QPainterPath()
+        down.moveTo(cx - half_w, cy + gap)
+        down.lineTo(cx + half_w, cy + gap)
+        down.lineTo(cx, cy + gap + tri_h)
+        down.closeSubpath()
+        p.fillPath(down, on if enabled and steps & QSpinBox.StepDownEnabled else off)
+        p.end()
+
+
+class VectorProgressBar(QProgressBar):
+    """纯矢量圆角进度条：轨道、进度块与文字全部在 paintEvent 中矢量直绘。"""
+
+    def paintEvent(self, event) -> None:
+        dark = is_dark_mode()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        rc = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        r = min(SF(5.0), rc.height() * 0.5)
+        track, border = (QColor("#1C1C1E"), QColor("#38383A")) if dark else (QColor("#FFFFFF"), QColor("#D1D1D6"))
+        _paint_vector_field(p, rc, r, track, border)
+
+        span = self.maximum() - self.minimum()
+        ratio = (self.value() - self.minimum()) / span if span > 0 else 0.0
+        ratio = max(0.0, min(1.0, ratio))
+        if ratio > 0.0:
+            inner = rc.adjusted(1.5, 1.5, -1.5, -1.5)
+            width = max(inner.height(), inner.width() * ratio)
+            chunk_rc = QRectF(inner.left(), inner.top(), min(inner.width(), width), inner.height())
+            cr = min(max(0.5, r - 1.5), chunk_rc.height() * 0.5)
+            chunk = QPainterPath()
+            chunk.addRoundedRect(chunk_rc, cr, cr)
+            p.fillPath(chunk, QColor("#0A84FF"))
+
+        if self.isTextVisible() and self.text():
+            p.setFont(make_font(11))
+            p.setPen(QColor("#F5F5F7") if dark or ratio >= 0.5 else QColor("#1D1D1F"))
+            p.drawText(rc, Qt.AlignCenter, self.text())
         p.end()
 
 
@@ -4458,7 +4679,8 @@ class ScreenRecorderDialog(QDialog):
     def _reset_clip_hint(self) -> None:
         self.clip_hint_lbl.setText(self.CLIP_HINT_TEXT)
         self.clip_hint_lbl.setToolTip("")
-        self.clip_hint_lbl.setStyleSheet(f"color: {Theme.DARK_MUTED}; font-size: {FS(11)}px; border: none;")
+        muted = Theme.DARK_MUTED if is_dark_mode() else Theme.TEXT_SECONDARY
+        self.clip_hint_lbl.setStyleSheet(f"color: {muted}; font-size: {FS(11)}px; border: none;")
 
     def _show_export_done(self, file_path: str, desc: str) -> None:
         # 导出结果放在右侧提示位，左侧标题保持完整；悬停可查看完整路径

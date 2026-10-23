@@ -965,10 +965,6 @@ class FileSearchEngine:
             if p.exists():
                 roots.append(p)
 
-        workspace_dir = Path(r"c:\Doubao\项目工作辅助")
-        if workspace_dir.exists() and workspace_dir not in roots:
-            roots.append(workspace_dir)
-
         return roots
 
     def _init_db(self) -> None:

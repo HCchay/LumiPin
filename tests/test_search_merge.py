@@ -57,6 +57,7 @@ class HistoryTests(unittest.TestCase):
         self.store.update(kept, keep=True)
         discarded = self.save()
         newest = self.save(limit=1)
+        self.store.wait_cleanup()
         self.assertTrue(Path(kept).exists())
         self.assertTrue(Path(newest).exists())
         self.assertFalse(Path(discarded).exists())

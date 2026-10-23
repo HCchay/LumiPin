@@ -468,7 +468,9 @@ class ShellInterop:
             folder = os.path.expanduser("~")
         try:
             subprocess.Popen(
-                ["powershell.exe", "-NoExit", "-Command", f"Set-Location -LiteralPath '{folder}'"],
+                # PowerShell 单引号字符串里用两个单引号表示一个，防止目录名含 ' 时命令被截断。
+                ["powershell.exe", "-NoExit", "-Command",
+                 "Set-Location -LiteralPath '{}'".format(folder.replace("'", "''"))],
                 cwd=folder,
                 creationflags=subprocess.CREATE_NEW_CONSOLE,
             )
@@ -1113,11 +1115,13 @@ class FileDialogAutoSwitchMonitor:
                                             dlg_hwnd
                                         )
                                     )
+                                    # 读不到地址栏时，只有对话框仍然存在才算跳转完成；
+                                    # 跳转只切换目录，从不替用户点「确定」。
                                     if (
                                         FileAppPluginHost.dialog_folder_matches(
                                             after_dir, target_folder
                                         )
-                                        or not after_dir
+                                        or (not after_dir and user32.IsWindow(wintypes.HWND(dlg_hwnd)))
                                     ):
                                         self._switched_dialog_hwnds[dlg_hwnd] = (
                                             target_folder

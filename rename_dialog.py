@@ -6,7 +6,7 @@ from PyQt5.QtWidgets import (QVBoxLayout, QHBoxLayout, QGridLayout, QWidget, QLa
                              QTableWidgetItem, QHeaderView, QAbstractItemView)
 from background_tasks import LatestTask
 from explorer_actions import RenameHistory, rename_preview
-from pro_features import ProHudDialog, RecorderVectorButton
+from pro_features import ProHudDialog, RecorderVectorButton, VectorSpinBox
 from ui_theme import S, FS, is_dark_mode
 
 
@@ -59,10 +59,10 @@ class BatchRenameDialog(ProHudDialog):
         form.addWidget(self.base, 2, 1)
         numbering = QHBoxLayout()
         numbering.setSpacing(S(8))
-        self.start = QSpinBox(self)
+        self.start = VectorSpinBox(self)
         self.start.setRange(0, 999999)
         self.start.setValue(1)
-        self.digits = QSpinBox(self)
+        self.digits = VectorSpinBox(self)
         self.digits.setRange(1, 8)
         self.digits.setValue(3)
         for label, spin in (('起始', self.start), ('位数', self.digits)):
@@ -112,14 +112,10 @@ class BatchRenameDialog(ProHudDialog):
 
     def refresh_hud_theme(self):
         super().refresh_hud_theme()
+        # 编号输入框为纯矢量控件，按系统主题自绘，这里只需重绘。
         if hasattr(self, 'start'):
-            dark = is_dark_mode()
-            bg, fg, border = ('#1C1C1E', '#F5F5F7', '#38383A') if dark else ('#FFFFFF', '#1D1D1F', '#D1D1D6')
-            style = (f'QSpinBox {{background:{bg}; color:{fg}; border:1px solid {border};'
-                     f'border-radius:{S(7)}px; padding:{S(5)}px; min-height:{S(24)}px; font-size:{FS(12)}px;}}'
-                     'QSpinBox:disabled {color:#888888;}')
-            self.start.setStyleSheet(style)
-            self.digits.setStyleSheet(style)
+            self.start.update()
+            self.digits.update()
 
     def _undo_enabled(self):
         try:
