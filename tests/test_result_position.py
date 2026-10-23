@@ -225,6 +225,17 @@ class ResultPositionTests(unittest.TestCase):
         source.moveLeft(0)
         self.assertEqual(child._lumipin_source_rect.x(), -1600)
 
+    def test_exec_schedules_delete_later_on_parented_hud_dialogs(self):
+        from PyQt5.QtWidgets import QWidget
+        host = QWidget()
+        self.addCleanup(host.deleteLater)
+        for cls, args in ((OcrResultDialog, ('结果', QImage(), host)), (main.DarkHudDialog, (host,))):
+            dialog = cls(*args)
+            with patch.object(QDialog, 'exec_', return_value=QDialog.Accepted):
+                self.assertEqual(dialog.exec_(), QDialog.Accepted)
+            QTest.qWait(10)
+            self.assertTrue(sip.isdeleted(dialog))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

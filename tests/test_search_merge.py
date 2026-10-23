@@ -468,6 +468,9 @@ class InteractionTests(unittest.TestCase):
         self.window.debounce.stop()
         self.assertEqual(self.window.scope.currentData(), "history")
         self.assertEqual(main._parse_cli_command(["main.py", "--history"]), "history")
+        # 新增的截图翻译与转换类指令也要能从命令行 / Quicker 直接调用。
+        for cmd in ("capture-translate", "video-gif", "spine-export", "spine-bake"):
+            self.assertEqual(main._parse_cli_command(["main.py", "--" + cmd]), cmd)
         self.window.present(folders_only=True)
         self.window.debounce.stop()
         self.assertFalse(self.window.scope.isVisible())

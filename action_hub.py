@@ -18,6 +18,10 @@ CONVERSIONS = {'video_gif':'gif', 'spine_export':'spine', 'spine_bake':'bake'}
 
 
 class ActionHub(QObject):
+    # 看门狗时限：读取 Explorer 选区（COM）与 Photoshop / 文字处理等后台动作卡住时自动取消。
+    SELECTION_TIMEOUT_MS = 5000
+    WORKER_TIMEOUT_MS = 30000
+
     mouseOpened = pyqtSignal(object, object)
     mouseReleased = pyqtSignal(object)
     mouseFailed = pyqtSignal(str)
@@ -45,6 +49,10 @@ class ActionHub(QObject):
         self._keyboard_timer = QTimer(self)
         self._keyboard_timer.setInterval(15)
         self._keyboard_timer.timeout.connect(self._send_keys)
+        # 目标程序无响应时 busy 不会复位，轮盘也就无法再唤出；超时后统一走取消流程。
+        self._watchdog = QTimer(self)
+        self._watchdog.setSingleShot(True)
+        self._watchdog.timeout.connect(self._watchdog_timeout)
         self.worker.succeeded.connect(self._worker_done)
         self.worker.failed.connect(self._failed)
         self.panel.requested.connect(self.run)
@@ -204,6 +212,7 @@ class ActionHub(QObject):
         self.panel.hide()
         self.mouse.panel_visible = False
         self.panel.set_busy(True, "正在获取输入…")
+        self._watchdog.start(self.SELECTION_TIMEOUT_MS)
         if action.input.startswith("selection_"):
             self.selection.start(self.source, action.input)
         else:
@@ -246,11 +255,13 @@ class ActionHub(QObject):
                 self.panel.set_busy(True, "正在处理文字…")
                 self._output_sequence = self.native.clipboard_sequence()
                 self.worker.start(lambda cancel: transform_text(action.value, context.text, cancel))
+                self._watchdog.start(self.WORKER_TIMEOUT_MS)
             elif action.kind == "photoshop":
                 if not self.native.restore(context.window):
                     raise ValueError("无法恢复 Photoshop 窗口，未执行动作")
                 self.panel.set_busy(True, "正在导出 PNG…" if action.value == 'export_png' else "正在清除参考线…")
                 self.worker.start(lambda cancel: run_photoshop_action(action.value, context.window, self.native, cancel))
+                self._watchdog.start(self.WORKER_TIMEOUT_MS)
             elif action.kind == "translate":
                 if not context.text.strip() and context.image.isNull():
                     raise ValueError("没有可翻译内容，请先选择文字或复制文字/图片")
@@ -283,6 +294,7 @@ class ActionHub(QObject):
                 from explorer_actions import open_in_photoshop
                 self.panel.set_busy(True, "正在交给 Photoshop 打开…")
                 self.worker.start(lambda cancel: open_in_photoshop(context.files, cancel))
+                self._watchdog.start(self.WORKER_TIMEOUT_MS)
             elif action.kind in CONVERSIONS:
                 self.show_conversion(CONVERSIONS[action.kind], context.files)
             elif action.kind == "rename_files":
@@ -418,11 +430,13 @@ class ActionHub(QObject):
         self._done("处理完成，结果已复制到剪贴板")
 
     def _done(self, message):
+        self._watchdog.stop()
         self.panel.set_busy(False, message)
         self.panel.hide()
         self.controller.hud_toast.show_toast("快捷动作", message, duration_ms=2200)
 
     def _failed(self, message):
+        self._watchdog.stop()
         if not self.closed:
             self.panel.error(message)
             # 延迟的失败只能在原窗口或轮盘仍是前台时重新显示；用户切走后不抢回焦点。
@@ -441,6 +455,7 @@ class ActionHub(QObject):
             action = self.last_action
             self.panel.hide()
             self.panel.set_busy(True, "正在重试…")
+            self._watchdog.start(self.SELECTION_TIMEOUT_MS)
             # Unity 复制路径必须重新调用原生命令；不能反复校验上次的无效文本。
             # 其他动作保留已取得的快照，获取选区之前失败才重新读取。
             if action.input.startswith("selection_") and (action.input in ("selection_unity_paths", "selection_optional_text")
@@ -449,7 +464,16 @@ class ActionHub(QObject):
             else:
                 self._execute(self.context)
 
+    def _watchdog_timeout(self):
+        # 只在仍处于忙碌状态时介入；被阻塞的后台线程会继续运行，但结果按代次丢弃，界面先恢复可用。
+        if self.closed or not self.panel.busy:
+            return
+        self.cancel()
+        self.controller.hud_toast.show_toast("动作超时", "目标程序长时间没有响应，已自动取消，可重新唤出轮盘",
+                                             icon_name="close", badge_color="#FF9F0A", duration_ms=4000)
+
     def cancel(self):
+        self._watchdog.stop()
         self.selection.cancel()
         self.worker.cancel()
         self._keyboard_timer.stop()

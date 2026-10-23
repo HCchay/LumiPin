@@ -26,6 +26,33 @@ if sys.stderr is None:
 LUMIPIN_IPC_PORT = 47892
 
 
+# 命令行 / IPC 可直接调用的指令白名单；与 LumiPinController.execute_command 的分支保持一致，新增指令时两处一起补。
+CLI_COMMANDS = (
+    "search",
+    "actions",
+    "history",
+    "capture",
+    "shot",
+    "pin",
+    "paste",
+    "ocr",
+    "capture-translate",
+    "video-gif",
+    "spine-export",
+    "spine-bake",
+    "restore",
+    "toggle-dock",
+    "show-dock",
+    "hide-dock",
+    "unthrough",
+    "close-pins",
+    "settings",
+    "config",
+    "quit",
+    "exit",
+)
+
+
 def _parse_cli_command(argv: List[str]) -> str:
     """解析命令行参数中的动作指令（支持 Quicker / 命令行直接调用）"""
     if "--selftest" in argv:
@@ -36,26 +63,7 @@ def _parse_cli_command(argv: List[str]) -> str:
             return f"pin-file:{argv[i + 1]}"
         if clean.startswith("pin-file="):
             return f"pin-file:{arg.split('=', 1)[1]}"
-        if clean in (
-            "search",
-            "actions",
-            "history",
-            "capture",
-            "shot",
-            "pin",
-            "paste",
-            "ocr",
-            "restore",
-            "toggle-dock",
-            "show-dock",
-            "hide-dock",
-            "unthrough",
-            "close-pins",
-            "settings",
-            "config",
-            "quit",
-            "exit",
-        ):
+        if clean in CLI_COMMANDS:
             return clean
         # 如果直接传入了一个存在的本地图片路径，则自动作为贴图文件打开
         raw_path = arg.strip().strip('"').strip("'")
@@ -661,6 +669,12 @@ class DarkHudDialog(QDialog):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         animate_window_entrance(self, slide_dy=S(10), duration_ms=195, spring=False)
+
+    def exec_(self) -> int:
+        # 模态弹窗的父对象多为常驻窗口，关闭后延迟释放，避免每次打开都在内存里留下一份。
+        result = super().exec_()
+        self.deleteLater()
+        return result
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)

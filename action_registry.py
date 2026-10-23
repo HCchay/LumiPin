@@ -4,7 +4,7 @@ import json
 from task_control import check_cancelled
 
 DEFAULT_ACTION_SETTINGS = {
-    "hotkey": "Ctrl+Alt+Q", "mouse_button": "x1", "right_drag": True,
+    "hotkey": "Ctrl+Alt+Q", "mouse_button": "x1", "right_drag": False,
     "drag_distance": 24, "release_to_run": False,
     "drag_exclude": ["unity.exe", "photoshop.exe", "blender.exe"],
     "order": [], "favorites": [],

@@ -1950,6 +1950,13 @@ class ProHudDialog(QDialog):
             animation.stop()
         super().hideEvent(event)
 
+    def exec_(self) -> int:
+        # 识字 / 翻译等弹窗挂在常驻的 dock 或贴图下，关闭后延迟释放，避免反复打开时内存持续增长。
+        # deleteLater 在回到事件循环后才执行，调用方紧接着读取控件状态仍然安全。
+        result = super().exec_()
+        self.deleteLater()
+        return result
+
     def refresh_hud_theme(self) -> None:
         self.setStyleSheet(_base_pro_dialog_qss())
         for child in self.findChildren(QWidget):

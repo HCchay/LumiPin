@@ -125,6 +125,14 @@ class MouseTests(unittest.TestCase):
     def setUp(self):
         self.g = MouseGesture()
         self.settings = dict(DEFAULT_ACTION_SETTINGS)
+        # 右键拖动默认关闭；这里显式开启，继续覆盖拖动手势本身的逻辑。
+        self.settings["right_drag"] = True
+
+    def test_right_drag_is_off_by_default_and_right_click_passes_through(self):
+        defaults = dict(DEFAULT_ACTION_SETTINGS)
+        self.assertFalse(defaults["right_drag"])
+        self.assertEqual(self.g.feed("right_down", (100, 100), "x1", defaults), (False, []))
+        self.assertEqual(self.g.feed("move", (160, 100), "x1", defaults), (False, []))
 
     def feed(self, event, point=(100, 100), button="x1", **kwargs):
         return self.g.feed(event, point, button, self.settings, **kwargs)
@@ -1088,6 +1096,38 @@ class PanelTests(unittest.TestCase):
             wait_until(lambda: not self.hub.selection.active)
         self.assertEqual(QApplication.clipboard().text(), 'Assets/old.png')
         self.assertTrue(self.hub.panel._retry_available)
+
+    def test_watchdog_cancels_hung_selection_and_wheel_can_reopen(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        # 模拟 Explorer COM 卡住：读取选区一直不返回。
+        self.native.selected_files = lambda window, cancel: (gate.wait(5), (r'C:\素材\角色.png',))[1]
+        self.hub.SELECTION_TIMEOUT_MS = 80
+        self.show()
+        self.hub.run('explorer.paths')
+        self.assertTrue(self.hub.panel.busy)
+        wait_until(lambda: not self.hub.panel.busy)
+        self.assertFalse(self.hub.selection.active)
+        self.controller.hud_toast.show_toast.assert_called()
+        self.assertEqual(self.controller.hud_toast.show_toast.call_args[0][0], '动作超时')
+        gate.set()  # 迟到的结果应被丢弃，不再触发后续动作。
+        APP.processEvents()
+        self.hub.show(point=QPoint(220, 220))
+        APP.processEvents()
+        self.assertTrue(self.hub.panel.isVisible())
+
+    def test_watchdog_cancels_hung_photoshop_worker(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.hub.WORKER_TIMEOUT_MS = 80
+        self.show()
+        with patch('action_hub.run_photoshop_action', side_effect=lambda *args: (gate.wait(5), '完成')[1]):
+            self.hub.run('photoshop.clear_guides')
+            self.assertTrue(self.hub.panel.busy)
+            wait_until(lambda: not self.hub.panel.busy)
+        self.assertFalse(self.hub.worker.busy)
+        self.assertEqual(self.controller.hud_toast.show_toast.call_args[0][0], '动作超时')
 
     def test_late_selection_failure_does_not_reopen_wheel_after_app_switch(self):
         self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
