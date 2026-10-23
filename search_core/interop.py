@@ -136,6 +136,17 @@ user32.GetDlgCtrlID.argtypes = [wintypes.HWND]
 user32.GetDlgCtrlID.restype = ctypes.c_int
 user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.GetDlgItem.restype = wintypes.HWND
+user32.SendMessageTimeoutW.argtypes = [
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+    wintypes.UINT,
+    wintypes.UINT,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+SMTO_ABORTIFHUNG = 0x0002
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
@@ -909,6 +920,8 @@ class FileAppPluginHost:
 
         edit_candidates.sort(key=lambda x: x[0])
         filename_edit = edit_candidates[0][1]
+        # 「选择文件夹」对话框：底部只有「文件夹:」框（ID 1152），没有文件名框（ID 1148）。
+        is_pick_folder = user32.GetDlgCtrlID(wintypes.HWND(filename_edit)) == 1152
 
         # 读取原有输入框文本以便跳转目录后恢复（防止覆盖另存为对话框里的默认文件名）
         orig_len = user32.SendMessageW(
@@ -932,13 +945,29 @@ class FileAppPluginHost:
             ctypes.addressof(path_buf),
         )
 
-        # 发送 IDOK (WM_COMMAND, wParam=1, lParam=hOkBtn) 触发对话框内部导航至该目录
+        # 同步发送 IDOK (WM_COMMAND, wParam=1, lParam=hOkBtn) 触发对话框内部导航至该目录。
+        # 不能用 PostMessage + 延时恢复：宿主程序稍慢时，恢复的旧文本会先于 IDOK 写回，
+        # 「选择文件夹」框收到「空文本 / 当前目录名 + 确定」就会直接选中当前目录并关闭（实测复现）。
         ok_btn = user32.GetDlgItem(wintypes.HWND(dialog_hwnd), 1)
-        user32.PostMessageW(wintypes.HWND(dialog_hwnd), WM_COMMAND, 1, ok_btn or 0)
+        handled = ctypes.c_size_t(0)
+        delivered = user32.SendMessageTimeoutW(
+            wintypes.HWND(dialog_hwnd),
+            WM_COMMAND,
+            1,
+            ok_btn or 0,
+            SMTO_ABORTIFHUNG,
+            1500,
+            ctypes.byref(handled),
+        )
+        if not delivered:
+            # 宿主忙或卡住：IDOK 仍可能稍后处理，此时绝不改动输入框，交给下一轮重试校验。
+            return False
+        if is_pick_folder:
+            # 选择文件夹框导航后会自己把「文件夹:」框刷新成新目录名，不需要也不应该写回旧文本。
+            return True
 
-        # 140ms 后恢复原文件名（或当用户直接选了具体文件时填入该文件名）
+        # IDOK 已处理完毕，再恢复原文件名（或当用户直接选了具体文件时填入该文件名）
         def _restore_text() -> None:
-            time.sleep(0.14)
             if not user32.IsWindow(wintypes.HWND(filename_edit)):
                 return
             restore_val = (
@@ -957,7 +986,7 @@ class FileAppPluginHost:
                 ctypes.addressof(r_buf),
             )
 
-        threading.Thread(target=_restore_text, daemon=True).start()
+        _restore_text()
         return True
 
 
