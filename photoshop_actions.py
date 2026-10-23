@@ -27,11 +27,11 @@ PNG_DESTINATION_SCRIPT = r'''(function () {
     try { folder = doc.path; } catch (e) {}
     var destination;
     if (folder && folder.exists) {
-        destination = new File(folder.fsName + "/" + name + ".png");
+        destination = new File(folder.fsName + "/" + name + ".png").saveDlg("导出当前画布为 PNG", "PNG 图片:*.png");
     } else {
         destination = File.saveDialog("导出当前画布为 PNG", "PNG 图片:*.png");
-        if (!destination) return "cancelled";
     }
+    if (!destination) return "cancelled";
     return "ready:" + doc.id + "\n" + encodeURIComponent(destination.fsName);
 })()'''
 

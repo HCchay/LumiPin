@@ -20,6 +20,8 @@ log = logging.getLogger(__name__)
 class LiveIndex:
     """每个根目录一个 ReadDirectoryChangesW，串行合并写入 SQLite。"""
 
+    notify_filter = 0x1F
+
     def __init__(self, engine):
         self.engine = engine
         self.stop_event = threading.Event()
@@ -77,7 +79,7 @@ class LiveIndex:
         try:
             while not self.stop_event.is_set():
                 count = wintypes.DWORD()
-                ok = self.k32.ReadDirectoryChangesW(h, buf, len(buf), True, 0x1F,
+                ok = self.k32.ReadDirectoryChangesW(h, buf, len(buf), True, self.notify_filter,
                     ctypes.byref(count), None, None)
                 if self.stop_event.is_set():
                     break

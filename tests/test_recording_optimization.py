@@ -83,6 +83,12 @@ class RecordingTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 store.append(Image.new("RGB", (20, 20)))
         self.assertEqual(len(store), 0)
+        with patch("recording_store.shutil.disk_usage") as disk:
+            disk.return_value.free = 2 * 1024 * 1024 * 1024
+            for _ in range(10):
+                store.append(Image.new("RGB", (20, 20), (12, 34, 56)))
+            self.assertEqual(disk.call_count, 1)
+            self.assertEqual(store[-1].getpixel((0, 0)), (12, 34, 56))
         store.close()
 
     def test_large_recording_is_not_retained_in_ram(self):

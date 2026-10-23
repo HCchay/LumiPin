@@ -280,6 +280,27 @@ class GlobalSearchTests(unittest.TestCase):
                 patch("search_core.global_index.os.stat", side_effect=cancelled_stat):
             self.assertFalse(self.index.candidates("budget report size:>1KB", limit=20, cancel=cancel))
         self.assertEqual(len(calls), 2, "取消仍须停止继续读取及交付部分结果")
+        # 当第二批 fetchmany 在 SQLite 内部触发 progress_handler OperationalError('interrupted') 时，
+        # 第一批已通过元数据校验的条目也不应丢失。
+        for number in range(4, 140):
+            (self.root / f"BudgetReport{number:03d}.txt").write_bytes(b"x" * 2048)
+        self.drain()
+        clock[0] = 0.0
+        calls.clear()
+        def stat_expires_on_batch_boundary(path, **kwargs):
+            calls.append(path)
+            if len(calls) >= 128:
+                clock[0] = 2.0
+            return stat(path, **kwargs)
+        with patch("search_core.global_index.time.monotonic", side_effect=lambda: clock[0]), \
+                patch("search_core.global_index.os.stat", side_effect=stat_expires_on_batch_boundary):
+            partial = self.index.candidates("budget report size:>1KB", limit=200)
+        self.assertEqual(len(partial), 128)
+        self.assertTrue(self.index.query_limited)
+        from search_core.global_index import _GlobalWatch
+        from search_core.live_index import LiveIndex
+        self.assertEqual(_GlobalWatch.notify_filter, 0x03)
+        self.assertEqual(LiveIndex.notify_filter, 0x1F)
 
     def test_directory_index_can_find_files_after_item_35000(self):
         from types import SimpleNamespace

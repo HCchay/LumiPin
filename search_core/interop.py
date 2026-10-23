@@ -456,8 +456,7 @@ class ShellInterop:
             if os.path.exists(path):
                 os.startfile(path)
                 return True
-            subprocess.Popen(path, shell=True)
-            return True
+            return False
         except Exception:
             return False
 
@@ -1016,6 +1015,9 @@ class FileDialogAutoSwitchMonitor:
         ShellInterop.attach_to_default_desktop()
         ole32.CoInitialize(None)
         while self._running:
+            if not self.auto_switch_on_open and not self.on_dialog_detected:
+                time.sleep(0.30)
+                continue
             try:
                 fg_hwnd = int(user32.GetForegroundWindow() or 0)
                 fg_cls = FileAppPluginHost.get_window_class(fg_hwnd) if fg_hwnd else ""
@@ -1183,6 +1185,7 @@ class DoubleCtrlHookListener:
         self.on_double_ctrl = on_double_ctrl
         self.on_ctrl_g = on_ctrl_g
         self.double_tap_interval_sec = double_tap_interval_sec
+        self.enabled = True
 
         self._hook_id: Optional[int] = None
         self._thread: Optional[threading.Thread] = None
@@ -1212,6 +1215,8 @@ class DoubleCtrlHookListener:
         self, n_code: int, w_param: int, l_param: int
     ) -> int:
         if n_code >= 0 and l_param:
+            if not self.enabled and not self.on_ctrl_g:
+                return user32.CallNextHookEx(self._hook_id, n_code, w_param, l_param)
             kb = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
             vk = kb.vkCode
             is_keydown = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)

@@ -261,7 +261,8 @@ class ActionHub(QObject):
                     raise ValueError("无法恢复 Photoshop 窗口，未执行动作")
                 self.panel.set_busy(True, "正在导出 PNG…" if action.value == 'export_png' else "正在清除参考线…")
                 self.worker.start(lambda cancel: run_photoshop_action(action.value, context.window, self.native, cancel))
-                self._watchdog.start(self.WORKER_TIMEOUT_MS)
+                if action.value != 'export_png':
+                    self._watchdog.start(self.WORKER_TIMEOUT_MS)
             elif action.kind == "translate":
                 if not context.text.strip() and context.image.isNull():
                     raise ValueError("没有可翻译内容，请先选择文字或复制文字/图片")

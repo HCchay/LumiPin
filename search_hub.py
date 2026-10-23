@@ -45,6 +45,7 @@ class SearchHub(QObject):
         self.hook = DoubleCtrlHookListener(
             lambda: self.command.emit("toggle") if self.service.settings["double_ctrl"] else None,
         )
+        self.hook.enabled = bool(self.service.settings["double_ctrl"])
         self.gesture = ExplorerGesture(lambda *_: self.command.emit("folders"))
         self.gesture.enabled = self.service.settings["explorer_menu"]
         self.monitor = FileDialogAutoSwitchMonitor(auto_switch_on_open=self.service.settings["dialog_follow"])
@@ -111,6 +112,7 @@ class SearchHub(QObject):
         settings = self.controller.config.get("Search")
         if settings != self.service.settings or (self.service.live and self.service.live.errors):
             self.service.configure(settings, force=bool(self.service.live and self.service.live.errors))
+        self.hook.enabled = bool(settings["double_ctrl"])
         self.gesture.enabled = settings["explorer_menu"]
         self.monitor.auto_switch_on_open = settings["dialog_follow"]
         self.window.refresh_hud_theme()

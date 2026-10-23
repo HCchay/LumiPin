@@ -110,6 +110,10 @@ class PhotoshopPngTests(unittest.TestCase):
         export.assert_called_once_with(self.app,self.window,self.native,self.cancel)
         release.assert_called_once()
 
+    def test_destination_script_always_prompts_save_dialog(self):
+        self.assertIn('.saveDlg(', ps.PNG_DESTINATION_SCRIPT)
+        self.assertIn('File.saveDialog(', ps.PNG_DESTINATION_SCRIPT)
+
 
 if __name__=='__main__':
     unittest.main(verbosity=2)

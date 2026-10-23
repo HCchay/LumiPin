@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 from task_control import check_cancelled
 from collections.abc import Sequence
 from PIL import Image, GifImagePlugin
@@ -34,6 +35,9 @@ class DiskFrameStore(Sequence):
         self.closed = False
         self._lock = threading.RLock()
         self._readers = 0
+        self._free_estimate = 0
+        self._free_checked_at = 0.0
+        self._dirty = False
 
     def __len__(self):
         return len(self._entries)
@@ -45,10 +49,17 @@ class DiskFrameStore(Sequence):
             if image.mode not in ("RGB", "RGBA"):
                 image = image.convert("RGB")
             length = image.width * image.height * len(image.getbands())
-            if shutil.disk_usage(self.directory).free < self.reserve_bytes + length:
+            now = time.monotonic()
+            needed = self.reserve_bytes + length
+            if (self._free_estimate < needed + 64 * 1024 * 1024
+                    or now - self._free_checked_at >= 0.5):
+                self._free_estimate = shutil.disk_usage(self.directory).free
+                self._free_checked_at = now
+            if self._free_estimate < needed:
                 raise OSError("临时磁盘剩余空间不足，已停止录制；已录制内容仍可导出。")
             if self._file is None:
-                self._file = tempfile.TemporaryFile(prefix="LumiPin-record-", suffix=".raw", dir=self.directory, buffering=0)
+                self._file = tempfile.TemporaryFile(
+                    prefix="LumiPin-record-", suffix=".raw", dir=self.directory, buffering=4 * 1024 * 1024)
             payload = image.tobytes()
             self._file.seek(self.disk_bytes)
             try:
@@ -59,8 +70,11 @@ class DiskFrameStore(Sequence):
                         raise OSError("无法写入录制缓存")
                     remaining = remaining[written:]
             except OSError:
+                self._file.flush()
                 self._file.truncate(self.disk_bytes)
                 raise
+            self._dirty = True
+            self._free_estimate = max(0, self._free_estimate - length)
             self._entries.append((self.disk_bytes, length, image.size, image.mode))
             self.disk_bytes += length
 
@@ -69,6 +83,9 @@ class DiskFrameStore(Sequence):
             if isinstance(index, slice):
                 return FrameView(self, range(len(self))[index])
             offset, length, size, mode = self._entries[index]
+            if self._dirty and self._file is not None:
+                self._file.flush()
+                self._dirty = False
             self._file.seek(offset)
             payload = self._file.read(length)
             if len(payload) != length:
@@ -85,6 +102,9 @@ class DiskFrameStore(Sequence):
             self._entries.clear()
             self.disk_bytes = 0
             self.closed = False
+            self._free_estimate = 0
+            self._free_checked_at = 0.0
+            self._dirty = False
 
     def retain_reader(self):
         with self._lock:

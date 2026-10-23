@@ -51,6 +51,8 @@ def _lower_priority():
 
 
 class _GlobalWatch(LiveIndex):
+    notify_filter = 0x03  # 仅监听文件名与目录名变更，避免内容写入撑爆内核通知缓冲区。
+
     def sync_paths(self, paths):
         self.engine.enqueue_changes(paths)
 
@@ -457,7 +459,13 @@ class GlobalFileIndex:
             sql = ("SELECT f.name,f.name_lower,f.full_pinyin,f.initials,f.path,f.parent,f.is_dir FROM " + source
                    + (" WHERE " + " AND ".join(clauses) if clauses else "")
                    + (" ORDER BY f.is_dir DESC,length(f.name),f.name_lower" if names else "") + " LIMIT ?")
-            cursor = db.execute(sql, parameters)
+            try:
+                cursor = db.execute(sql, parameters)
+            except sqlite3.OperationalError as exc:
+                if "interrupt" not in str(exc).lower():
+                    raise
+                self.query_limited = not self.stop_event.is_set() and not (cancel and cancel.is_set())
+                return []
             accepted = []
             try:
                 while not interrupted():
@@ -490,6 +498,11 @@ class GlobalFileIndex:
                             return accepted
                 self.query_limited = not self.stop_event.is_set() and not (cancel and cancel.is_set())
                 return accepted
+            except sqlite3.OperationalError as exc:
+                if "interrupt" not in str(exc).lower():
+                    raise
+                self.query_limited = not self.stop_event.is_set() and not (cancel and cancel.is_set())
+                return [] if (self.stop_event.is_set() or (cancel and cancel.is_set())) else accepted
             finally:
                 cursor.close()
         rows = []
@@ -505,10 +518,10 @@ class GlobalFileIndex:
                 raise
             self.query_limited = not self.stop_event.is_set() and not (cancel and cancel.is_set())
             # 元数据查询已经校验的结果可直接交付，不再给过期查询增加 IO 预算。
-            if not metadata_filtered:
-                deadline = time.monotonic() + .2
         finally:
             db.close()
+        if self.query_limited and not metadata_filtered:
+            deadline = time.monotonic() + .2
         results = []
         for name, lower, full, initials, path, parent, is_dir in rows:
             if self.stop_event.is_set() or (cancel and cancel.is_set()):

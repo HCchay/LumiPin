@@ -2151,7 +2151,7 @@ class LumiPinController:
                 duration_ms=2000,
             )
         elif action == "save":
-            self.search.quick_save(qimg, "保存截图",
+            self.search.save_image(qimg, "保存截图",
                 lambda path: self.config.history_store.update(history_path, saved_path=path))
         elif action == "long_shot":
             if self.active_overlay is not None:
@@ -2181,7 +2181,7 @@ class LumiPinController:
                 duration_ms=2000,
             )
         elif final_action == "save":
-            self.search.quick_save(stitched_qimg, "保存长截图",
+            self.search.save_image(stitched_qimg, "保存长截图",
                 lambda path: self.config.history_store.update(history_path, saved_path=path))
 
     def create_pin_window(
@@ -2195,7 +2195,7 @@ class LumiPinController:
         return pin
 
     def _register_pin(self, pin: PinWindow) -> None:
-        pin.save_handler = lambda image, callback: self.search.quick_save(image, "保存贴图", callback)
+        pin.save_handler = lambda image, callback: self.search.save_image(image, "保存贴图", callback)
         pin.save_as_handler = lambda image, callback: self.search.save_image(image, "贴图另存为", callback)
         pin.closed.connect(self._on_pin_closed)
         self.pin_windows.append(pin)

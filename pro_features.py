@@ -2034,9 +2034,9 @@ class ProHudDialog(QDialog):
 class AiEngineConfigDialog(ProHudDialog):
     """AI 翻译引擎配置弹窗：支持内置免配置神经网络翻译，或接入 DeepSeek / 豆包 / 通义千问 / OpenAI 大模型"""
 
-    def __init__(self, parent: Optional[QWidget] = None):
+    def __init__(self, parent: Optional[QWidget] = None, config: Optional[ConfigManager] = None):
         super().__init__(parent)
-        self.cfg = ConfigManager()
+        self.cfg = config or ConfigManager()
         self.setWindowTitle("AI 翻译引擎设置")
         pad = self._shadow_pad
         self.resize(S(490) + pad * 2, S(360) + pad * 2)
@@ -2311,8 +2311,9 @@ class TranslateDialog(ProHudDialog):
         super().showEvent(event)
 
     def _open_ai_config(self) -> None:
-        dlg = AiEngineConfigDialog(self)
+        dlg = AiEngineConfigDialog(self, config=self.config)
         if dlg.exec_() == QDialog.Accepted:
+            self.config = dlg.cfg
             self._run_translation()
 
     def _init_ocr_and_translate(self) -> None:

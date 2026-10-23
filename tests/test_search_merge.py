@@ -149,6 +149,20 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(gesture.accepts_message(0x207))
         gesture.middle_enabled = False
         self.assertFalse(gesture.accepts_message(0x207))
+        from search_core.interop import ShellInterop
+        with patch("search_core.interop.subprocess.Popen") as popen:
+            self.assertFalse(ShellInterop.execute_item(str(self.root / "missing_file.txt"), "open_path"))
+            popen.assert_not_called()
+        import pro_features
+        cfg = ConfigManager(self.base / "ai_cfg")
+        dlg = pro_features.AiEngineConfigDialog(None, config=cfg)
+        try:
+            dlg.model_edit.setText("gpt-4o-mini")
+            dlg._save()
+            self.assertIs(dlg.cfg, cfg)
+            self.assertEqual(cfg.get("AI.Model"), "gpt-4o-mini")
+        finally:
+            dlg.deleteLater()
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

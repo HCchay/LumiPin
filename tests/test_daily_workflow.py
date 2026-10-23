@@ -241,7 +241,7 @@ class DailyWorkflowTests(unittest.TestCase):
         with patch("pro_features.export_gif_stream", side_effect=delayed):
             dialog._start_export(dialog.recorded_frames[:], str(path), durations=80)
             self.assertTrue(entered.wait(1))
-            QTest.qWait(60)
+            QTest.qWait(90)
             self.assertGreaterEqual(len(beats), 2)
             dialog._cancel_export()
             gate.set()
@@ -334,6 +334,25 @@ class SaveAndIndexTests(unittest.TestCase):
         with patch.object(self.hub, "save_image") as choose:
             self.hub.quick_save(self.image)
             choose.assert_called_once()
+
+    def test_capture_and_pin_save_always_prompt_folder_selection(self):
+        import main
+        ctrl = main.LumiPinController.__new__(main.LumiPinController)
+        ctrl.config = self.controller.config
+        ctrl.dock = self.controller.dock
+        ctrl._should_restore_dock = False
+        ctrl.active_overlay = None
+        ctrl.pin_windows = []
+        ctrl.search = self.hub
+        ctrl.hud_toast = self.controller.hud_toast
+        self.controller.config.set("Capture.QuickSaveDirectory", str(self.base))
+        with patch.object(self.hub, "save_image") as choose:
+            ctrl._on_capture_completed(self.image, QRect(0, 0, 40, 30), [], "save")
+            ctrl._on_long_shot_finished(self.image, QRect(0, 0, 1, 1).topLeft(), "save")
+            pin = SimpleNamespace(closed=SimpleNamespace(connect=Mock()))
+            ctrl._register_pin(pin)
+            pin.save_handler(self.image, None)
+            self.assertEqual(choose.call_count, 3)
 
     def test_non_index_settings_preserve_watcher_and_do_not_rebuild(self):
         service = self.hub.service

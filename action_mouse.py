@@ -77,6 +77,8 @@ class PanelMouseHook:
             user.SendInput(2, events, ctypes.sizeof(INPUT))
         def callback(code, message, pointer):
             if code >= 0:
+                if message == 0x200 and not self.gesture.right:
+                    return user.CallNextHookEx(hook, code, message, pointer)
                 event = ctypes.cast(pointer, ctypes.POINTER(MOUSE)).contents
                 if not event.flags & 1:  # 合成输入（包括补发普通右键）不再参与识别。
                     names = {0x200: "move", 0x204: "right_down", 0x205: "right_up",
