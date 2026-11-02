@@ -39,6 +39,7 @@ from recording_encoded import EncodedFrameStore
 from recording_session import RecordingSession
 from recording_preview import RecordingDecoder
 from recording_backend import prepare_recording_store
+from recording_capture import DesktopCapture
 
 # 必须在导入 PyQt5 之前优先加载 onnxruntime，避免 Windows 下 PyQt5 旧版 msvcp140.dll 引发 DLL 初始化冲突
 try:
@@ -4375,8 +4376,9 @@ class ScreenRecorderDialog(QDialog):
             else:
                 self.recorded_frames.fps = self.target_fps
                 capture_size = (self.target_rect.width(), self.target_rect.height())
+                capture, close_capture = self._record_capture_source()
                 session = RecordingSession(
-                    self.recorded_frames, self._record_capture_source(), fps=self.target_fps,
+                    self.recorded_frames, capture, fps=self.target_fps, close_capture=close_capture,
                     queue_frames=max(1,min(3,32*1024*1024//max(1,self.target_rect.width()*self.target_rect.height()*4))),
                     notify=lambda: self.recordPreview.emit(session), finished=lambda: self.recordFinished.emit(session),
                     prepare=lambda store, cancel: prepare_recording_store(store, capture_size, cancel))
@@ -4429,8 +4431,9 @@ class ScreenRecorderDialog(QDialog):
     def _record_capture_source(self):
         rectangle = (self.target_rect.x(), self.target_rect.y(), self.target_rect.width(), self.target_rect.height())
         options = self._record_options
+        source = DesktopCapture(rectangle, self.target_fps, grab_screen_rect_pil)
         def capture():
-            image = grab_screen_rect_pil(*rectangle)
+            image = source()
             if image is None:
                 return None
             mouse_on, key_on, camera_on, rate = options[0]
@@ -4445,7 +4448,7 @@ class ScreenRecorderDialog(QDialog):
                     keys = [name for code,name in ((0x11,'Ctrl'),(0x10,'Shift'),(0x12,'Alt'))
                             if user32.GetAsyncKeyState(code) & 0x8000]
             return paint_recording_overlays(image, mouse, keys, camera_on, rate)
-        return capture
+        return capture, source.close
 
     def _record_preview_ready(self, session):
         if session is not self._record_session:

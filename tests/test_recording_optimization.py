@@ -63,6 +63,12 @@ def wait_recorded_frames(dialog, count):
 
 
 class RecordingTests(unittest.TestCase):
+    def setUp(self):
+        # 通用录屏回归使用合成 GDI 边界；DDA 专项显式替换采集子进程。
+        self.capture_env=patch.dict(os.environ,{'LUMIPIN_GDI_RECORDING':'1'})
+        self.capture_env.start()
+        self.addCleanup(self.capture_env.stop)
+
     def tearDown(self):
         self.assertEqual(EVENT_ERRORS, [])
     def test_timeline_render_does_not_decode_on_ui_thread(self):
@@ -210,6 +216,42 @@ class RecordingTests(unittest.TestCase):
             dialog.done(0)
             if dialog._record_session:dialog._record_session.wait(3)
             dialog._preview_decoder.wait(3)
+
+    def test_record_button_uses_dda_pipe_then_stops_and_clips_exact_pixels(self):
+        import subprocess
+        from recording_capture import DesktopOutput
+        dialog=pro_features.ScreenRecorderDialog(QRect(20,20,160,96))
+        original=subprocess.Popen;captures=[]
+        def controlled_source(command,**kwargs):
+            if any('ddagrab=' in arg for arg in command):
+                # 只替换系统桌面边界；实际 FFmpeg 管道、后台队列、压缩和解码全部保留。
+                graph='nullsrc=s=160x96:r=30,format=gbrp,geq=r=18:g=53:b=91,format=bgra'
+                command=[command[0],'-hide_banner','-loglevel','error','-nostdin','-re',
+                         '-filter_threads','1','-f','lavfi','-i',graph,'-an','-c:v','rawvideo',
+                         '-pix_fmt','bgra','-threads:v','1','-f','rawvideo','pipe:1']
+                child=original(command,**kwargs);captures.append(child);return child
+            return original(command,**kwargs)
+        try:
+            for option in (dialog.chk_mouse,dialog.chk_key,dialog.chk_camera):option.setChecked(False)
+            with patch.dict(os.environ,{'LUMIPIN_GDI_RECORDING':'0'}),                  patch('recording_capture.desktop_outputs',return_value=[DesktopOutput(0,0,'test',(0,0,1000,1000))]),                  patch('recording_capture.subprocess.Popen',side_effect=controlled_source),                  patch('pro_features.grab_screen_rect_pil',side_effect=AssertionError('不应回退 GDI')):
+                dialog._toggle_recording();wait_recorded_frames(dialog,5);dialog._toggle_recording()
+                deadline=time.monotonic()+5
+                while dialog.is_recording and time.monotonic()<deadline:QTest.qWait(10)
+            self.assertFalse(dialog.is_recording)
+            self.assertEqual(len(captures),1)
+            self.assertGreaterEqual(len(dialog.recorded_frames),5)
+            expected=Image.new('RGB',(160,96),(18,53,91)).tobytes()
+            self.assertEqual(dialog.recorded_frames[0].tobytes(),expected)
+            self.assertEqual(dialog.recorded_frames[-1].tobytes(),expected)
+            self.assertEqual(len(dialog.frame_times),len(dialog.recorded_frames))
+            for child in captures:child.wait(timeout=3)
+            self.assertTrue(dialog.export_video_btn.isEnabled())
+        finally:
+            dialog.done(0)
+            if dialog._record_session:dialog._record_session.wait(3)
+            dialog._preview_decoder.wait(3)
+            for child in captures:
+                if child.poll() is None:child.kill();child.wait(timeout=3)
 
     def test_actual_record_button_captures_off_ui_thread_and_stops_into_clip(self):
         dialog=pro_features.ScreenRecorderDialog(QRect(20,20,160,96))
