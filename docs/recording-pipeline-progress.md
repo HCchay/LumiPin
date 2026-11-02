@@ -85,9 +85,23 @@
 
 - 自动选择 NVENC，无损编码 3588 帧，丢帧 0；准备阶段计入总时长，采集约 119.6 秒，总运行 120.065 秒。
 - 队列峰值 3 帧；897 次预览，最大 960×540。16 ms Qt 心跳的最大间隔 47.04 ms、P99 为 23.73 ms，属于事件循环响应测量，不是显示帧率。
-- 15/30/45/60/75/90/105/120 秒采样，父进程私有提交分别为 91.17/91.35/91.33/91.18/91.26/91.71/91.16/92.09 MiB；没有随总帧数线性增长。包括编码器的全部采样峰值 625.21 MiB。
+- 15/30/45/60/75/90/105/120 秒采样，父进程私有提交分别为 91.17/91.35/91.33/91.18/91.26/91.71/91.16/92.09 MiB；没有随总帧数线性增长。15 秒后全部 500 ms 采样的父进程范围为 88.77–118.98 MiB（上述定点采样不是峰值）；包括编码器的全部采样峰值 625.21 MiB。
 - 父进程使用 CPU 时间 44.828 秒；编码器按 500 ms 采样累计约 12.234 CPU 秒，可能遗漏进程结束前的最后部分。该结果包含合成画面生成，不能当作桌面捕获 CPU。
 - 压缩暂存 84,817,322 字节（约 80.9 MiB），同帧数原始 RGB 等价 22,320,230,400 字节（约 20.8 GiB）。压缩文件仍会随录制时长增长；有界的是原始帧内存队列，不是整段视频的磁盘体积。复杂视频/噪声画面的压缩比需另测。
 - 停止后排空及完成编码耗时 62 ms；回读首帧、中间帧、尾帧与对应原始图逐字节一致；时间戳严格递增。关闭后暂存目录无残余文件，测试进程无存活子进程。
 
 可复核脚本和完整采样：`C:\Codex\LumiPin-folder-follow-20261023\benchmark_long_pipeline.py`、`recording-long-pipeline.json`。本次未重启常驻程序。
+
+## 实际 DDA 首帧检查：当前受熄屏状态限制
+
+只读探针先确认输入桌面为 Default、当前进程及活动控制台同属 session 1，再调用产品自身 `DesktopCapture`。没有点击、激活或改变用户窗口，没有保存屏幕画面。
+
+- adapter 0 的 output 0、1 均在 3 秒内未取得 DDA 首帧，安全回退 GDI。单屏 320×180 的失败可重复复现；探针明确断言后端为 `dda`，因此以退出码 1 标记未通过，不把 GDI 回退计成 DDA 验收。
+- FFmpeg debug 日志已经到达 `Opened dxgi output 0 with dimensions 2560x1440`：进程已正常运行、输出复制初始化成功。将诊断等待延长至 10 秒仍未出帧。
+- 单独换为系统 FFmpeg 9.0.1、单独改为 FFmpeg 内部创建 D3D 设备，均仍超时；产品参数与 3 秒上限未改。
+- 原生 `RegisterPowerSettingNotification` 返回 `GUID_CONSOLE_DISPLAY_STATE=0` 和 `GUID_SESSION_DISPLAY_STATUS=0`，两者均表示显示器关闭；最后用户输入距诊断约 28,873 秒。熄屏是已确认的环境因素，但仍需亮屏前后对照才能确认首帧超时原因，不能据此认定驱动或代码故障。
+- 已请求用户方便时正常亮屏并保持桌面解锁；不注入输入唤醒，不改变电源设置。亮屏后重新运行 `probe_dda_native.py`，再验证两屏像素/位置、实际持续捕获、停止与清理。
+
+原始证据位于 `C:\Codex\LumiPin-folder-follow-20261023`：`probe_dda_native.py`（`--one` 最小复现）、`dda-debug.log`、`dda-system.log`、`dda-internal.log`、`display-power-probe.json`。诊断日志仅限 scratch；产品没有增加 debug 日志。
+
+依据：[FFmpeg 7.1 DDA 实现](https://github.com/FFmpeg/FFmpeg/blob/n7.1/libavfilter/vsrc_ddagrab.c)、[Microsoft 电源状态 GUID](https://learn.microsoft.com/en-us/windows/win32/power/power-setting-guids)。
