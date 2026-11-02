@@ -1,5 +1,6 @@
 """覆盖目录导航的消息边界、明确按钮选择和连续切换；不操作用户窗口。"""
 import ctypes
+from contextlib import ExitStack
 import os
 import sys
 import unittest
@@ -63,6 +64,34 @@ class AddressNavigationTests(unittest.TestCase):
             go.assert_not_called()
         self.assertEqual([c.args[1] for c in self.user.PostMessageW.call_args_list],[0x201,0x202])
         self.user.SendMessageTimeoutW.assert_not_called()
+
+    def test_lazy_address_edit_is_rediscovered_for_a_b_a_navigation(self):
+        # 真实 Photoshop 选择框首次展开前没有 ComboBox / Edit，不能提前放弃。
+        def enumerate_children(hwnd, cb, data):
+            for h in self.classes:
+                if h not in (20, 21, 22) or self.user.PostMessageW.call_count >= 2:
+                    cb(h, 0)
+        self.user.EnumChildWindows.side_effect = enumerate_children
+        with patch.object(i.time, 'sleep'), patch.object(
+            i.FileAppPluginHost, '_invoke_address_go', side_effect=lambda toolbar, check: toolbar == 30 and check()
+        ) as go:
+            for target in (r'C:\测试A', r'C:\测试B', r'C:\测试A'):
+                # 模拟每次导航结束后，宿主销毁地址输入框，下次展开时重新创建。
+                self.user.PostMessageW.reset_mock()
+                self.assertTrue(i.FileAppPluginHost.navigate_dialog_via_address_bar(100, target))
+                self.assertEqual([c.args[1] for c in self.user.PostMessageW.call_args_list], [0x201, 0x202])
+                self.assertEqual(self.value, target)
+        self.assertEqual(go.call_count, 3)
+        self.user.SendMessageW.assert_not_called()
+
+    def test_missing_address_edit_after_activation_remains_safe(self):
+        self.classes.pop(20)
+        with patch.object(i.time, 'sleep'), patch.object(i.FileAppPluginHost, '_invoke_address_go') as go:
+            self.assertFalse(i.FileAppPluginHost.navigate_dialog_via_address_bar(100, r'C:\测试'))
+        go.assert_not_called()
+        self.user.SendMessageTimeoutW.assert_not_called()
+        self.user.SendMessageW.assert_not_called()
+        self.assertEqual([c.args[1] for c in self.user.PostMessageW.call_args_list], [0x201, 0x202])
 
     def test_unknown_edit_or_foreign_toolbar_is_not_used(self):
         for field in ('id','toolbar'):
@@ -204,25 +233,53 @@ class FollowStateTests(unittest.TestCase):
             self.monitor._try_switch_dialog(100,'C:\\A')
         self.assertEqual(self.monitor._switched_dialog_hwnds,{100:'C:\\A'})
 
-    def _run_a_b_a_sequence(self, delayed_b=False):
+    def _run_a_b_a_sequence(self, delayed_b=False, event_mode=False):
         frames=['C:\\A','C:\\B','C:\\A','C:\\A']
+        if event_mode:
+            frames.insert(0,'C:\\A')  # 第一轮无对话框，验证从空闲等待被 SHOW 事件唤醒。
         step=[0]
         current=['C:\\initial']
         self.monitor._running=True
         self.user.GetForegroundWindow.return_value=10
-        self.user.EnumWindows.side_effect=lambda cb,data:cb(100,0)
+        self.user.EnumWindows.side_effect=lambda cb,data:None if event_mode and step[0]==0 else cb(100,0)
         self.user.GetWindowThreadProcessId.side_effect=lambda h,p:setattr(ctypes.cast(p,ctypes.POINTER(i.wintypes.DWORD)).contents,'value',999)
+        def advance():
+            step[0]+=1
+            if delayed_b and step[0]==(3 if event_mode else 2):current[0]='C:\\B'
+            self.clock[0]+=1
+            if step[0]==len(frames):self.monitor.stop()
         def tick(delay):
-            if delay==.15:
-                step[0]+=1
-                if delayed_b and step[0]==2:current[0]='C:\\B'
-                self.clock[0]+=1
-                if step[0]==len(frames):self.monitor._running=False
+            if delay==.15 and not event_mode:
+                advance()
         def navigate(h,target):
             if not (delayed_b and target=='C:\\B'):current[0]=target
             return True
-        with patch.object(i.ShellInterop,'attach_to_default_desktop'),patch.object(i.ole32,'CoInitialize'),patch.object(i.time,'sleep',side_effect=tick),patch.object(i.FileAppPluginHost,'get_window_class',side_effect=lambda h:'#32770' if h==100 else 'CabinetWClass'),patch.object(i.FileAppPluginHost,'_check_is_file_dialog',return_value=True),patch.object(i.FileAppPluginHost,'is_dialog_ready',return_value=True),patch.object(i.FileAppPluginHost,'get_window_title',return_value='选择文件夹'),patch.object(i.FileAppPluginHost,'query_opened_explorer_folders',side_effect=lambda **kw:[('folder',frames[step[0]])]),patch.object(i.FileAppPluginHost,'get_dialog_current_folder',side_effect=lambda h:current[0]),patch.object(i.FileAppPluginHost,'jump_file_dialog_to_path',side_effect=navigate) as jump:
-            self.monitor._poll_loop()
+        with ExitStack() as stack:
+            if event_mode:
+                # 使用真实等待器和事件过滤逻辑，只模拟消息投递与 Explorer/对话框，
+                # 不在用户桌面安装钩子，也不点击或导航真实窗口。
+                waiter=i._WinEventWaiter()
+                stack.callback(waiter.close)
+                stack.enter_context(patch.dict(os.environ,{'LUMIPIN_POLLING':''}))
+                stack.enter_context(patch.object(i,'_WinEventWaiter',return_value=waiter))
+                install=stack.enter_context(patch.object(waiter,'install',return_value=True))
+                stack.enter_context(patch.object(waiter,'track_explorer'))
+                stack.enter_context(patch.object(waiter,'_foreground',return_value=10))
+                stack.enter_context(patch.object(waiter,'_class_of',side_effect=lambda h:'#32770' if h==100 else 'CabinetWClass'))
+                waits=stack.enter_context(patch.object(waiter,'wait',wraps=waiter.wait))
+                def pump():
+                    advance()
+                    event=(i.EVENT_OBJECT_SHOW if step[0]==1 else
+                           i.EVENT_OBJECT_NAMECHANGE if step[0]==2 else i.EVENT_SYSTEM_FOREGROUND)
+                    waiter._on_event(None,event,100 if step[0]==1 else 10,0,0,0,0)
+                stack.enter_context(patch.object(waiter,'_pump',side_effect=pump))
+            with patch.object(i.ShellInterop,'attach_to_default_desktop'),patch.object(i.ole32,'CoInitialize'),patch.object(i.time,'sleep',side_effect=tick),patch.object(i.FileAppPluginHost,'get_window_class',side_effect=lambda h:'#32770' if h==100 else 'CabinetWClass'),patch.object(i.FileAppPluginHost,'_check_is_file_dialog',return_value=True),patch.object(i.FileAppPluginHost,'is_dialog_ready',return_value=True),patch.object(i.FileAppPluginHost,'get_window_title',return_value='选择文件夹'),patch.object(i.FileAppPluginHost,'query_opened_explorer_folders',side_effect=lambda **kw:[('folder',frames[step[0]])]),patch.object(i.FileAppPluginHost,'get_dialog_current_folder',side_effect=lambda h:current[0]),patch.object(i.FileAppPluginHost,'jump_file_dialog_to_path',side_effect=navigate) as jump:
+                self.monitor._poll_loop()
+            if event_mode:
+                install.assert_called_once()
+                self.assertEqual([c.args[0] for c in waits.call_args_list],[2.0,.15,.15,.15,.15])
+                self.assertEqual(waiter.wake_count,5)
+                self.assertIsNone(waiter._wake_event)
         self.assertEqual([c.args[1] for c in jump.call_args_list],['C:\\A','C:\\B','C:\\A'])
         self.assertEqual(self.monitor._switched_dialog_hwnds,{100:'C:\\A'})
         self.user.SetForegroundWindow.assert_not_called()
@@ -233,6 +290,12 @@ class FollowStateTests(unittest.TestCase):
 
     def test_pending_b_finishing_late_does_not_hide_return_to_a(self):
         self._run_a_b_a_sequence(delayed_b=True)
+
+    def test_event_mode_idle_show_then_continuous_a_b_a(self):
+        self._run_a_b_a_sequence(event_mode=True)
+
+    def test_event_mode_delayed_b_still_finishes_at_latest_a(self):
+        self._run_a_b_a_sequence(delayed_b=True,event_mode=True)
 
 
 if __name__=='__main__':

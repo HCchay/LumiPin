@@ -990,12 +990,11 @@ class FileAppPluginHost:
 
         cb = WNDENUMPROC(_enum_child)
         user32.EnumChildWindows(wintypes.HWND(dialog_hwnd), cb, 0)
-        if not breadcrumb[0] or not address_edit[0] or not address_toolbar[0]:
+        if not breadcrumb[0] or not address_toolbar[0]:
             _trace_folder_follow(dialog_hwnd, "address-controls-unavailable", target_dir)
             return False
 
-        edit = wintypes.HWND(address_edit[0])
-        if not user32.IsWindowVisible(edit):
+        if not address_edit[0] or not user32.IsWindowVisible(wintypes.HWND(address_edit[0])):
             # 点击面包屑最右侧空白处，让地址栏切换为可编辑输入框（不抢占系统前台焦点）。
             rc = RECT()
             user32.GetClientRect(wintypes.HWND(breadcrumb[0]), ctypes.byref(rc))
@@ -1006,12 +1005,16 @@ class FileAppPluginHost:
             user32.PostMessageW(wintypes.HWND(breadcrumb[0]), 0x0202, 0, lparam)  # WM_LBUTTONUP
             for _ in range(5):
                 time.sleep(0.03)
-                if user32.IsWindowVisible(edit):
+                # Photoshop 可在首次展开时才创建 Edit，导航后也可能重建；不能沿用旧句柄。
+                address_edit[0] = 0
+                user32.EnumChildWindows(wintypes.HWND(dialog_hwnd), cb, 0)
+                if address_edit[0] and user32.IsWindowVisible(wintypes.HWND(address_edit[0])):
                     break
-        if not user32.IsWindowVisible(edit):
+        if not address_edit[0] or not user32.IsWindowVisible(wintypes.HWND(address_edit[0])):
             _trace_folder_follow(dialog_hwnd, "address-edit-still-hidden", target_dir)
             return False
 
+        edit = wintypes.HWND(address_edit[0])
         path_buf = ctypes.create_unicode_buffer(target_dir)
         handled = ctypes.c_size_t()
         if not user32.SendMessageTimeoutW(
@@ -1218,6 +1221,8 @@ class _WinEventWaiter:
     QS_ALLINPUT = 0x04FF
     PM_REMOVE = 0x0001
     WAIT_OBJECT_0 = 0x0000
+    WAIT_TIMEOUT = 0x0102
+    WAIT_FAILED = 0xFFFFFFFF
 
     def __init__(self) -> None:
         # 使用私有 DLL 对象，避免与模块级 user32 的 argtypes 互相影响（单测也会替换模块级 user32）。
@@ -1259,6 +1264,8 @@ class _WinEventWaiter:
         self._dirty = False
         # 自动复位事件：stop() 时用来立即唤醒等待中的线程
         self._wake_event = k.CreateEventW(None, False, False, None)
+        if not self._wake_event:
+            raise ctypes.WinError(ctypes.get_last_error())
         self.wake_count = 0
 
     def _class_of(self, hwnd: int) -> str:
@@ -1307,9 +1314,13 @@ class _WinEventWaiter:
             except Exception:
                 pass
             self._name_hook = 0
-        self._name_pid = process_id
+        self._name_pid = 0
         if process_id:
             self._name_hook = self._hook(EVENT_OBJECT_NAMECHANGE, process_id)
+            if not self._name_hook:
+                raise ctypes.WinError(ctypes.get_last_error())
+            # 仅记录成功的订阅；失败不能让后续同一进程被误判为已订阅。
+            self._name_pid = process_id
 
     def uninstall(self) -> None:
         self.track_explorer(0)
@@ -1354,6 +1365,12 @@ class _WinEventWaiter:
             )
             if result == self.WAIT_OBJECT_0:
                 return True  # stop() 主动唤醒
+            if result == self.WAIT_TIMEOUT:
+                return False
+            if result == self.WAIT_FAILED:
+                raise ctypes.WinError(ctypes.get_last_error())
+            if result != self.WAIT_OBJECT_0 + 1:
+                raise OSError(f"窗口事件等待返回异常状态：{result}")
 
 
 class FileDialogAutoSwitchMonitor:
@@ -1421,15 +1438,32 @@ class FileDialogAutoSwitchMonitor:
         if os.environ.get("LUMIPIN_POLLING", "").strip() == "1":
             logging.info("对话框跟随：LUMIPIN_POLLING=1，使用固定 150 ms 轮询")
             return
+        waiter = None
         try:
             waiter = _WinEventWaiter()
             if waiter.install():
                 self._waiter = waiter
                 return
-            waiter.close()
             logging.warning("对话框跟随：SetWinEventHook 安装失败，回到固定轮询")
         except Exception:
             logging.exception("对话框跟随：事件订阅初始化失败，回到固定轮询")
+        finally:
+            if waiter is not None and self._waiter is not waiter:
+                try:
+                    waiter.close()
+                except Exception:
+                    logging.exception("对话框跟随：清理未完成的事件订阅失败，保持轮询")
+
+    def _fallback_to_polling(self, reason: str) -> None:
+        """在监控线程内释放事件资源；后续只走固定轮询，避免错误重试空转。"""
+        waiter, self._waiter = self._waiter, None
+        self._burst_until = 0.0
+        try:
+            if waiter is not None:
+                waiter.close()
+        except Exception:
+            logging.exception("对话框跟随：事件资源清理失败，保持轮询")
+        logging.warning("对话框跟随：%s，回到固定 150 ms 轮询", reason)
 
     def _track_foreground_explorer(self, fg_hwnd: int, fg_cls: str) -> None:
         """前台是 Explorer 时订阅其进程的标题变化（切换目录 / 标签页），否则取消订阅。"""
@@ -1441,7 +1475,10 @@ class FileDialogAutoSwitchMonitor:
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(wintypes.HWND(fg_hwnd), ctypes.byref(pid))
             process_id = int(pid.value)
-        waiter.track_explorer(process_id)
+        try:
+            waiter.track_explorer(process_id)
+        except OSError:
+            self._fallback_to_polling("Explorer 标题事件订阅失败")
 
     def _wait(self, active: bool) -> None:
         waiter = self._waiter
@@ -1450,8 +1487,12 @@ class FileDialogAutoSwitchMonitor:
             return
         if not active and time.monotonic() < self._burst_until:
             active = True
-        if waiter.wait(self.ACTIVE_INTERVAL_S if active else self.IDLE_INTERVAL_S):
-            self._burst_until = time.monotonic() + self.EVENT_BURST_S
+        try:
+            if waiter.wait(self.ACTIVE_INTERVAL_S if active else self.IDLE_INTERVAL_S):
+                self._burst_until = time.monotonic() + self.EVENT_BURST_S
+        except OSError:
+            self._fallback_to_polling("系统事件等待失败")
+            time.sleep(self.ACTIVE_INTERVAL_S)
 
     def _try_switch_dialog(self, dlg_hwnd: int, target_folder: str) -> None:
         """失败保持待跟随状态；只在地址匹配后记录成功，重试有间隔。"""

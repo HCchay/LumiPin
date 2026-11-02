@@ -4,7 +4,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -70,6 +70,50 @@ class MonitorWaitTests(unittest.TestCase):
         self.monitor._wait(False)
         self.assertEqual(fake.timeouts, [0.15, 2.0])
 
+    def test_setup_exception_closes_partially_installed_waiter(self):
+        waiter = Mock()
+        waiter.install.side_effect = OSError('second hook failed')
+        with patch.dict(os.environ, {'LUMIPIN_POLLING': ''}), patch.object(i, '_WinEventWaiter', return_value=waiter):
+            self.monitor._setup_waiter()
+        waiter.close.assert_called_once()
+        self.assertIsNone(self.monitor._waiter)
+
+    def test_wait_failure_releases_resources_and_sleeps_on_every_fallback_tick(self):
+        waiter = Mock()
+        waiter.wait.side_effect = OSError('WAIT_FAILED')
+        self.monitor._waiter = waiter
+        with patch.object(i.time, 'sleep') as sleep:
+            self.monitor._wait(False)
+            self.monitor._wait(True)
+        waiter.wait.assert_called_once()
+        waiter.close.assert_called_once()
+        self.assertIsNone(self.monitor._waiter)
+        self.assertEqual([c.args for c in sleep.call_args_list], [(0.15,), (0.15,)])
+
+    def test_title_subscription_failure_falls_back_without_stopping_monitor(self):
+        waiter = Mock()
+        waiter.track_explorer.side_effect = OSError('hook failed')
+        self.monitor._waiter = waiter
+        self.monitor._running = True
+        with patch.object(i, 'user32', Mock()), patch.object(i.time, 'sleep') as sleep:
+            self.monitor._track_foreground_explorer(10, 'CabinetWClass')
+            self.monitor._wait(True)
+        waiter.close.assert_called_once()
+        self.assertTrue(self.monitor._running)
+        self.assertIsNone(self.monitor._waiter)
+        sleep.assert_called_once_with(0.15)
+
+    def test_cleanup_error_does_not_break_polling_fallback(self):
+        waiter = Mock()
+        waiter.wait.side_effect = OSError('wait failed')
+        waiter.close.side_effect = OSError('cleanup failed')
+        self.monitor._waiter = waiter
+        with patch.object(i.time, 'sleep') as sleep, self.assertLogs(level='WARNING'):
+            self.monitor._wait(False)
+            self.monitor._wait(False)
+        self.assertIsNone(self.monitor._waiter)
+        self.assertEqual(sleep.call_count, 2)
+
     def test_event_wake_starts_short_burst(self):
         fake = FakeWaiter([True, False, False])
         self.monitor._waiter = fake
@@ -92,6 +136,32 @@ class RealWaiterTests(unittest.TestCase):
         started = time.monotonic()
         self.assertFalse(self.waiter.wait(0.12))
         self.assertGreaterEqual(time.monotonic() - started, 0.1)
+
+    def test_event_creation_failure_is_reported_before_install(self):
+        user, kernel = Mock(), Mock()
+        kernel.CreateEventW.return_value = 0
+        with patch.object(i.ctypes, 'WinDLL', side_effect=[user, kernel]):
+            with self.assertRaises(OSError):
+                i._WinEventWaiter()
+        user.SetWinEventHook.assert_not_called()
+
+    def test_wait_failed_raises_immediately_without_spin(self):
+        with patch.object(self.waiter, '_pump'), patch.object(self.waiter._u32, 'MsgWaitForMultipleObjects', return_value=self.waiter.WAIT_FAILED) as wait:
+            with self.assertRaises(OSError):
+                self.waiter.wait(5)
+        wait.assert_called_once()
+
+    def test_failed_title_subscription_is_not_cached(self):
+        with patch.object(self.waiter, '_hook', side_effect=[0, 123]), patch.object(self.waiter._u32, 'UnhookWinEvent') as unhook:
+            with self.assertRaises(OSError):
+                self.waiter.track_explorer(321)
+            self.assertEqual(self.waiter._name_pid, 0)
+            self.assertEqual(self.waiter._name_hook, 0)
+            self.waiter.track_explorer(321)
+            self.assertEqual(self.waiter._name_pid, 321)
+            self.assertEqual(self.waiter._name_hook, 123)
+            self.waiter.uninstall()
+            unhook.assert_called_once()
 
     def test_wake_returns_immediately(self):
         self.waiter.wake()
