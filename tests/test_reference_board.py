@@ -3,6 +3,8 @@ import copy
 import json
 from pathlib import Path
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -11,7 +13,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import main
-from PyQt5.QtCore import QMimeData, QPointF, QRect, Qt, QUrl
+from PyQt5.QtCore import QMimeData, QPointF, QRect, QSaveFile, QTimer, Qt, QUrl
 from PyQt5.QtGui import QColor, QImage
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtTest import QTest
@@ -19,6 +21,7 @@ from reference_board import ReferenceBoard
 from reference_document import load_document, save_document
 from capture_overlay import CaptureOverlay
 from config_manager import ConfigManager
+from reference_export import export_png
 
 APP = QApplication.instance() or QApplication([])
 APP.setQuitOnLastWindowClosed(False)
@@ -37,8 +40,115 @@ class ReferenceBoardTests(unittest.TestCase):
 
     def cleanup_board(self):
         self.board.done(0)
+        self.board.export_task.close()
+        self.board.export_task._pool.shutdown(wait=True)
         self.board.deleteLater()
         APP.processEvents()
+
+    def wait_export(self):
+        deadline=time.monotonic()+8
+        while self.board.export_task.busy and time.monotonic()<deadline:
+            QTest.qWait(10)
+        self.assertFalse(self.board.export_task.busy)
+        self.assertIn('已导出',self.board.status.text())
+
+    def test_export_all_png_preserves_layout_alpha_and_does_not_change_project(self):
+        self.board.add_image(self.image('red'),point=QPointF(-100,-50))
+        self.board.add_image(self.image('blue'),point=QPointF(100,-50))
+        states=self.board.item_states()
+        clean=self.board.stack.isClean()
+        path=self.base/'全部.png'
+        self.assertTrue(self.board.export_to(path))
+        self.wait_export()
+        output=QImage(str(path))
+        self.assertEqual((output.width(),output.height()),(360,100))
+        self.assertEqual(output.pixelColor(10,10),QColor('red'))
+        self.assertEqual(output.pixelColor(210,10),QColor('blue'))
+        self.assertEqual(output.pixelColor(180,50).alpha(),0)
+        self.assertEqual(output.pixelColor(0,0),QColor('red'))  # 没有蓝色选中框或控制点。
+        self.assertEqual(self.board.item_states(),states)
+        self.assertEqual(self.board.stack.isClean(),clean)
+        self.assertIsNone(self.board.file_path)
+
+    def test_export_selected_uses_original_pixels_not_preview_or_current_view(self):
+        self.board.add_image(self.image(),point=QPointF(-9000,-9000))
+        image=QImage(2100,1050,QImage.Format_ARGB32)
+        image.fill(QColor('white'))
+        for x in range(90,110):
+            image.setPixelColor(x,100,QColor('black') if x%2 else QColor('red'))
+        item=self.board.add_image(image,point=QPointF(300,200))
+        self.assertEqual(item.pixmap.width(),2048)
+        self.board.view.scale(.1,.1)
+        path=self.base/'选中.png'
+        self.board.export_to(path,selected_only=True)
+        self.wait_export()
+        output=QImage(str(path))
+        self.assertEqual(output.size(),image.size())
+        for x in range(90,110):
+            self.assertEqual(output.pixelColor(x,100),image.pixelColor(x,100))
+
+    def test_export_respects_layer_order(self):
+        self.board.add_image(self.image('red'),point=QPointF(0,0))
+        self.board.add_image(self.image('blue'),point=QPointF(0,0))
+        path=self.base/'叠放.png'
+        self.board.export_to(path)
+        self.wait_export()
+        self.assertEqual(QImage(str(path)).pixelColor(50,50),QColor('blue'))
+
+    def test_export_background_does_not_block_ui_and_close_cancels(self):
+        self.board.add_image(self.image())
+        started=threading.Event()
+        heartbeats=[]
+        def slow(path,layers,assets,cancel):
+            started.set()
+            cancel.wait(4)
+            return export_png(path,layers,assets,cancel)
+        timer=QTimer(self.board)
+        timer.timeout.connect(lambda:heartbeats.append(1))
+        timer.start(10)
+        path=self.base/'取消.png'
+        with patch('reference_board.export_png',side_effect=slow):
+            self.board.export_to(path)
+            QTest.qWait(120)
+            self.assertTrue(started.is_set())
+            self.assertGreater(len(heartbeats),3)
+            self.assertFalse(self.board.export_button.isEnabled())
+            self.assertFalse(self.board.export_to(path))
+            self.board.done(0)
+            self.board.export_task._pool.shutdown(wait=True)
+        timer.stop()
+        self.assertFalse(path.exists())
+
+    def test_export_failed_commit_keeps_existing_file(self):
+        item=self.board.add_image(self.image())
+        path=self.base/'已有.png'
+        original=b'previous file bytes'
+        path.write_bytes(original)
+        class FailedCommit(QSaveFile):
+            def commit(self):
+                return False
+            def errorString(self):
+                return 'test commit failure'
+        with patch('reference_export.QSaveFile',FailedCommit):
+            with self.assertRaisesRegex(OSError,'commit failure'):
+                export_png(path,[(item.asset,0,0,160,100)],self.board.assets)
+        self.assertEqual(path.read_bytes(),original)
+
+    def test_export_large_scene_is_bounded_and_reports_reduction(self):
+        item=self.board.add_image(self.image())
+        with patch('reference_export.MAX_PIXELS',10000),patch('reference_export.MAX_SIDE',200):
+            result=export_png(self.base/'缩小.png',[(item.asset,0,0,160,100),(item.asset,100000,0,160,100)],self.board.assets)
+        self.assertTrue(result['reduced'])
+        self.assertLessEqual(result['width'],200)
+        self.assertLessEqual(result['width']*result['height'],10000)
+
+    def test_export_empty_selection_does_not_open_save_dialog(self):
+        self.board.add_image(self.image())
+        self.board.scene.clearSelection()
+        with patch('reference_board.QFileDialog.getSaveFileName') as dialog:
+            self.board.export_selected()
+        dialog.assert_not_called()
+        self.assertIn('请先选中',self.board.status.text())
 
     def image(self, color='red'):
         image = QImage(160, 100, QImage.Format_RGBA8888)

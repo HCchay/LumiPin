@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 import uuid
 
-from PyQt5.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt, pyqtSignal
+from PyQt5.QtCore import QBuffer, QIODevice, QPoint, QPointF, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QFileDialog, QGraphicsItem, QGraphicsObject, QGraphicsScene, QGraphicsView,
@@ -15,6 +15,9 @@ from pro_features import ProHudDialog, RecorderVectorButton
 from ui_theme import S, is_dark_mode
 from reference_document import load_document, save_document, MAX_IMAGE_BYTES
 from reference_layout import pack_for_viewport
+from background_tasks import LatestTask
+from reference_export import export_png
+from actions_bar import MacVectorMenu
 
 
 def encode_image(image):
@@ -268,10 +271,17 @@ class ReferenceBoard(ProHudDialog):
         self.top_button.setCheckable(True)
         self.top_button.setChecked(True)
         self.top_button.clicked.connect(self.toggle_top)
+        self.export_button = RecorderVectorButton('导出图片', self, icon_name='save')
+        self.export_button.clicked.connect(self.show_export_menu)
+        self.export_task = LatestTask(self, 'LumiReferenceExport')
+        self.export_task.busyChanged.connect(lambda busy: self.export_button.setEnabled(not busy))
+        self.export_task.succeeded.connect(self._export_ready)
+        self.export_task.failed.connect(lambda message: self.status.setText(f'导出失败：{message}'))
+        QApplication.instance().aboutToQuit.connect(self.export_task.close)
         root = QVBoxLayout(self)
         pad = self._shadow_pad
         root.setContentsMargins(pad+S(16), pad+S(12), pad+S(16), pad+S(12))
-        root.addLayout(self.build_hud_header('paste_pin', '#8b6cf5', '参考画布', right_widgets=[self.top_button]))
+        root.addLayout(self.build_hud_header('paste_pin', '#8b6cf5', '参考画布', right_widgets=[self.export_button, self.top_button]))
         toolbar = QHBoxLayout()
         for text, icon, callback in (
             ('添加图片', 'paste_pin', self.choose_images), ('粘贴', 'paste_pin', self.paste),
@@ -297,7 +307,8 @@ class ReferenceBoard(ProHudDialog):
                               ('Ctrl+Shift+S', self.save_as), ('Ctrl+N', self.new), ('Ctrl+Z', self.stack.undo),
                               ('Ctrl+Shift+Z', self.stack.redo), ('Ctrl+Y', self.stack.redo),
                               ('Delete', self.delete_selected), ('Ctrl+A', self.select_all), ('F', self.fit_all),
-                              ('Ctrl+P', self.arrange)):
+                              ('Ctrl+P', self.arrange), ('Ctrl+E', self.export_all),
+                              ('Ctrl+Shift+E', self.export_selected)):
             shortcut = QShortcut(QKeySequence(key), self)
             shortcut.activated.connect(callback)
             self._shortcuts.append(shortcut)
@@ -485,6 +496,58 @@ class ReferenceBoard(ProHudDialog):
         self.stack.setClean()
         self.update_status()
 
+    def show_export_menu(self):
+        menu = MacVectorMenu(parent=self)
+        all_action = menu.add_vector_action('导出全部图片…', icon_name='save')
+        all_action.setEnabled(bool(self.scene.items()))
+        all_action.triggered.connect(self.export_all)
+        selected_action = menu.add_vector_action('导出选中图片…', icon_name='capture')
+        selected_action.setEnabled(bool(self.scene.selectedItems()))
+        selected_action.triggered.connect(self.export_selected)
+        menu.exec_(self.export_button.mapToGlobal(QPoint(0,self.export_button.height())))
+        menu.deleteLater()
+
+    def export_all(self):
+        self._choose_export(False)
+
+    def export_selected(self):
+        self._choose_export(True)
+
+    def _choose_export(self, selected_only):
+        if self.export_task.busy:
+            return
+        items = self.scene.selectedItems() if selected_only else self.scene.items()
+        if not items:
+            self.status.setText('请先选中要导出的图片' if selected_only else '请先加入图片')
+            return
+        suggested = self.file_path.with_suffix('.png') if self.file_path else Path('参考画布.png')
+        path,_ = QFileDialog.getSaveFileName(self, '导出选中图片' if selected_only else '导出全部图片', str(suggested), 'PNG 图片 (*.png)')
+        if path:
+            if not path.lower().endswith('.png'):
+                path += '.png'
+            self.export_to(path, selected_only=selected_only)
+
+    def export_to(self, path, selected_only=False):
+        if self.export_task.busy:
+            return False
+        # GUI 线程只取不可变快照；后台不读取图元，也不使用低分辨率预览缓存。
+        items = [item for item in self.scene.items(Qt.AscendingOrder) if not selected_only or item.isSelected()]
+        if not items:
+            self.status.setText('没有可导出的图片')
+            return False
+        layers = []
+        for item in items:
+            rect = item.mapRectToScene(item.body)
+            layers.append((item.asset,rect.x(),rect.y(),rect.width(),rect.height()))
+        assets = {item.asset:self.assets[item.asset] for item in items}
+        self.status.setText('正在导出 PNG…')
+        self.export_task.start(lambda cancel: export_png(path,layers,assets,cancel))
+        return True
+
+    def _export_ready(self, result):
+        suffix = ' · 已按大图上限等比缩小' if result['reduced'] else ''
+        self.status.setText(f"已导出 {Path(result['path']).name} · {result['width']} × {result['height']}{suffix}")
+
     def save(self):
         if self.file_path:
             try:
@@ -574,6 +637,7 @@ class ReferenceBoard(ProHudDialog):
         except Exception as exc:
             self.status.setText(f'本地恢复副本保存失败，画布已保留：{exc}')
             return
+        self.export_task.cancel()
         super().done(result)
         # 收起后释放图片与撤销历史；下次打开从本地副本恢复。
         self.scene.clear()
