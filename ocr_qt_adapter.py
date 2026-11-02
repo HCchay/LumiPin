@@ -3,6 +3,7 @@ from PyQt5.QtCore import QRect
 from PyQt5.QtGui import QImage
 
 import ocr_engine
+import ocr_worker
 
 
 def image_payload(image):
@@ -23,10 +24,10 @@ def qt_layout(result):
     ]
 
 
-def recognize_with_layout(image, language="auto"):
+def recognize_with_layout(image, language="auto", cancel=None):
     if image.isNull():
         return "", []
-    return qt_layout(ocr_engine.recognize(*image_payload(image), language=language))
+    return qt_layout(ocr_worker.recognize(*image_payload(image), language=language, cancel=cancel))
 
 
 class OcrEngine:
@@ -41,14 +42,14 @@ class OcrEngine:
         return ocr_engine.OcrEngine.preprocess_for_ocr(ocr_engine.image_from_pixels(*image_payload(image)))
 
     @staticmethod
-    def recognize_with_layout_rapidocr(image):
+    def recognize_with_layout_rapidocr(image, cancel=None):
         if image.isNull():
             return "", []
-        return qt_layout(ocr_engine.OcrEngine.recognize_with_layout_rapidocr(
-            ocr_engine.image_from_pixels(*image_payload(image))))
+        return qt_layout(ocr_worker.recognize(*image_payload(image), operation="rapid", cancel=cancel))
 
     @staticmethod
-    def recognize_qimage(image):
+    def recognize_qimage(image, cancel=None):
         if image.isNull():
             return ""
-        return ocr_engine.OcrEngine.recognize_image_text(ocr_engine.image_from_pixels(*image_payload(image)))
+        text, _ = ocr_worker.recognize(*image_payload(image), operation="text", cancel=cancel)
+        return text

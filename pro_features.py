@@ -37,7 +37,8 @@ from recording_store import DiskFrameStore, FrameView, export_gif_stream
 
 # 必须在导入 PyQt5 之前优先加载 onnxruntime，避免 Windows 下 PyQt5 旧版 msvcp140.dll 引发 DLL 初始化冲突
 try:
-    import onnxruntime  # noqa: F401
+    if os.environ.get("LUMIPIN_INPROC_WORKER") == "1":
+        import onnxruntime  # noqa: F401
 except Exception:
     pass
 
@@ -205,10 +206,10 @@ class RecognitionEngine:
     ]
 
     @staticmethod
-    def recognize_with_layout(qimg: QImage, lang_tag: str = "auto") -> Tuple[str, List[Dict]]:
+    def recognize_with_layout(qimg: QImage, lang_tag: str = "auto", cancel=None) -> Tuple[str, List[Dict]]:
         """Qt 兼容入口；算法在无界面依赖的 OCR 核心执行。"""
         from ocr_qt_adapter import recognize_with_layout
-        return recognize_with_layout(qimg, lang_tag)
+        return recognize_with_layout(qimg, lang_tag, cancel=cancel)
 
     @staticmethod
     def detect_text_region_at_point(
@@ -299,12 +300,12 @@ class RecognitionEngine:
         return rcf.toRect()
 
     @staticmethod
-    def recognize_table(qimg: QImage) -> List[List[str]]:
+    def recognize_table(qimg: QImage, cancel=None) -> List[List[str]]:
         """
         【表格识别 (Shift + Q)】：
         利用带坐标的词块与文本行，通过 Y 轴行聚类 + X 轴列边界聚类自动还原二维表格结构。
         """
-        _, blocks = RecognitionEngine.recognize_with_layout(qimg)
+        _, blocks = RecognitionEngine.recognize_with_layout(qimg, cancel=cancel)
         if not blocks:
             return [["（未检测到表格文本，请确保选区包含清晰表格内容）"]]
 
@@ -423,14 +424,14 @@ class RecognitionEngine:
         return table_matrix
 
     @staticmethod
-    def recognize_latex(qimg: QImage) -> str:
+    def recognize_latex(qimg: QImage, cancel=None) -> str:
         """
         【LaTeX 公式识别 (Shift + F)】：
         将截图中的数学公式、希腊字母、上下标、分式、根号、积分求和与矩阵符号转换为标准 LaTeX 代码。
         """
-        raw_text, _ = RecognitionEngine.recognize_with_layout(qimg, "en-US")
+        raw_text, _ = RecognitionEngine.recognize_with_layout(qimg, "en-US", cancel=cancel)
         if OcrEngine.is_error_or_empty_text(raw_text):
-            raw_text, _ = RecognitionEngine.recognize_with_layout(qimg, "auto")
+            raw_text, _ = RecognitionEngine.recognize_with_layout(qimg, "auto", cancel=cancel)
 
         txt = raw_text.strip()
         if OcrEngine.is_error_or_empty_text(txt):
@@ -2546,14 +2547,27 @@ class TableRecognizeDialog(ProHudDialog):
         bot_row.addWidget(close_btn)
         root.addLayout(bot_row)
 
+        self._recognition_closed = False
+        self._result_buttons = (copy_md_btn, copy_tsv_btn, export_btn)
+        for button in self._result_buttons:
+            button.setEnabled(False)
+        self.task = LatestTask(self, "LumiTable")
+        self.task.succeeded.connect(self._table_ready)
+        self.task.failed.connect(self.info_lbl.setText)
         QTimer.singleShot(30, self._populate_table)
 
     def _populate_table(self) -> None:
+        if self._recognition_closed:
+            return
         raw_init = "" if OcrEngine.is_error_or_empty_text(self.initial_text) else self.initial_text
         if raw_init and ("\t" in raw_init or "  " in raw_init):
             matrix = [re.split(r"\t|\s{2,}", line.strip()) for line in raw_init.splitlines() if line.strip()]
+            self._table_ready(matrix)
         else:
-            matrix = RecognitionEngine.recognize_table(self.src_qimg)
+            image = self.src_qimg.copy()
+            self.task.start(lambda cancel: RecognitionEngine.recognize_table(image, cancel=cancel))
+
+    def _table_ready(self, matrix) -> None:
         rows = len(matrix)
         cols = max(len(r) for r in matrix) if rows > 0 else 1
         self.table_widget.setRowCount(rows)
@@ -2562,6 +2576,13 @@ class TableRecognizeDialog(ProHudDialog):
             for c_idx, val in enumerate(row_data):
                 self.table_widget.setItem(r_idx, c_idx, QTableWidgetItem(val))
         self.info_lbl.setText(f"已识别 {rows} 行 × {cols} 列（可直接粘贴至 Excel 或导出文件）")
+        for button in self._result_buttons:
+            button.setEnabled(bool(rows))
+
+    def done(self, result):
+        self._recognition_closed = True
+        self.task.close()
+        super().done(result)
 
     def _collect_matrix(self) -> List[List[str]]:
         rows = self.table_widget.rowCount()
@@ -2690,15 +2711,43 @@ class LatexFormulaDialog(ProHudDialog):
 
         root.addLayout(bot_row)
 
+        self._recognition_closed = False
+        self._result_buttons = (copy_inline_btn, copy_block_btn, pin_btn, copy_raw_btn)
+        for button in self._result_buttons:
+            button.setEnabled(False)
+        self.task = LatestTask(self, "LumiFormula")
+        self.task.succeeded.connect(self._formula_ready)
+        self.task.failed.connect(self._formula_failed)
         QTimer.singleShot(30, self._run_recognize)
 
     def _run_recognize(self) -> None:
-        latex_str = self.initial_text.strip() or RecognitionEngine.recognize_latex(self.src_qimg)
+        if self._recognition_closed:
+            return
+        if self.initial_text.strip():
+            self._formula_ready(self.initial_text.strip())
+            return
+        self.code_edit.setReadOnly(True)
+        image = self.src_qimg.copy()
+        self.task.start(lambda cancel: RecognitionEngine.recognize_latex(image, cancel=cancel))
+
+    def _formula_ready(self, latex_str):
+        self.code_edit.setReadOnly(False)
         self.code_edit.setPlainText(latex_str)
         self._update_formula_preview()
 
+    def _formula_failed(self, message):
+        self.code_edit.setReadOnly(False)
+        self.preview_lbl.setText(message)
+
+    def done(self, result):
+        self._recognition_closed = True
+        self.task.close()
+        super().done(result)
+
     def _update_formula_preview(self) -> None:
         code = self.code_edit.toPlainText().strip()
+        for button in getattr(self, '_result_buttons', ()):
+            button.setEnabled(bool(code))
         if not code:
             self.rendered_card = QImage()
             self.preview_lbl.setText("未识别到公式，可在下方粘贴 LaTeX 源码。")

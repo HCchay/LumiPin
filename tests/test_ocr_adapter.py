@@ -35,16 +35,16 @@ class OcrAdapterTests(unittest.TestCase):
                              'words': [{'text': 'Hello', 'rect': (1, 2, 30, 10)}]}])
         image = QImage(40, 20, QImage.Format_RGBA8888)
         image.fill(QColor('white'))
-        with patch.object(adapter.ocr_engine, 'recognize', return_value=result) as recognize:
+        with patch.object(adapter.ocr_worker, 'recognize', return_value=result) as recognize:
             text, blocks = RecognitionEngine.recognize_with_layout(image, 'ja')
         self.assertEqual(text, 'Hello')
         self.assertEqual(blocks[0]['rect'], QRect(1, 2, 30, 10))
         self.assertEqual(blocks[0]['words'][0]['rect'], QRect(1, 2, 30, 10))
         self.assertEqual(result[1][0]['rect'], (1, 2, 30, 10))
-        self.assertEqual(recognize.call_args.kwargs, {'language': 'ja'})
+        self.assertEqual(recognize.call_args.kwargs, {'language': 'ja', 'cancel': None})
 
     def test_null_images_do_not_start_model(self):
-        with patch.object(adapter.ocr_engine, 'recognize') as recognize:
+        with patch.object(adapter.ocr_worker, 'recognize') as recognize:
             self.assertEqual(RecognitionEngine.recognize_with_layout(QImage()), ('', []))
             self.assertEqual(OcrEngine.recognize_qimage(QImage()), '')
             self.assertEqual(OcrEngine.recognize_with_layout_rapidocr(QImage()), ('', []))

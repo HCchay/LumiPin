@@ -34,7 +34,7 @@ def recognize_image(image, language="auto", cancel=None):
         if key in _ocr_cache:
             _ocr_cache.move_to_end(key)
             return deepcopy(_ocr_cache[key])
-        text, blocks = RecognitionEngine.recognize_with_layout(image, language)
+        text, blocks = RecognitionEngine.recognize_with_layout(image, language, cancel=cancel)
         check_cancelled(cancel)
         if OcrEngine.is_error_or_empty_text(text):
             return "", []

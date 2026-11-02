@@ -12,20 +12,12 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 from PIL import Image
+from ocr_protocol import validate_pixels
 
 
 def image_from_pixels(pixels: bytes, width: int, height: int, stride: int, pixel_format: str = "RGBA") -> Image.Image:
     """按真实行跨度读取像素；不把行尾填充当作图像，也不借用 Qt 内存。"""
-    modes = {"RGBA": ("RGBA", 4), "BGRA": ("RGBA", 4), "RGB": ("RGB", 3), "L": ("L", 1)}
-    if pixel_format not in modes:
-        raise ValueError("不支持的 OCR 像素格式")
-    mode, channels = modes[pixel_format]
-    if any(type(value) is not int for value in (width, height, stride)):
-        raise ValueError("OCR 图像尺寸与行跨度必须为整数")
-    if width <= 0 or height <= 0 or stride < width * channels:
-        raise ValueError("OCR 图像尺寸或行跨度无效")
-    if not isinstance(pixels, bytes) or len(pixels) != stride * height:
-        raise ValueError("OCR 像素长度与尺寸不符")
+    mode = validate_pixels(pixels, width, height, stride, pixel_format)
     return Image.frombytes(mode, (width, height), pixels, "raw", pixel_format, stride, 1)
 
 

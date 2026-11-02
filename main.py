@@ -97,11 +97,12 @@ if __name__ == "__main__" and "--selftest" not in sys.argv:
     if _try_send_ipc_command(_early_cmd or ("autostart" if "--autostart" in sys.argv else "show-dock")):
         sys.exit(0)
 
-# 预加载 onnxruntime 原生运行时，避免 Windows 下与 PyQt5 内置旧版 MSVC DLL 发生加载顺序冲突
-try:
-    import onnxruntime  # noqa: F401
-except Exception:
-    pass
+# 默认由独立 OCR 进程加载模型；仅进程内回退需要在 Qt 前预加载 ONNX DLL。
+if os.environ.get("LUMIPIN_INPROC_WORKER") == "1":
+    try:
+        import onnxruntime  # noqa: F401
+    except Exception:
+        pass
 
 from PyQt5.QtCore import QEasingCurve, QPoint, QPointF, QProcess, QRect, QRectF, Qt, QTimer, QVariantAnimation
 from PyQt5.QtNetwork import QHostAddress, QTcpServer
@@ -2352,6 +2353,8 @@ def main() -> None:
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 
     app = QApplication(sys.argv)
+    from ocr_worker import shutdown as shutdown_ocr_worker
+    app.aboutToQuit.connect(shutdown_ocr_worker)
     app.setApplicationName("LumiPin (流光贴)")
     app.setApplicationDisplayName("LumiPin (流光贴)")
     app.setOrganizationName("LumiPin")

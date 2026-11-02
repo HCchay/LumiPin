@@ -4,14 +4,16 @@ LumiPin 图像处理与识别引擎。
 提供滤镜、长截图特征拼接和本机离线 OCR。
 """
 
+import os
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageFilter
 
-try:
-    import onnxruntime  # noqa: F401
-except Exception:
-    pass
+if os.environ.get("LUMIPIN_INPROC_WORKER") == "1":
+    try:
+        import onnxruntime  # noqa: F401
+    except Exception:
+        pass
 
 from PyQt5.QtCore import QBuffer, QIODevice, QRect
 from PyQt5.QtGui import QImage, QPixmap
