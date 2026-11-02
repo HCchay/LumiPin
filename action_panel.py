@@ -7,6 +7,7 @@ from action_wheel import ActionWheel
 
 
 class ActionPanel(QDialog):
+    stateChanged = pyqtSignal()
     requested = pyqtSignal(str)
     orderChanged = pyqtSignal(object)
     favoriteChanged = pyqtSignal(str)
@@ -196,10 +197,13 @@ class ActionPanel(QDialog):
             self.requested.emit(self.wheel.items[index].id)
 
     def set_busy(self, busy, message=""):
+        changed = self.busy != busy
         self.busy = self.wheel.busy = busy
         self._retry_available = False
         self.wheel.feedback_title = "正在处理" if busy else ""
         self.wheel.feedback_hint = "点击取消" if busy else ""
+        if changed:
+            self.stateChanged.emit()
         self.wheel.setToolTip(message if busy else "点击扇区执行 · 点击中心收起 · 右键收藏、调整顺序与设置")
         self.wheel.update()
 

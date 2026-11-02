@@ -1,15 +1,17 @@
 """动作台宿主：先保存来源，再恢复焦点和读取输入，动作运行与 UI 生命周期分离。"""
 import os
+import logging
 from pathlib import Path
 import time
-from PyQt5.QtCore import QObject, QPoint, QTimer, Qt, pyqtSignal
+from PyQt5.QtCore import QObject, QPoint, QTimer, Qt, QEvent, pyqtSignal
 from PyQt5.QtGui import QImage, QCursor
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QWidget
 from action_context import WindowsInput, WindowContext, ActionContext, SelectionCapture, clipboard_context
 from action_registry import ActionRegistry, EXECUTABLES, transform_text
 from action_mouse import PanelMouseHook
 from action_panel import ActionPanel, ActionTextResult
 from action_settings import action_settings, background_path
+from foreground_events import ForegroundEvents
 from background_tasks import LatestTask
 from photoshop_worker import run_photoshop_action
 from ui_theme import S
@@ -79,11 +81,41 @@ class ActionHub(QObject):
         self.watch = QTimer(self)
         self.watch.setInterval(150)
         self.watch.timeout.connect(self._watch)
+        self._state_update = QTimer(self)
+        self._state_update.setSingleShot(True)
+        self._state_update.setInterval(0)
+        self._state_update.timeout.connect(self._watch)
+        self.foreground = ForegroundEvents(self)
+        self.foreground.changed.connect(self._queue_state_update, Qt.QueuedConnection)
+        self.foreground.failed.connect(self._polling_fallback)
+        self.panel.stateChanged.connect(self._queue_state_update)
+        QApplication.instance().installEventFilter(self)
         self.apply_settings()
         if start:
             self._watch()
             self.mouse.start()
+            if os.environ.get('LUMIPIN_POLLING') == '1':
+                self.watch.start()
+            elif not self.foreground.start():
+                self._polling_fallback()
+
+    def _polling_fallback(self):
+        if not self.closed and not self.watch.isActive():
+            logging.warning('轮盘前台通知异常，回退到 150 ms 状态检查')
             self.watch.start()
+
+    def _queue_state_update(self):
+        if not self.closed and not self._state_update.isActive():
+            self._state_update.start()
+
+    def eventFilter(self, watched, event):
+        # Show/Hide 事件发生时 Qt 可能还未更新 activeModalWidget；下一轮再读取。
+        # 合并同一轮消息，只关注顶层窗口与截图覆盖层，忽略普通控件重绘。
+        if (event.type() in (QEvent.Show, QEvent.Hide, QEvent.WindowBlocked, QEvent.WindowUnblocked)
+                and isinstance(watched, QWidget)
+                and (watched.isWindow() or watched is getattr(self.controller, 'active_overlay', None))):
+            self._queue_state_update()
+        return False
 
     def _blocked(self):
         overlay = getattr(self.controller, "active_overlay", None)
@@ -535,6 +567,9 @@ class ActionHub(QObject):
             return
         self.closed = True
         self.watch.stop()
+        self._state_update.stop()
+        self.foreground.close()
+        QApplication.instance().removeEventFilter(self)
         self.cancel()
         self.selection.close()
         self.worker.close()
