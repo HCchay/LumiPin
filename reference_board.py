@@ -9,7 +9,7 @@ from PyQt5.QtCore import QBuffer, QIODevice, QPoint, QPointF, QRectF, Qt, pyqtSi
 from PyQt5.QtGui import QColor, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QFileDialog, QGraphicsItem, QGraphicsObject, QGraphicsScene, QGraphicsView,
-    QHBoxLayout, QLabel, QMessageBox, QShortcut, QSizeGrip, QUndoCommand, QUndoStack, QVBoxLayout,
+    QHBoxLayout, QInputDialog, QLabel, QMessageBox, QShortcut, QSizeGrip, QUndoCommand, QUndoStack, QVBoxLayout,
 )
 from pro_features import ProHudDialog, RecorderVectorButton
 from ui_theme import S, is_dark_mode
@@ -53,14 +53,21 @@ class ReferenceItem(QGraphicsObject):
     def __init__(self, state, image):
         super().__init__()
         self.uid, self.asset, self.name = state['id'], state['asset'], state.get('name', '')
+        self.group_id, self.group_name = state.get('group_id', ''), state.get('group_name', '')
         self.pixmap = QPixmap.fromImage(image)
         self.body = QRectF(0, 0, min(400, image.width()), min(400, image.width()) * image.height()/image.width())
         self.setFlags(QGraphicsItem.ItemIsMovable | QGraphicsItem.ItemIsSelectable)
-        self.setToolTip(self.name + '\n拖动移动 · 拖右下角缩放 · Ctrl+滚轮缩放选中图片')
+        self.refresh_tooltip()
         self.setPos(state['x'], state['y'])
         self.setScale(state['scale'])
         self.setZValue(state['z'])
         self._resize_origin = None
+
+    def refresh_tooltip(self):
+        if self.group_id:
+            self.setToolTip(f'{self.group_name} · {self.name}\n拖动整组 · Ctrl+滚轮缩放整组 · F2 改名 · Ctrl+Shift+G 解散')
+        else:
+            self.setToolTip(self.name + '\n拖动移动 · 拖右下角缩放 · Ctrl+滚轮缩放选中图片')
 
     def boundingRect(self):
         return self.body.adjusted(-2, -2, 7, 7)
@@ -75,10 +82,11 @@ class ReferenceItem(QGraphicsObject):
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(self.body)
             painter.setBrush(QColor('#1688ff'))
-            painter.drawEllipse(self.body.bottomRight(), 6, 6)
+            if not self.group_id:
+                painter.drawEllipse(self.body.bottomRight(), 6, 6)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton and self.isSelected() and (event.pos()-self.body.bottomRight()).manhattanLength() < 24:
+        if not self.group_id and event.button() == Qt.LeftButton and self.isSelected() and (event.pos()-self.body.bottomRight()).manhattanLength() < 24:
             self._resize_origin = (event.scenePos(), self.scale())
             event.accept()
             return
@@ -101,7 +109,21 @@ class ReferenceItem(QGraphicsObject):
         super().mouseReleaseEvent(event)
 
     def state(self):
-        return dict(id=self.uid, asset=self.asset, name=self.name, x=self.x(), y=self.y(), scale=self.scale(), z=self.zValue())
+        state = dict(id=self.uid, asset=self.asset, name=self.name, x=self.x(), y=self.y(), scale=self.scale(), z=self.zValue())
+        if self.group_id:
+            state.update(group_id=self.group_id, group_name=self.group_name)
+        return state
+
+
+def item_bounds(items):
+    bounds = QRectF()
+    for item in items:
+        bounds = bounds.united(item.sceneBoundingRect())
+    return bounds
+
+
+def group_frame(items):
+    return item_bounds(items).adjusted(-12, -36, 12, 12)
 
 
 class ReferenceView(QGraphicsView):
@@ -121,6 +143,7 @@ class ReferenceView(QGraphicsView):
         self._pan = None
         self._before = None
         self._space = False
+        self._group_drag = None
 
     def drawBackground(self, painter, rect):
         dark = is_dark_mode()
@@ -132,6 +155,40 @@ class ReferenceView(QGraphicsView):
         for x in range(int(rect.width()/step)+2):
             for y in range(int(rect.height()/step)+2):
                 painter.drawPoint(QPointF(left+x*step, top+y*step))
+        for group in self.board.groups().values():
+            frame = group_frame(group)
+            if not frame.intersects(rect):
+                continue
+            selected = any(item.isSelected() for item in group)
+            painter.setPen(QPen(QColor('#8b6cf5' if selected else '#8c96aa'), 0))
+            painter.setBrush(QColor(139,108,245,24 if selected else 10))
+            painter.drawRoundedRect(frame, 8, 8)
+            label = QRectF(frame.x()+10,frame.y()+5,max(1,frame.width()-20),24)
+            painter.setPen(QColor('#d2c4ff' if dark else '#66519b'))
+            text = painter.fontMetrics().elidedText(group[0].group_name, Qt.ElideRight, int(label.width()))
+            painter.drawText(label, Qt.AlignLeft|Qt.AlignVCenter, text)
+
+    def group_at_header(self, point):
+        if self.itemAt(self.mapFromScene(point)) is not None:
+            return []  # 被其他图片遮住的标题不可抢走图片点击。
+        for members in self.board.groups().values():
+            frame = group_frame(members)
+            if QRectF(frame.x(),frame.y(),frame.width(),30).contains(point):
+                return members
+        return []
+
+    def select_group(self, members, modifiers=Qt.NoModifier):
+        remove = bool(modifiers & Qt.ControlModifier) and all(i.isSelected() for i in members)
+        self.scene().blockSignals(True)
+        try:
+            if not modifiers & Qt.ControlModifier and not all(i.isSelected() for i in members):
+                self.scene().clearSelection()
+            for item in members:
+                item.setSelected(not remove)
+        finally:
+            self.scene().blockSignals(False)
+        self.board._selection_changed()
+        return not remove
 
     def drawForeground(self, painter, rect):
         if self.scene().items():
@@ -156,9 +213,33 @@ class ReferenceView(QGraphicsView):
             event.accept()
             return
         self._before = self.board.item_states()
+        if event.button() == Qt.LeftButton:
+            members = self.group_at_header(self.mapToScene(event.pos()))
+            if members:
+                if self.select_group(members,event.modifiers()):
+                    self._group_drag = (self.mapToScene(event.pos()), [(i,QPointF(i.pos())) for i in self.scene().selectedItems()])
+                event.accept()
+                return
+            item = self.itemAt(event.pos())
+            if isinstance(item,ReferenceItem) and item.group_id:
+                if not self.select_group(self.board.groups()[item.group_id],event.modifiers()):
+                    event.accept()
+                    return
+                # 组已按 Ctrl 语义处理选择，避免 Qt 再把被点中的单张取消选中。
+                if event.modifiers() & Qt.ControlModifier:
+                    event.accept()
+                    return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self._group_drag is not None:
+            start, positions = self._group_drag
+            delta = self.mapToScene(event.pos())-start
+            for item,position in positions:
+                item.setPos(position+delta)
+            self.viewport().update()
+            event.accept()
+            return
         if self._pan is not None:
             delta = event.pos()-self._pan
             self._pan = event.pos()
@@ -167,6 +248,8 @@ class ReferenceView(QGraphicsView):
             event.accept()
             return
         super().mouseMoveEvent(event)
+        if self.board.groups():
+            self.viewport().update()
 
     def mouseReleaseEvent(self, event):
         if self._pan is not None:
@@ -174,18 +257,49 @@ class ReferenceView(QGraphicsView):
             self.unsetCursor()
             event.accept()
             return
-        super().mouseReleaseEvent(event)
+        if self._group_drag is not None:
+            self._group_drag = None
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
         if self._before is not None:
             self.board.record_change(self._before, '移动或缩放图片')
             self._before = None
+
+    def mouseDoubleClickEvent(self, event):
+        members = self.group_at_header(self.mapToScene(event.pos()))
+        if members and event.button() == Qt.LeftButton:
+            self.scene().clearSelection()
+            self.select_group(members)
+            self._group_drag = self._before = None
+            self.board.rename_group()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event):
+        members = self.group_at_header(self.mapToScene(event.pos()))
+        item = self.itemAt(event.pos())
+        if members:
+            self.select_group(members)
+        elif isinstance(item,ReferenceItem) and not item.isSelected():
+            self.scene().clearSelection()
+            item.setSelected(True)
+        self.board.show_group_menu(event.globalPos())
+        event.accept()
 
     def wheelEvent(self, event):
         factor = 1.0015 ** event.angleDelta().y()
         selected = self.scene().selectedItems()
         if event.modifiers() & Qt.ControlModifier and selected:
             before = self.board.item_states()
-            for item in selected:
-                item.setScale(max(.05, min(20, item.scale()*factor)))
+            for members in self.board.layout_units(selected):
+                applied = max(max(.05/i.scale() for i in members), min(factor,min(20/i.scale() for i in members)))
+                anchor = item_bounds(members).topLeft()
+                for item in members:
+                    if item.group_id:
+                        item.setPos(anchor+(item.pos()-anchor)*applied)
+                    item.setScale(item.scale()*applied)
             self.board.record_change(before, '缩放图片')
         else:
             zoom = self.transform().m11()
@@ -213,6 +327,7 @@ class ReferenceView(QGraphicsView):
     def focusOutEvent(self, event):
         self._space = False
         self._pan = None
+        self._group_drag = None
         self.unsetCursor()
         super().focusOutEvent(event)
 
@@ -265,7 +380,8 @@ class ReferenceBoard(ProHudDialog):
         self.stack = QUndoStack(self)
         self.stack.setUndoLimit(50)
         self.stack.indexChanged.connect(self.update_status)
-        self.scene.selectionChanged.connect(self.update_status)
+        self._selecting_group = False
+        self.scene.selectionChanged.connect(self._selection_changed)
         self.view = ReferenceView(self)
         self.top_button = RecorderVectorButton('置顶', self, icon_name='pin')
         self.top_button.setCheckable(True)
@@ -273,6 +389,9 @@ class ReferenceBoard(ProHudDialog):
         self.top_button.clicked.connect(self.toggle_top)
         self.export_button = RecorderVectorButton('导出图片', self, icon_name='save')
         self.export_button.clicked.connect(self.show_export_menu)
+        self.group_button = RecorderVectorButton('打组', self, icon_name='table')
+        self.group_button.setToolTip('多选图片后打组（Ctrl+G） · 右键可重命名或解散组')
+        self.group_button.clicked.connect(self.create_group)
         self.export_task = LatestTask(self, 'LumiReferenceExport')
         self.export_task.busyChanged.connect(lambda busy: self.export_button.setEnabled(not busy))
         self.export_task.succeeded.connect(self._export_ready)
@@ -281,7 +400,7 @@ class ReferenceBoard(ProHudDialog):
         root = QVBoxLayout(self)
         pad = self._shadow_pad
         root.setContentsMargins(pad+S(16), pad+S(12), pad+S(16), pad+S(12))
-        root.addLayout(self.build_hud_header('paste_pin', '#8b6cf5', '参考画布', right_widgets=[self.export_button, self.top_button]))
+        root.addLayout(self.build_hud_header('paste_pin', '#8b6cf5', '参考画布', right_widgets=[self.group_button, self.export_button, self.top_button]))
         toolbar = QHBoxLayout()
         for text, icon, callback in (
             ('添加图片', 'paste_pin', self.choose_images), ('粘贴', 'paste_pin', self.paste),
@@ -308,7 +427,8 @@ class ReferenceBoard(ProHudDialog):
                               ('Ctrl+Shift+Z', self.stack.redo), ('Ctrl+Y', self.stack.redo),
                               ('Delete', self.delete_selected), ('Ctrl+A', self.select_all), ('F', self.fit_all),
                               ('Ctrl+P', self.arrange), ('Ctrl+E', self.export_all),
-                              ('Ctrl+Shift+E', self.export_selected)):
+                              ('Ctrl+Shift+E', self.export_selected), ('Ctrl+G', self.create_group),
+                              ('Ctrl+Shift+G', self.ungroup_selected), ('F2', self.rename_group)):
             shortcut = QShortcut(QKeySequence(key), self)
             shortcut.activated.connect(callback)
             self._shortcuts.append(shortcut)
@@ -337,6 +457,106 @@ class ReferenceBoard(ProHudDialog):
     def item_states(self):
         return [item.state() for item in sorted(self.scene.items(), key=lambda i: i.uid)]
 
+    def groups(self):
+        groups = {}
+        for item in self.scene.items():
+            if item.group_id:
+                groups.setdefault(item.group_id,[]).append(item)
+        return groups
+
+    def layout_units(self, items):
+        units = {}
+        for item in sorted(items,key=lambda i:(i.zValue(),i.uid)):
+            key = ('group',item.group_id) if item.group_id else ('image',item.uid)
+            units.setdefault(key,[]).append(item)
+        return list(units.values())
+
+    def _selection_changed(self):
+        if self._selecting_group:
+            return
+        self._selecting_group = True
+        try:
+            selected = {i.group_id for i in self.scene.selectedItems() if i.group_id}
+            for item in self.scene.items():
+                if item.group_id in selected:
+                    item.setSelected(True)
+        finally:
+            self._selecting_group = False
+        self.update_status()
+
+    def create_group(self):
+        members = self.scene.selectedItems()
+        if len(members) < 2:
+            self.status.setText('请先选中至少两张图片，再打组')
+            return
+        name,ok = QInputDialog.getText(self,'创建分组','分组名称：',text=f'分组 {len(self.groups())+1}')
+        if ok:
+            self.group_selected(name)
+
+    def group_selected(self, name):
+        name = name.strip()
+        members = self.scene.selectedItems()
+        if len(members) < 2 or not name or len(name)>80:
+            self.status.setText('请选择至少两张图片，名称需为 1～80 个字符')
+            return False
+        before = self.item_states()
+        group_id = uuid.uuid4().hex
+        for item in members:
+            item.group_id, item.group_name = group_id,name
+            item.refresh_tooltip()
+        self.record_change(before,'创建分组')
+        return True
+
+    def selected_group_id(self):
+        selected = self.scene.selectedItems()
+        groups = {i.group_id for i in selected}
+        return next(iter(groups)) if len(groups)==1 and '' not in groups else None
+
+    def rename_group(self):
+        group_id = self.selected_group_id()
+        if not group_id:
+            self.status.setText('请先选中一个分组')
+            return
+        name,ok = QInputDialog.getText(self,'重命名分组','分组名称：',text=self.groups()[group_id][0].group_name)
+        if ok:
+            self.rename_selected_group(name)
+
+    def rename_selected_group(self, name):
+        name = name.strip()
+        group_id = self.selected_group_id()
+        if not group_id or not name or len(name)>80:
+            self.status.setText('请选择一个分组，名称需为 1～80 个字符')
+            return False
+        before = self.item_states()
+        for item in self.groups()[group_id]:
+            item.group_name = name
+            item.refresh_tooltip()
+        self.record_change(before,'重命名分组')
+        return True
+
+    def ungroup_selected(self):
+        groups = {i.group_id for i in self.scene.selectedItems() if i.group_id}
+        before = self.item_states()
+        for item in self.scene.items():
+            if item.group_id in groups:
+                item.group_id = item.group_name = ''
+                item.refresh_tooltip()
+        self.record_change(before,'解散分组')
+
+    def show_group_menu(self, position):
+        menu = MacVectorMenu(parent=self)
+        create = menu.add_vector_action('打组…  Ctrl+G',icon_name='table')
+        create.setEnabled(len(self.scene.selectedItems())>=2)
+        create.triggered.connect(self.create_group)
+        rename = menu.add_vector_action('重命名分组…  F2',icon_name='edit')
+        rename.setEnabled(bool(self.selected_group_id()))
+        rename.triggered.connect(self.rename_group)
+        dissolve = menu.add_vector_action('解散组  Ctrl+Shift+G',icon_name='table')
+        dissolve.setEnabled(any(i.group_id for i in self.scene.selectedItems()))
+        dissolve.triggered.connect(self.ungroup_selected)
+        menu.exec_(position)
+        menu.deleteLater()
+
     def image_for(self, key):
         if key not in self._images:
             self._images[key] = decode_image(self.assets[key])
@@ -361,7 +581,9 @@ class ReferenceBoard(ProHudDialog):
             return
         count = len(self.scene.items())
         selected = len(self.scene.selectedItems())
-        self.status.setText(f'{count} 张 · 选中 {selected} · {self.view.transform().m11():.0%}   |   滚轮缩放 · 空格/中键平移 · 拖右下角缩放 · Ctrl+Z 撤销')
+        groups = self.groups()
+        self.status.setText(f'{count} 张 · {len(groups)} 组 · 选中 {selected} · {self.view.transform().m11():.0%}   |   滚轮缩放 · 空格/中键平移 · Ctrl+G 打组')
+        self.view.viewport().update()
         title = self.file_path.stem if self.file_path else '参考画布'
         self.hud_title_lbl.setText(title + (' · 已修改' if not self.stack.isClean() else ''))
 
@@ -449,14 +671,16 @@ class ReferenceBoard(ProHudDialog):
             return
         before = self.item_states()
         # 固定排序使连续点击结果稳定，不受上一轮排列后坐标变化影响。
-        items.sort(key=lambda item: (item.zValue(), item.uid))
-        origin = QPointF(min(i.sceneBoundingRect().left() for i in items), min(i.sceneBoundingRect().top() for i in items))
-        sizes = [(item.boundingRect().width()*item.scale(), item.boundingRect().height()*item.scale()) for item in items]
+        units = self.layout_units(items)
+        bounds = [group_frame(unit) if unit[0].group_id else item_bounds(unit) for unit in units]
+        origin = QPointF(min(r.left() for r in bounds), min(r.top() for r in bounds))
+        sizes = [(r.width(),r.height()) for r in bounds]
         viewport = self.view.viewport().size()
         positions = pack_for_viewport(sizes, (max(1, viewport.width()-32), max(1, viewport.height()-32)))
-        for item, (x,y) in zip(items, positions):
-            bounds = item.boundingRect()
-            item.setPos(origin+QPointF(x-bounds.x()*item.scale(), y-bounds.y()*item.scale()))
+        for unit,rect,(x,y) in zip(units,bounds,positions):
+            delta = origin+QPointF(x,y)-rect.topLeft()
+            for item in unit:
+                item.setPos(item.pos()+delta)
         self.record_change(before, '排列图片')
         self.fit_items(items)
 
@@ -468,6 +692,9 @@ class ReferenceBoard(ProHudDialog):
             bounds = QRectF()
             for item in items:
                 bounds = bounds.united(item.sceneBoundingRect())
+            for unit in self.layout_units(items):
+                if unit[0].group_id:
+                    bounds = bounds.united(group_frame(unit))
             viewport = self.view.viewport().size()
             zoom = min(max(1, viewport.width()-32)/bounds.width(), max(1, viewport.height()-32)/bounds.height())
             target = max(.02, min(8, zoom))
@@ -487,7 +714,7 @@ class ReferenceBoard(ProHudDialog):
 
     def document(self):
         center = self.view.mapToScene(self.view.viewport().rect().center())
-        return dict(version=1, items=self.item_states(), view={'center':[center.x(),center.y()], 'zoom':self.view.transform().m11()},
+        return dict(version=2 if self.groups() else 1, items=self.item_states(), view={'center':[center.x(),center.y()], 'zoom':self.view.transform().m11()},
                     always_on_top=self.top_button.isChecked())
 
     def save_to(self, path):

@@ -12,12 +12,13 @@ MAX_DOCUMENT_BYTES = 512 * 1024 * 1024
 
 
 def validate(document, assets):
-    if not isinstance(document, dict) or document.get('version') != 1:
+    if not isinstance(document, dict) or document.get('version') not in (1, 2):
         raise ValueError('不支持的参考画布版本')
     items = document.get('items')
     if not isinstance(items, list) or len(items) > 1000:
         raise ValueError('画布项目数量无效（最多 1000 张）')
     ids = set()
+    groups = {}
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get('id'), str) or item['id'] in ids:
             raise ValueError('画布项目标识无效')
@@ -33,6 +34,15 @@ def validate(document, assets):
                 raise ValueError('画布位置或缩放数据无效')
         if not isinstance(item.get('name', ''), str):
             raise ValueError('画布图片名称无效')
+        if 'group_id' in item or 'group_name' in item:
+            group_id, group_name = item.get('group_id'), item.get('group_name')
+            if not isinstance(group_id, str) or not 1 <= len(group_id) <= 64:
+                raise ValueError('画布分组标识无效')
+            if not isinstance(group_name, str) or not group_name.strip() or len(group_name) > 80:
+                raise ValueError('画布分组名称无效')
+            if group_id in groups and groups[group_id] != group_name:
+                raise ValueError('同一分组的名称不一致')
+            groups[group_id] = group_name
     view = document.get('view', {'center': [0, 0], 'zoom': 1})
     if not isinstance(view, dict):
         raise ValueError('画布视角无效')
