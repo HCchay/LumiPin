@@ -1404,6 +1404,8 @@ class DoubleCtrlHookListener:
         on_ctrl_g: Optional[Callable[[], None]] = None,
         double_tap_interval_sec: float = 0.38,
     ) -> None:
+        # _bridge 必须先于 enabled 赋值：enabled 的 setter 会触发状态同步。
+        self._bridge = None
         self.on_double_ctrl = on_double_ctrl
         self.on_ctrl_g = on_ctrl_g
         self.double_tap_interval_sec = double_tap_interval_sec
@@ -1419,17 +1421,57 @@ class DoubleCtrlHookListener:
         self._last_clean_ctrl_release_time = 0.0
         self._hook_proc_ref: Optional[LowLevelKeyboardProc] = None
 
+    # 独立钩子进程模式下需要同步给子进程；值不变时不产生通信。
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @enabled.setter
+    def enabled(self, value: bool) -> None:
+        if getattr(self, "_enabled", None) != value:
+            self._enabled = value
+            bridge = self._bridge
+            if bridge is not None:
+                bridge.push_state()
+
     def start(self) -> None:
         if self._running:
             return
         self._running = True
+        import input_hook_client
+        bridge = input_hook_client.shared_bridge()
+        if bridge is not None:
+            self._bridge = bridge
+            if bridge.attach("keyboard", self):
+                return
+            self._bridge = None
+        self._start_inproc()
+
+    def _start_inproc(self) -> None:
+        """原有的进程内键盘钩子线程；独立进程不可用或多次异常时回到这里。"""
+        if not self._running or self._thread is not None:
+            return
         self._thread = threading.Thread(
             target=self._message_loop, name="LumiPinDoubleCtrlHook", daemon=True
         )
         self._thread.start()
 
+    def _on_bridge_event(self, message) -> None:
+        """独立钩子进程识别出的双击 Ctrl / Ctrl+G，与原钩子回调一样直接调用回调。"""
+        kind = message[0]
+        try:
+            if kind == "double_ctrl":
+                self.on_double_ctrl()
+            elif kind == "ctrl_g" and self.on_ctrl_g:
+                self.on_ctrl_g()
+        except Exception:
+            pass
+
     def stop(self) -> None:
         self._running = False
+        bridge, self._bridge = self._bridge, None
+        if bridge is not None:
+            bridge.detach("keyboard", self)
         if self._thread_id:
             user32.PostThreadMessageW(self._thread_id, 0x0012, 0, 0)  # WM_QUIT
 

@@ -79,17 +79,66 @@ def extract_icon_png(path, size=32):
 class ExplorerGesture:
     """鼠标钩子只收集坐标，后台用 UI Automation 判断空白区域。"""
     def __init__(self, callback):
+        # _bridge 必须最先设置：下面给属性赋值时会触发状态同步。
+        self._bridge = None
         self.callback = callback
-        self.enabled = True
-        self.middle_enabled = True
+        self._enabled = True
+        self._middle_enabled = True
         self.events = queue.Queue(maxsize=4)
         self.stop_event = threading.Event()
         self.thread_id = 0
         self.error = ""
 
+    # 独立钩子进程模式下，这两个开关需要同步给子进程；值不变时不产生通信。
+    @property
+    def enabled(self):
+        return self._enabled
+
+    @enabled.setter
+    def enabled(self, value):
+        if self._enabled != value:
+            self._enabled = value
+            self._sync()
+
+    @property
+    def middle_enabled(self):
+        return self._middle_enabled
+
+    @middle_enabled.setter
+    def middle_enabled(self, value):
+        if self._middle_enabled != value:
+            self._middle_enabled = value
+            self._sync()
+
+    def _sync(self):
+        bridge = self._bridge
+        if bridge is not None:
+            bridge.push_state()
+
     def start(self):
-        threading.Thread(target=self._hook, daemon=True, name="LumiPinExplorerMouse").start()
+        # 命中检查线程两种模式都需要；鼠标钩子优先交给独立进程。
         threading.Thread(target=self._worker, daemon=True, name="LumiPinExplorerHitTest").start()
+        import input_hook_client
+        bridge = input_hook_client.shared_bridge()
+        if bridge is not None:
+            self._bridge = bridge
+            if bridge.attach("explorer", self):
+                return
+            self._bridge = None
+        self._start_inproc()
+
+    def _start_inproc(self):
+        if self.stop_event.is_set():
+            return
+        threading.Thread(target=self._hook, daemon=True, name="LumiPinExplorerMouse").start()
+
+    def _on_bridge_event(self, message):
+        """独立钩子进程转来的中键事件，与原钩子回调一样只投递到命中检查队列。"""
+        _, x, y, hwnd = message
+        try:
+            self.events.put_nowait((x, y, hwnd))
+        except queue.Full:
+            pass
 
     def accepts_message(self, message):
         return self.enabled and self.middle_enabled and message == 0x207
@@ -167,5 +216,8 @@ if (($c.ControlType -eq [System.Windows.Automation.ControlType]::List) -or (($c.
 
     def stop(self):
         self.stop_event.set()
+        bridge, self._bridge = self._bridge, None
+        if bridge is not None:
+            bridge.detach("explorer", self)
         if self.thread_id:
             ctypes.windll.user32.PostThreadMessageW(self.thread_id, 0x12, 0, 0)

@@ -2360,6 +2360,11 @@ def main() -> None:
     # 统一全局字体与公共控件样式（修复部分标题回退为宋体、下拉框/滚动条原生样式突兀等问题）
     apply_app_theme(app)
 
+    # 全局鼠标 / 键盘钩子放到独立的轻量进程，主界面忙碌时也不会拖慢系统输入；
+    # 设置 LUMIPIN_INPROC_HOOKS=1 可回到进程内模式。必须在创建控制器（各钩子启动）之前调用。
+    import input_hook_client
+    input_hook_client.enable_out_of_process()
+
     controller = LumiPinController(app)
 
     # 仅正常运行时同步，导入模块、测试和 --selftest 不修改系统启动项。

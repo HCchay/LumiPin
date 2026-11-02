@@ -4,46 +4,21 @@ from ctypes import wintypes
 import os
 import threading
 import logging
-from action_context import WindowsInput, INPUT, MOUSEINPUT
-
-
-class MouseGesture:
-    def __init__(self):
-        self.side = None
-        self.right = None
-
-    def feed(self, event, point, button, settings, allowed=True, drag_allowed=True):
-        """返回 (是否吞掉事件, 信号列表)。信号为 open / release / replay_right。"""
-        signals = []
-        if event == "side_down" and allowed and button == settings.get("mouse_button"):
-            self.side = button
-            return True, ["open"]
-        if event == "side_up" and self.side == button:
-            self.side = None
-            return True, ["release"]
-        if event == "right_down" and allowed and drag_allowed and settings.get("right_drag"):
-            self.right = (point, False, max(8, int(settings.get("drag_distance", 24))))
-            return True, []
-        if self.right:
-            start, triggered, threshold = self.right
-            if event == "move":
-                if allowed and not triggered and (point[0]-start[0])**2 + (point[1]-start[1])**2 >= threshold**2:
-                    self.right = (start, True, threshold)
-                    signals.append("open")
-                return False, signals
-            if event == "right_up":
-                self.right = None
-                return True, ["release"] if triggered else ["replay_right"]
-        return False, []
+from action_context import WindowsInput, WindowContext, INPUT, MOUSEINPUT
+# 状态机已移到不依赖 Qt 的 input_gestures，供独立钩子进程复用；这里保留导出，旧的导入路径不变。
+from input_gestures import MouseGesture  # noqa: F401
+import input_hook_client
 
 
 class PanelMouseHook:
     def __init__(self, opened, released, failed, outside=lambda point: None):
+        # _bridge 必须最先设置：下面给属性赋值时会触发状态同步。
+        self._bridge = None
         self.opened, self.released, self.failed = opened, released, failed
         self.outside = outside
-        self.settings = {}
-        self.enabled = True
-        self.panel_visible = False
+        self._settings = {}
+        self._enabled = True
+        self._panel_visible = False
         self.stopped = threading.Event()
         self.ready = threading.Event()
         self.thread_id = 0
@@ -51,11 +26,69 @@ class PanelMouseHook:
         self.gesture = MouseGesture()
         self.source = None
 
+    # 以下三个属性在独立钩子进程模式下需要同步给子进程；值不变时不产生通信。
+    @property
+    def settings(self):
+        return self._settings
+
+    @settings.setter
+    def settings(self, value):
+        self._settings = value
+        self._sync()
+
+    @property
+    def enabled(self):
+        return self._enabled
+
+    @enabled.setter
+    def enabled(self, value):
+        if self._enabled != value:
+            self._enabled = value
+            self._sync()
+
+    @property
+    def panel_visible(self):
+        return self._panel_visible
+
+    @panel_visible.setter
+    def panel_visible(self, value):
+        if self._panel_visible != value:
+            self._panel_visible = value
+            self._sync()
+
+    def _sync(self):
+        bridge = self._bridge
+        if bridge is not None:
+            bridge.push_state()
+
     def start(self):
-        if self.thread:
+        if self.thread or self._bridge is not None:
+            return
+        bridge = input_hook_client.shared_bridge()
+        if bridge is not None:
+            self._bridge = bridge
+            if bridge.attach("panel", self):
+                return
+            self._bridge = None
+        self._start_inproc()
+
+    def _start_inproc(self):
+        """原有的进程内钩子线程；独立进程不可用或多次异常时回到这里。"""
+        if self.thread or self.stopped.is_set():
             return
         self.thread = threading.Thread(target=self._run, daemon=True, name="LumiActionMouse")
         self.thread.start()
+
+    def _on_bridge_event(self, message):
+        """独立钩子进程转来的事件，在桥接接收线程中调用（与原钩子线程一样只发 Qt 信号）。"""
+        kind = message[0]
+        if kind == "open":
+            self.source = WindowContext(*message[1])
+            self.opened(self.source, tuple(message[2]))
+        elif kind == "release":
+            self.released(tuple(message[1]))
+        elif kind == "outside":
+            self.outside(tuple(message[1]))
 
     def _run(self):
         native = WindowsInput()
@@ -132,5 +165,8 @@ class PanelMouseHook:
 
     def stop(self):
         self.stopped.set()
+        bridge, self._bridge = self._bridge, None
+        if bridge is not None:
+            bridge.detach("panel", self)
         if self.thread_id:
             ctypes.WinDLL("user32").PostThreadMessageW(self.thread_id, 0x12, 0, 0)
