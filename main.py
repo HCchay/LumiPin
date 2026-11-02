@@ -11,6 +11,11 @@ import time
 import traceback
 from typing import List, Optional
 
+# 限制 numpy 自带 OpenBLAS 的线程数，必须在任何模块导入 numpy / onnxruntime 之前设置。
+# OpenBLAS 默认按逻辑核数为每个线程预留缓冲区：28 核机器上仅导入 numpy 就会增加约 749 MiB 私有提交内存，
+# 设为 1 后只增加约 10 MiB。本程序没有 np.dot / matmul / linalg 这类 BLAS 运算，OCR 使用 onnxruntime 自己的线程池，不受影响。
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 # 强制将工作目录与模块搜索路径锁定到脚本所在目录，确保从 Quicker 或任意外部路径直接调用均不报错
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 os.chdir(_APP_DIR)
