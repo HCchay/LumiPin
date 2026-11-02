@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import traceback
 import time
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -56,6 +57,227 @@ def working_set():
 class RecordingTests(unittest.TestCase):
     def tearDown(self):
         self.assertEqual(EVENT_ERRORS, [])
+    def test_timeline_render_does_not_decode_on_ui_thread(self):
+        reads=[]
+        class SlowFrames:
+            def __len__(self):return 3
+            def __getitem__(self,index):
+                reads.append(threading.get_ident())
+                time.sleep(.04)
+                return Image.new('RGB',(160,90),'red')
+        slider=pro_features.TrimRangeSlider()
+        slider.resize(400,70)
+        try:
+            slider.set_frames(SlowFrames())
+            from PyQt5.QtGui import QPixmap
+            target=QPixmap(slider.size())
+            began=time.monotonic()
+            slider.render(target)
+            self.assertLess(time.monotonic()-began,.1)
+            deadline=time.monotonic()+3
+            while time.monotonic()<deadline:
+                QTest.qWait(20)
+                slider.render(target)
+                color=target.toImage().pixelColor(200,35)
+                if color.red()>180 and color.green()<90:break
+            self.assertGreater(color.red(),180)
+            self.assertLess(color.green(),90)
+            self.assertNotIn(threading.get_ident(),reads)
+        finally:
+            if hasattr(slider,'_decoder'):slider._decoder.close()
+            slider.deleteLater()
+
+    def test_scrubbing_decodes_in_background_and_latest_frame_wins(self):
+        reads=[]
+        class SlowFrames:
+            def __len__(self):return 3
+            def __getitem__(self,index):
+                reads.append(threading.get_ident())
+                time.sleep(.12)
+                return Image.new('RGB',(160,90),('red','green','blue')[index])
+        dialog=pro_features.ScreenRecorderDialog(QRect(0,0,160,90))
+        dialog.recorded_frames=SlowFrames()
+        try:
+            began=time.monotonic()
+            for index in (0,1,2):dialog._on_trim_preview(index)
+            self.assertLess(time.monotonic()-began,.1)
+            deadline=time.monotonic()+3
+            color=None
+            while time.monotonic()<deadline:
+                QTest.qWait(20)
+                pix=dialog.preview_lbl.pixmap()
+                if pix is not None and not pix.isNull():
+                    color=pix.toImage().pixelColor(pix.width()//2,pix.height()//2)
+                    if color.blue()>200 and color.red()<20:break
+            self.assertIsNotNone(color)
+            self.assertGreater(color.blue(),200)
+            self.assertLess(color.red(),20)
+            self.assertNotIn(threading.get_ident(),reads)
+        finally:
+            dialog.done(0)
+
+    def test_export_and_close_do_not_wait_for_background_video_read(self):
+        import cv2
+        dialog=pro_features.ScreenRecorderDialog(QRect(0,0,160,90))
+        store=dialog.recorded_frames
+        store.append(Image.new('RGB',(160,90),'red'))
+        store.finish()
+        entered,gate=threading.Event(),threading.Event()
+        original=cv2.VideoCapture
+        class SlowCapture:
+            def __init__(self,*args):self.capture=original(*args)
+            def __getattr__(self,name):return getattr(self.capture,name)
+            def read(self):
+                entered.set();gate.wait(3)
+                return self.capture.read()
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                with patch('cv2.VideoCapture',side_effect=SlowCapture):
+                    dialog._on_trim_preview(0)
+                    self.assertTrue(entered.wait(1))
+                    began=time.monotonic()
+                    frames=store[:]
+                    dialog._start_export(frames,str(Path(folder)/'out.gif'),durations=80)
+                    self.assertLess(time.monotonic()-began,.15)
+                    began=time.monotonic();dialog.done(0)
+                    self.assertLess(time.monotonic()-began,.15)
+                    gate.set()
+                    dialog._export_task._pool.shutdown(wait=True)
+                    self.assertTrue(dialog._preview_decoder.wait(5))
+                self.assertEqual(store.disk_bytes,0)
+            finally:
+                gate.set();dialog.done(0)
+                dialog._export_task._pool.shutdown(wait=True)
+                dialog._preview_decoder.wait(5)
+
+    def test_record_again_replaces_old_clip_and_preview(self):
+        dialog=pro_features.ScreenRecorderDialog(QRect(0,0,160,90))
+        old=None
+        try:
+            for option in (dialog.chk_mouse,dialog.chk_key,dialog.chk_camera):option.setChecked(False)
+            for color in ('red','blue'):
+                with patch('pro_features.grab_screen_rect_pil',return_value=Image.new('RGB',(160,90),color)):
+                    dialog._toggle_recording();QTest.qWait(180);dialog._toggle_recording()
+                    deadline=time.monotonic()+5
+                    while dialog.is_recording and time.monotonic()<deadline:QTest.qWait(10)
+                self.assertFalse(dialog.is_recording)
+                self.assertGreater(len(dialog.recorded_frames),0)
+                expected=(255,0,0) if color=='red' else (0,0,255)
+                self.assertEqual(dialog.recorded_frames[0].getpixel((0,0)),expected)
+                if color=='red':old=dialog.recorded_frames
+            self.assertIsNot(old,dialog.recorded_frames)
+            deadline=time.monotonic()+3
+            while time.monotonic()<deadline:
+                QTest.qWait(10)
+                pix=dialog.preview_lbl.pixmap()
+                if pix is not None:
+                    pixel=pix.toImage().pixelColor(pix.width()//2,pix.height()//2)
+                    if pixel.blue()>240 and pixel.red()<10:break
+            self.assertGreater(pixel.blue(),240)
+            self.assertLess(pixel.red(),10)
+            self.assertTrue(old.closed)
+            self.assertEqual(old.disk_bytes,0)
+        finally:
+            dialog.done(0)
+            if dialog._record_session:dialog._record_session.wait(3)
+            dialog._preview_decoder.wait(5)
+
+    def test_empty_recording_clears_old_preview_and_allows_retry(self):
+        from PyQt5.QtGui import QPixmap
+        dialog=pro_features.ScreenRecorderDialog(QRect(0,0,160,90))
+        try:
+            old=QPixmap(160,90);old.fill(pro_features.QColor('red'))
+            dialog.preview_lbl.setPixmap(old)
+            with patch('pro_features.grab_screen_rect_pil',return_value=None):
+                dialog._toggle_recording();QTest.qWait(90);dialog._toggle_recording()
+                deadline=time.monotonic()+3
+                while dialog.is_recording and time.monotonic()<deadline:QTest.qWait(10)
+            self.assertFalse(dialog.is_recording)
+            self.assertIsNone(dialog.preview_lbl.pixmap())
+            self.assertIn('未',dialog.kept_info_lbl.text())
+            self.assertTrue(dialog.rec_btn.isEnabled())
+            self.assertFalse(dialog.export_video_btn.isEnabled())
+        finally:
+            dialog.done(0)
+            if dialog._record_session:dialog._record_session.wait(3)
+            dialog._preview_decoder.wait(3)
+
+    def test_actual_record_button_captures_off_ui_thread_and_stops_into_clip(self):
+        dialog=pro_features.ScreenRecorderDialog(QRect(20,20,160,96))
+        threads=[]
+        frame=Image.new('RGB',(160,96),(18,53,91))
+        def capture(*args):
+            threads.append(threading.get_ident())
+            return frame.copy()
+        try:
+            for option in (dialog.chk_mouse,dialog.chk_key,dialog.chk_camera):
+                option.setChecked(False)
+            with patch('pro_features.grab_screen_rect_pil',side_effect=capture):
+                dialog._toggle_recording()
+                QTest.qWait(350)
+                dialog._toggle_recording()
+                deadline=time.monotonic()+5
+                while getattr(dialog,'_record_stopping',False) and time.monotonic()<deadline:
+                    QTest.qWait(10)
+            self.assertTrue(threads)
+            self.assertNotIn(threading.get_ident(),threads)
+            self.assertFalse(dialog.is_recording)
+            self.assertFalse(dialog.rec_timer.isActive())
+            self.assertGreater(len(dialog.recorded_frames),2)
+            self.assertEqual(len(dialog.frame_times),len(dialog.recorded_frames))
+            self.assertEqual(dialog.recorded_frames[0].tobytes(),frame.tobytes())
+            self.assertTrue(dialog.export_video_btn.isEnabled())
+            self.assertLess(dialog.recorded_frames.disk_bytes,160*96*3*len(dialog.recorded_frames))
+        finally:
+            dialog.done(0)
+            session=getattr(dialog,'_record_session',None)
+            if session:session.wait(3)
+
+    def test_close_interrupts_stalled_encoder_without_waiting_on_ui(self):
+        import subprocess
+        dialog=pro_features.ScreenRecorderDialog(QRect(0,0,512,512))
+        children=[]
+        real_popen=subprocess.Popen
+        entered=threading.Event()
+        def stalled(command,**kwargs):
+            child=real_popen([sys.executable,'-c','import time; time.sleep(60)'],**kwargs)
+            children.append(child);entered.set()
+            return child
+        try:
+            for option in (dialog.chk_mouse,dialog.chk_key,dialog.chk_camera):option.setChecked(False)
+            with patch('pro_features.grab_screen_rect_pil',return_value=Image.new('RGB',(512,512),'red')):
+                with patch('recording_encoded.subprocess.Popen',side_effect=stalled):
+                    dialog._toggle_recording()
+                    QTest.qWait(150)
+                    self.assertTrue(entered.is_set())
+                    started=time.monotonic();dialog.done(0)
+                    self.assertLess(time.monotonic()-started,.3)
+                    self.assertTrue(dialog._record_session.wait(3))
+            self.assertTrue(all(child.poll() is not None for child in children))
+            self.assertTrue(dialog.recorded_frames.closed)
+            self.assertEqual(dialog.recorded_frames.disk_bytes,0)
+        finally:
+            dialog.done(0)
+            if dialog._record_session:dialog._record_session.wait(3)
+
+    def test_overlay_options_can_change_while_worker_is_recording(self):
+        dialog=pro_features.ScreenRecorderDialog(QRect(0,0,640,360))
+        try:
+            for option in (dialog.chk_mouse,dialog.chk_key,dialog.chk_camera):option.setChecked(False)
+            frame=Image.new('RGB',(640,360),(12,34,56))
+            with patch('pro_features.grab_screen_rect_pil',return_value=frame):
+                dialog._toggle_recording();QTest.qWait(180)
+                dialog.chk_camera.setChecked(True);QTest.qWait(180)
+                dialog._toggle_recording()
+                deadline=time.monotonic()+5
+                while dialog._record_stopping and time.monotonic()<deadline:QTest.qWait(10)
+            self.assertEqual(dialog.recorded_frames[0].tobytes(),frame.tobytes())
+            self.assertNotEqual(dialog.recorded_frames[-1].tobytes(),frame.tobytes())
+            self.assertEqual(dialog.frame_times,sorted(dialog.frame_times))
+        finally:
+            dialog.done(0)
+            if dialog._record_session:dialog._record_session.wait(3)
+
     def test_pixels_trim_reset_and_cleanup(self):
         with tempfile.TemporaryDirectory() as folder:
             store = DiskFrameStore(folder, reserve_bytes=0)
@@ -145,6 +367,9 @@ class RecordingTests(unittest.TestCase):
             self.assertAlmostEqual(fps, 20)
             self.assertEqual([image.getpixel((0, 0))[0] for image in frames], [50, 50, 100, 150])
             dialog._show_frame_at(3)
+            deadline=time.monotonic()+3
+            while dialog.preview_lbl.pixmap() is None and time.monotonic()<deadline:QTest.qWait(10)
+            self.assertIsNotNone(dialog.preview_lbl.pixmap())
             self.assertFalse(dialog.preview_lbl.pixmap().isNull())
             with tempfile.TemporaryDirectory() as folder:
                 path = str(Path(folder) / "out.mp4")
@@ -178,6 +403,9 @@ class RecordingTests(unittest.TestCase):
             self.assertFalse(dialog.rec_timer.isActive())
             self.assertEqual(len(dialog.recorded_frames), 1)
             self.assertEqual(dialog.clip_info_lbl.text(), "缓存磁盘已满")
+            deadline=time.monotonic()+3
+            while dialog.preview_lbl.pixmap() is None and time.monotonic()<deadline:QTest.qWait(10)
+            self.assertIsNotNone(dialog.preview_lbl.pixmap())
             self.assertFalse(dialog.preview_lbl.pixmap().isNull())
             dialog._preview_target_area = lambda: QSize(1000, 800)
             for i in range(16):

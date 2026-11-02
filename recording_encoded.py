@@ -4,6 +4,7 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
 import shutil
+import os
 import subprocess
 import tempfile
 import threading
@@ -31,11 +32,19 @@ class _Encoder:
         self.timed_out = False
         self.stopped = threading.Event()
         self.errors = tempfile.TemporaryFile()
+        self.job = None
         try:
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                 stderr=self.errors, bufsize=0,
-                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) | (0x4 if os.name == 'nt' else 0))
+            if os.name == 'nt':
+                from spine_export import _WindowsJob
+                self.job = _WindowsJob(self.process)
         except Exception:
+            if hasattr(self, 'process'):
+                if self.process.poll() is None:
+                    self.process.kill()
+                self.process.wait(timeout=3)
             self.errors.close()
             raise
         self.watcher = threading.Thread(target=self._watch, name='LumiRecordEncoderWatch', daemon=True)
@@ -76,6 +85,9 @@ class _Encoder:
 
     def close(self):
         self.stopped.set()
+        if self.job:
+            self.job.close()
+            self.job = None
         if self.process.poll() is None:
             self.process.kill()
         self.process.wait(timeout=3)
@@ -110,6 +122,7 @@ class EncodedFrameStore(Sequence):
         self._length = 0
         self._pending = 0
         self._encoder = None
+        self._finishing = None
         self._temporary = None
         self._current = None
         self._size = None
@@ -197,6 +210,7 @@ class EncodedFrameStore(Sequence):
             if self._encoder is None:
                 return
             encoder, self._encoder = self._encoder, None
+            self._finishing = encoder
             try:
                 encoder.finish()
                 if not self._current.exists() or not self._current.stat().st_size:
@@ -210,6 +224,17 @@ class EncodedFrameStore(Sequence):
             except Exception:
                 self._discard_current()
                 raise
+            finally:
+                self._finishing = None
+
+    def interrupt(self):
+        """取消时不等待写入锁，仅中断本缓存拥有的编码器管道。"""
+        encoder = self._encoder or self._finishing
+        if encoder and encoder.process.poll() is None:
+            try:
+                encoder.process.kill()
+            except OSError:
+                pass
 
     def _discard_current(self):
         if self._encoder is not None:
@@ -222,9 +247,10 @@ class EncodedFrameStore(Sequence):
         self._length = self._count
 
     def __getitem__(self, index):
+        # 切片只记录索引，不应等待后台解码器或磁盘读取锁。
+        if isinstance(index, slice):
+            return FrameView(self, range(len(self))[index])
         with self._lock:
-            if isinstance(index, slice):
-                return FrameView(self, range(len(self))[index])
             self.finish()
             if index < 0:
                 index += len(self)
@@ -245,12 +271,21 @@ class EncodedFrameStore(Sequence):
                 while len(self._captures) > 2:
                     self._captures.popitem(last=False)[1].release()
             self._captures.move_to_end(segment)
+            positioned = True
             if round(capture.get(cv2.CAP_PROP_POS_FRAMES)) != local_index:
-                if not capture.set(cv2.CAP_PROP_POS_FRAMES, local_index):
-                    raise OSError('无法定位录屏帧')
-            success, frame = capture.read()
+                positioned = capture.set(cv2.CAP_PROP_POS_FRAMES, local_index)
+            success, frame = capture.read() if positioned else (False, None)
             if not success:
-                raise OSError('录制视频片段不完整')
+                # 某些单帧 Matroska 的索引回跳失败；重新打开并顺序读到目标，
+                # 片段本身有固定帧数上限，不读取整段录屏到内存。
+                capture.release()
+                capture = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG,
+                    [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 3000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 3000])
+                self._captures[segment] = capture
+                for _ in range(local_index+1):
+                    success, frame = capture.read()
+                    if not success:
+                        raise OSError('录制视频片段不完整')
             image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
             if image.size != self._size:
                 image = image.crop((0, 0, *self._size))

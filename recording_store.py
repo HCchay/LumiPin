@@ -79,9 +79,10 @@ class DiskFrameStore(Sequence):
             self.disk_bytes += length
 
     def __getitem__(self, index):
+        # 切片只记录索引，不应等待后台解码器或磁盘读取锁。
+        if isinstance(index, slice):
+            return FrameView(self, range(len(self))[index])
         with self._lock:
-            if isinstance(index, slice):
-                return FrameView(self, range(len(self))[index])
             offset, length, size, mode = self._entries[index]
             if self._dirty and self._file is not None:
                 self._file.flush()

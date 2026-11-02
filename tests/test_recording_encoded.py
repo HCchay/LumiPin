@@ -35,6 +35,20 @@ class EncodedStoreTests(unittest.TestCase):
                 store.close()
             self.assertFalse(list(Path(folder).iterdir()))
 
+    def test_single_frame_segment_can_be_revisited_repeatedly(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store=EncodedFrameStore(folder,reserve_bytes=0)
+            try:
+                frame=Image.new('RGB',(100,80),(17,29,91))
+                store.append(frame)
+                for _ in range(4):
+                    self.assertEqual(store[0].tobytes(),frame.tobytes())
+                store.append(Image.new('RGB',(100,80),'blue'))
+                self.assertEqual(store[1].getpixel((1,1)),(0,0,255))
+                self.assertEqual(store[0].tobytes(),frame.tobytes())
+            finally:
+                store.close()
+
     def test_reader_keeps_clip_alive_until_export_releases_it(self):
         with tempfile.TemporaryDirectory() as folder:
             store=EncodedFrameStore(folder,reserve_bytes=0)

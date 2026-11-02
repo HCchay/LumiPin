@@ -16,6 +16,7 @@ LumiPin (流光贴) · 图像识别、翻译、录制与导出面板
 """
 
 import csv
+import ctypes
 import html
 import io
 import json
@@ -34,6 +35,9 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 from recording_store import DiskFrameStore, FrameView, export_gif_stream
+from recording_encoded import EncodedFrameStore
+from recording_session import RecordingSession
+from recording_preview import RecordingDecoder
 
 # 必须在导入 PyQt5 之前优先加载 onnxruntime，避免 Windows 下 PyQt5 旧版 msvcp140.dll 引发 DLL 初始化冲突
 try:
@@ -3081,8 +3085,11 @@ class TrimRangeSlider(QWidget):
 
     HIT_NONE, HIT_START, HIT_END, HIT_BODY, HIT_PLAYHEAD = 0, 1, 2, 3, 4
 
-    def __init__(self, parent: Optional[QWidget] = None):
+    def __init__(self, parent: Optional[QWidget] = None, decoder=None):
         super().__init__(parent)
+        self._decoder = decoder if decoder is not None else RecordingDecoder(self)
+        self._decoder.ready.connect(self._strip_ready)
+        self._strip_generation = 0
         self._frames: List[Image.Image] = []
         self._count = 0
         self._start = 0
@@ -3107,6 +3114,8 @@ class TrimRangeSlider(QWidget):
     def set_frames(self, frames: List[Image.Image]) -> None:
         """载入录制帧并默认保留全部；传入空列表则回到未录制的占位状态"""
         # 保留惰性帧序列；转成 list 会把整段磁盘缓存重新加载到内存。
+        self._decoder.cancel('strip')
+        self._strip_generation += 1
         self._frames = frames
         self._count = len(self._frames)
         self._start = 0
@@ -3339,37 +3348,55 @@ class TrimRangeSlider(QWidget):
         event.accept()
 
     # ---------------- 绘制 ----------------
+    def _strip_ready(self, result):
+        kind, key, image, error = result
+        if kind != 'strip' or key != self._strip_key:
+            return
+        if error:
+            self.setToolTip('缩略图读取失败：' + error)
+            return
+        self._strip_cache = QPixmap.fromImage(image)
+        self.update()
+
     def _ensure_strip(self, w: int, h: int) -> QPixmap:
-        """按轨道尺寸生成帧缩略图胶片条，尺寸或帧数不变时复用缓存"""
-        key = (w, h, self._count)
+        """绘制只取缓存；解码和拼图在串行工作线程完成。"""
+        key = (self._strip_generation, w, h, self._count)
         if self._strip_cache is not None and self._strip_key == key:
             return self._strip_cache
         strip = QPixmap(max(1, w), max(1, h))
-        strip.fill(QColor("#0f172a"))
-        if self._count > 0:
-            fw, fh = self._frames[0].size
-            tile_w = max(float(S(28)), h * fw / max(1, fh))
+        strip.fill(QColor('#0f172a'))
+        self._strip_cache, self._strip_key = strip, key
+        frames, count, min_width = self._frames, self._count, S(28)
+        if not count:
+            return strip
+        def build(cancel):
+            check_cancelled(cancel)
+            fw, fh = frames[0].size
+            tile_w = max(float(min_width), h * fw / max(1, fh))
             tiles = max(1, min(48, int(math.ceil(w / tile_w))))
             tile_w = w / float(tiles)
-            p = QPainter(strip)
-            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-            for i in range(tiles):
-                idx = min(self._count - 1, int((i + 0.5) * self._count / tiles))
-                frame = self._frames[idx]
-                # 先按比例铺满格子再居中裁切，避免缩略图被拉伸变形
-                scale = max(tile_w / fw, h / max(1, fh))
-                tw, th = max(1, int(fw * scale + 0.5)), max(1, int(fh * scale + 0.5))
-                thumb = frame.resize((tw, th), Image.Resampling.BILINEAR)
-                left = max(0, (tw - int(math.ceil(tile_w))) // 2)
-                top = max(0, (th - h) // 2)
-                thumb = thumb.crop((left, top, left + int(math.ceil(tile_w)), top + h))
-                p.drawImage(QPointF(i * tile_w, 0), pil_to_qimage(thumb.convert("RGBA")))
-                if i > 0:
-                    p.setPen(QPen(QColor(255, 255, 255, 60), 1))
-                    p.drawLine(QPointF(i * tile_w, 0), QPointF(i * tile_w, h))
-            p.end()
-        self._strip_cache = strip
-        self._strip_key = key
+            image = QImage(max(1, w), max(1, h), QImage.Format_ARGB32_Premultiplied)
+            image.fill(QColor('#0f172a'))
+            painter = QPainter(image)
+            try:
+                for i in range(tiles):
+                    check_cancelled(cancel)
+                    idx = min(count - 1, int((i + 0.5) * count / tiles))
+                    frame = frames[idx]
+                    scale = max(tile_w / fw, h / max(1, fh))
+                    tw, th = max(1, int(fw * scale + .5)), max(1, int(fh * scale + .5))
+                    thumb = frame.resize((tw, th), Image.Resampling.BILINEAR)
+                    left = max(0, (tw - int(math.ceil(tile_w))) // 2)
+                    top = max(0, (th - h) // 2)
+                    thumb = thumb.crop((left, top, left + int(math.ceil(tile_w)), top + h))
+                    painter.drawImage(QPointF(i * tile_w, 0), pil_to_qimage(thumb.convert('RGBA')))
+                    if i > 0:
+                        painter.setPen(QPen(QColor(255, 255, 255, 60), 1))
+                        painter.drawLine(QPointF(i * tile_w, 0), QPointF(i * tile_w, h))
+            finally:
+                painter.end()
+            return image
+        self._decoder.request('strip', key, build)
         return strip
 
     def paintEvent(self, event) -> None:
@@ -3484,6 +3511,91 @@ class TrimRangeSlider(QWidget):
         inner_knob.addEllipse(knob_c, knob_r, knob_r)
         p.fillPath(inner_knob, QColor("#ffffff"))
         p.end()
+
+
+def paint_recording_overlays(pil_frame, mouse_position, keys_list, need_cam, rate):
+    """只绘制 QImage，不访问 QWidget；可在采集工作线程运行。"""
+    w, h = pil_frame.size
+    lx, ly = mouse_position if mouse_position is not None else (-9999, -9999)
+    mouse_in = 0 <= lx < w and 0 <= ly < h
+    if not mouse_in and not keys_list and not need_cam:
+        return pil_frame
+
+    qimg = pil_to_qimage(pil_frame)
+    p = QPainter(qimg)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setRenderHint(QPainter.TextAntialiasing, True)
+    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+
+    # 1. 纯矢量鼠标位置柔和光环与外圈奇偶矢量环
+    if mouse_in:
+        r = max(8.0, 15.0 * rate)
+        center = QPointF(float(lx), float(ly))
+
+        halo = QRadialGradient(center, r * 1.25)
+        halo.setColorAt(0.0, QColor(250, 204, 21, 130))
+        halo.setColorAt(0.72, QColor(250, 204, 21, 80))
+        halo.setColorAt(1.0, QColor(250, 204, 21, 0))
+        p.setPen(Qt.NoPen)
+        p.setBrush(halo)
+        p.drawEllipse(center, r * 1.25, r * 1.25)
+
+        ring = QPainterPath()
+        ring.setFillRule(Qt.OddEvenFill)
+        ring.addEllipse(center, r, r)
+        ring.addEllipse(center, max(1.0, r - 1.8), max(1.0, r - 1.8))
+        p.fillPath(ring, QColor(234, 88, 12, 225))
+
+        p.setBrush(QColor(239, 68, 68, 245))
+        p.drawEllipse(center, 3.2, 3.2)
+
+    # 2. 纯矢量键盘按键 HUD 胶囊
+    if keys_list:
+        key_txt = " + ".join(keys_list)
+        font = make_font(11, bold=True)
+        p.setFont(font)
+        tw = p.fontMetrics().horizontalAdvance(key_txt)
+        pill_w = float(tw + 26)
+        pill_h = 28.0
+        pill_rc = QRectF(12.0, float(h) - pill_h - 12.0, pill_w, pill_h)
+        paint_dark_hud_card(p, pill_rc, pill_h * 0.5, shadow=True, alpha=230)
+        p.setPen(QColor("#F5F5F7"))
+        p.drawText(pill_rc, Qt.AlignCenter, key_txt)
+
+    # 3. 纯矢量摄像头画中画 (PiP) 圆角悬浮视窗
+    if need_cam:
+        pip_w = float(min(156, max(92, w // 4)))
+        pip_h = round(pip_w * 0.72)
+        pip_rc = QRectF(float(w) - pip_w - 12.0, float(h) - pip_h - 12.0, pip_w, pip_h)
+        pip_r = 10.0
+        paint_dark_hud_card(p, pip_rc, pip_r, shadow=True, alpha=240)
+
+        # 蓝色高光矢量内框
+        pip_ring = QPainterPath()
+        pip_ring.setFillRule(Qt.OddEvenFill)
+        pip_ring.addRoundedRect(pip_rc, pip_r, pip_r)
+        in_pip = pip_rc.adjusted(1.5, 1.5, -1.5, -1.5)
+        pip_ring.addRoundedRect(in_pip, max(1.0, pip_r - 1.5), max(1.0, pip_r - 1.5))
+        p.fillPath(pip_ring, QColor(10, 132, 255, 220))
+
+        # 左上角 LIVE 绿点 + 矢量摄像机与文案
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#30D158"))
+        p.drawEllipse(QPointF(pip_rc.left() + 12.0, pip_rc.top() + 12.0), 3.5, 3.5)
+
+        cam_icon_rc = QRectF(pip_rc.center().x() - 9.0, pip_rc.center().y() - 15.0, 18.0, 18.0)
+        paint_vector_icon(p, "video", "#64D2FF", cam_icon_rc)
+
+        p.setFont(make_font(9, bold=True))
+        p.setPen(QColor("#EBEBF5"))
+        p.drawText(
+            QRectF(pip_rc.left(), pip_rc.center().y() + 4.0, pip_rc.width(), 18.0),
+            Qt.AlignCenter,
+            "CAM PiP LIVE",
+        )
+
+    p.end()
+    return qimage_to_pil(qimg)
 
 
 def _find_ffmpeg() -> Optional[str]:
@@ -3804,6 +3916,8 @@ class ScreenRecorderDialog(QDialog):
 
     exportProgress = pyqtSignal(int, int)
     exportStopped = pyqtSignal()
+    recordPreview = pyqtSignal(object)
+    recordFinished = pyqtSignal(object)
 
     CLIP_HINT_TEXT = "拖动两端手柄确认首帧 / 尾帧 · 点击「播放」或按空格键预览"
 
@@ -3823,8 +3937,18 @@ class ScreenRecorderDialog(QDialog):
         self._export_task.busyChanged.connect(self._export_busy)
         self.exportProgress.connect(self._export_progress)
         self.exportStopped.connect(self._export_stopped)
-        self.recorded_frames = DiskFrameStore()
-        self._frame_finalizer = weakref.finalize(self, self.recorded_frames.close)
+        self._raw_recording = os.environ.get('LUMIPIN_RAW_RECORDING') == '1'
+        self.recorded_frames = DiskFrameStore() if self._raw_recording else EncodedFrameStore()
+        self._record_session = None
+        self._record_stopping = False
+        self._record_closing = False
+        self.recordPreview.connect(self._record_preview_ready)
+        self.recordFinished.connect(self._record_finished)
+        self._preview_decoder = RecordingDecoder(self)
+        self._preview_decoder.ready.connect(self._preview_ready)
+        self._preview_key = None
+        self._preview_generation = 0
+        self._frame_finalizer = weakref.finalize(self, self._preview_decoder.retire, self.recorded_frames)
         self.is_recording = False
         self.is_playing = False
         self.trim_start_idx = 0
@@ -3952,7 +4076,7 @@ class ScreenRecorderDialog(QDialog):
         self.play_btn.clicked.connect(self._toggle_playback)
         track_row.addWidget(self.play_btn)
 
-        self.trim_slider = TrimRangeSlider(self.clip_box)
+        self.trim_slider = TrimRangeSlider(self.clip_box, decoder=self._preview_decoder)
         self.trim_slider.rangeChanged.connect(self._on_trim_changed)
         self.trim_slider.previewRequested.connect(self._on_trim_preview)
         track_row.addWidget(self.trim_slider, 1)
@@ -4004,6 +4128,11 @@ class ScreenRecorderDialog(QDialog):
         bot_row.addWidget(close_btn)
         root.addLayout(bot_row)
 
+        self._record_options = [None]
+        for option in (self.chk_mouse, self.chk_key, self.chk_camera):
+            option.toggled.connect(self._sync_record_options)
+        self.mouse_speed_combo.currentIndexChanged.connect(self._sync_record_options)
+        self._sync_record_options()
         self.rec_timer = QTimer(self)
         # 使用高精度多媒体定时器（1ms 级精度），避免默认 CoarseTimer（15.6ms 粒度）造成采样抖动与漏帧
         self.rec_timer.setTimerType(Qt.PreciseTimer)
@@ -4201,14 +4330,22 @@ class ScreenRecorderDialog(QDialog):
         self.play_timer.start(wait_ms)
 
     def _toggle_recording(self) -> None:
-        if self._export_running:
+        if self._export_running or self._record_stopping:
             return
         self._stop_playback()
         if not self.is_recording:
             self._on_fps_changed()
-            self.recorded_frames.clear()
+            self._preview_decoder.cancel()
+            self._preview_generation += 1
+            self._preview_key = None
+            self._frame_finalizer()
+            self.recorded_frames = DiskFrameStore() if self._raw_recording else EncodedFrameStore()
+            self._frame_finalizer = weakref.finalize(self, self._preview_decoder.retire, self.recorded_frames)
             self.frame_times.clear()
             self._preview_cache.clear()
+            self.preview_lbl.setPixmap(None)
+            self.preview_lbl.setText('正在等待录制画面…')
+            self.preview_lbl.set_playback_state(False, False)
             self.playhead_idx = 0
             self._rec_started_at = time.perf_counter()
             self._last_preview_t = 0.0
@@ -4229,141 +4366,111 @@ class ScreenRecorderDialog(QDialog):
             self.region_overlay.set_state(RecordRegionOverlay.STATE_RECORDING)
             self.region_overlay.update_status(0.0, 0)
             self.update()
-            # 点击开始时立即抓取第 1 帧，避免等待第一个定时器周期导致开头漏画面
-            self._capture_tick()
-            if self.is_recording:
-                self.rec_timer.start(self.frame_interval_ms)
+            if self._raw_recording:
+                self._capture_tick()
+                if self.is_recording:
+                    self.rec_timer.start(self.frame_interval_ms)
+            else:
+                self.recorded_frames.fps = self.target_fps
+                session = RecordingSession(
+                    self.recorded_frames, self._record_capture_source(), fps=self.target_fps,
+                    queue_frames=max(1,min(3,32*1024*1024//max(1,self.target_rect.width()*self.target_rect.height()*4))),
+                    notify=lambda: self.recordPreview.emit(session), finished=lambda: self.recordFinished.emit(session))
+                self._record_session = session
+                session.start()
+        elif self._record_session is not None and not self._record_session.done:
+            self._record_stopping = True
+            self.rec_btn.setEnabled(False)
+            self.rec_btn.setText('正在完成录制…')
+            self._record_session.stop()
         else:
-            self.is_recording = False
-            self.rec_timer.stop()
-            self.fps_combo.setEnabled(True)
-            self.rec_btn.set_danger_mode(False)
-            self.rec_btn.setText("● 重新录制")
-            total = len(self.recorded_frames)
-            if self.frame_times:
-                elapsed = max(0.0, self.frame_times[-1] - self._rec_started_at)
-                self.region_overlay.update_status(elapsed, total)
-            self.region_overlay.set_state(RecordRegionOverlay.STATE_STOPPED)
-            self.clip_hint_lbl.show()
-            self.chk_loop.show()
-            self.update()
-            if total > 0:
-                self.clip_info_lbl.setText("录制后剪辑与预览")
-                self.playhead_idx = 0
-                # 默认保留全部帧，set_frames 内部会回调 _on_trim_changed 刷新信息
-                self.trim_slider.set_frames(self.recorded_frames)
-                self.trim_slider.setFocus(Qt.OtherFocusReason)
-                self._set_export_enabled(True)
-                self._show_frame_at(0, fast=False)
+            self._finish_recording_ui()
 
-    def _paint_vector_frame_overlays(
-        self,
-        pil_frame: Image.Image,
-        need_mouse: bool,
-        need_key: bool,
-        need_cam: bool,
-    ) -> Image.Image:
-        """
-        使用 QPainter 纯矢量渲染引擎绘制录制画面内的：
-        1. 鼠标高亮光环（QRadialGradient 连续径向渐变 + Odd-Even 矢量环，告别 PIL.ImageDraw 锯齿椭圆）；
-        2. 键盘修饰键悬浮 HUD 胶囊（paint_dark_hud_card + 抗锯齿矢量文字，告别 PIL 1-bit 点阵字体）；
-        3. 摄像头画中画 (PiP) 悬浮视窗（纯矢量圆角视窗 + 矢量摄像机图标 + LIVE 徽章）。
-        """
-        w, h = pil_frame.width, pil_frame.height
-        gpos = QCursor.pos() if need_mouse else QPoint(-9999, -9999)
-        lx = gpos.x() - self.target_rect.x()
-        ly = gpos.y() - self.target_rect.y()
-        mouse_in = need_mouse and (0 <= lx < w and 0 <= ly < h)
+    def _finish_recording_ui(self):
+        self._record_stopping = False
+        self.rec_btn.setEnabled(True)
+        self.is_recording = False
+        self.rec_timer.stop()
+        self.fps_combo.setEnabled(True)
+        self.rec_btn.set_danger_mode(False)
+        self.rec_btn.setText("● 重新录制")
+        total = len(self.recorded_frames)
+        if self.frame_times:
+            elapsed = max(0.0, self.frame_times[-1] - self._rec_started_at)
+            self.region_overlay.update_status(elapsed, total)
+        self.region_overlay.set_state(RecordRegionOverlay.STATE_STOPPED)
+        self.clip_hint_lbl.show()
+        self.chk_loop.show()
+        self.update()
+        if total > 0:
+            self.clip_info_lbl.setText("录制后剪辑与预览")
+            self.playhead_idx = 0
+            # 默认保留全部帧，set_frames 内部会回调 _on_trim_changed 刷新信息
+            self.trim_slider.set_frames(self.recorded_frames)
+            self.trim_slider.setFocus(Qt.OtherFocusReason)
+            self._set_export_enabled(True)
+            self._show_frame_at(0, fast=False)
+        else:
+            self.preview_lbl.setPixmap(None)
+            self.preview_lbl.setText('未录到画面，请重新录制')
+            self.kept_info_lbl.setText('未录到画面')
+            self.clip_hint_lbl.setText('请检查录制区域后重试')
+            self._set_export_enabled(False)
 
-        keys_list: List[str] = []
-        if need_key:
-            mods = QApplication.keyboardModifiers()
-            if mods & Qt.ControlModifier:
-                keys_list.append("Ctrl")
-            if mods & Qt.ShiftModifier:
-                keys_list.append("Shift")
-            if mods & Qt.AltModifier:
-                keys_list.append("Alt")
+    def _sync_record_options(self, *args):
+        self._record_options[0] = (self.chk_mouse.isChecked(), self.chk_key.isChecked(),
+                                   self.chk_camera.isChecked(), float(self.mouse_speed_combo.currentData() or 1))
 
-        if not mouse_in and not keys_list and not need_cam:
-            return pil_frame
+    def _record_capture_source(self):
+        rectangle = (self.target_rect.x(), self.target_rect.y(), self.target_rect.width(), self.target_rect.height())
+        options = self._record_options
+        def capture():
+            image = grab_screen_rect_pil(*rectangle)
+            if image is None:
+                return None
+            mouse_on, key_on, camera_on, rate = options[0]
+            mouse, keys = None, []
+            if mouse_on or key_on:
+                from win_utils import user32, POINT
+                if mouse_on:
+                    point = POINT()
+                    if user32.GetCursorPos(ctypes.byref(point)):
+                        mouse = (point.x-rectangle[0], point.y-rectangle[1])
+                if key_on:
+                    keys = [name for code,name in ((0x11,'Ctrl'),(0x10,'Shift'),(0x12,'Alt'))
+                            if user32.GetAsyncKeyState(code) & 0x8000]
+            return paint_recording_overlays(image, mouse, keys, camera_on, rate)
+        return capture
 
-        qimg = pil_to_qimage(pil_frame)
-        p = QPainter(qimg)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setRenderHint(QPainter.TextAntialiasing, True)
-        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    def _record_preview_ready(self, session):
+        if session is not self._record_session:
+            return
+        preview = session.take_preview()
+        if preview is None or self._record_closing or not self.is_recording:
+            return
+        image, stamp, count = preview
+        self._rec_started_at = session.started_at
+        elapsed = max(0, stamp-session.started_at)
+        fps = (count-1)/elapsed if elapsed > .25 and count > 1 else self.target_fps
+        self.clip_info_lbl.setText(f'正在录制中… {int(elapsed//60):02d}:{int(elapsed%60):02d} · 已捕获 {count} 帧 ({fps:.0f} FPS)')
+        self.region_overlay.update_status(elapsed,count)
+        self._show_pil_frame(image, fast=True)
 
-        # 1. 纯矢量鼠标位置柔和光环与外圈奇偶矢量环
-        if mouse_in:
-            rate = float(self.mouse_speed_combo.currentData() or 1.0)
-            r = max(8.0, 15.0 * rate)
-            center = QPointF(float(lx), float(ly))
+    def _record_finished(self, session):
+        if session is not self._record_session or self._record_closing:
+            return
+        self.frame_times = list(session.frame_times)
+        self._rec_started_at = session.started_at
+        self._finish_recording_ui()
+        if session.error:
+            self.clip_info_lbl.setText(f'{session.error} · 已保留 {len(self.recorded_frames)} 帧')
 
-            halo = QRadialGradient(center, r * 1.25)
-            halo.setColorAt(0.0, QColor(250, 204, 21, 130))
-            halo.setColorAt(0.72, QColor(250, 204, 21, 80))
-            halo.setColorAt(1.0, QColor(250, 204, 21, 0))
-            p.setPen(Qt.NoPen)
-            p.setBrush(halo)
-            p.drawEllipse(center, r * 1.25, r * 1.25)
-
-            ring = QPainterPath()
-            ring.setFillRule(Qt.OddEvenFill)
-            ring.addEllipse(center, r, r)
-            ring.addEllipse(center, max(1.0, r - 1.8), max(1.0, r - 1.8))
-            p.fillPath(ring, QColor(234, 88, 12, 225))
-
-            p.setBrush(QColor(239, 68, 68, 245))
-            p.drawEllipse(center, 3.2, 3.2)
-
-        # 2. 纯矢量键盘按键 HUD 胶囊
-        if keys_list:
-            key_txt = " + ".join(keys_list)
-            font = make_font(11, bold=True)
-            p.setFont(font)
-            tw = p.fontMetrics().horizontalAdvance(key_txt)
-            pill_w = float(tw + 26)
-            pill_h = 28.0
-            pill_rc = QRectF(12.0, float(h) - pill_h - 12.0, pill_w, pill_h)
-            paint_dark_hud_card(p, pill_rc, pill_h * 0.5, shadow=True, alpha=230)
-            p.setPen(QColor("#F5F5F7"))
-            p.drawText(pill_rc, Qt.AlignCenter, key_txt)
-
-        # 3. 纯矢量摄像头画中画 (PiP) 圆角悬浮视窗
-        if need_cam:
-            pip_w = float(min(156, max(92, w // 4)))
-            pip_h = round(pip_w * 0.72)
-            pip_rc = QRectF(float(w) - pip_w - 12.0, float(h) - pip_h - 12.0, pip_w, pip_h)
-            pip_r = 10.0
-            paint_dark_hud_card(p, pip_rc, pip_r, shadow=True, alpha=240)
-
-            # 蓝色高光矢量内框
-            pip_ring = QPainterPath()
-            pip_ring.setFillRule(Qt.OddEvenFill)
-            pip_ring.addRoundedRect(pip_rc, pip_r, pip_r)
-            in_pip = pip_rc.adjusted(1.5, 1.5, -1.5, -1.5)
-            pip_ring.addRoundedRect(in_pip, max(1.0, pip_r - 1.5), max(1.0, pip_r - 1.5))
-            p.fillPath(pip_ring, QColor(10, 132, 255, 220))
-
-            # 左上角 LIVE 绿点 + 矢量摄像机与文案
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#30D158"))
-            p.drawEllipse(QPointF(pip_rc.left() + 12.0, pip_rc.top() + 12.0), 3.5, 3.5)
-
-            cam_icon_rc = QRectF(pip_rc.center().x() - 9.0, pip_rc.center().y() - 15.0, 18.0, 18.0)
-            paint_vector_icon(p, "video", "#64D2FF", cam_icon_rc)
-
-            p.setFont(make_font(9, bold=True))
-            p.setPen(QColor("#EBEBF5"))
-            p.drawText(
-                QRectF(pip_rc.left(), pip_rc.center().y() + 4.0, pip_rc.width(), 18.0),
-                Qt.AlignCenter,
-                "CAM PiP LIVE",
-            )
-
-        p.end()
-        return qimage_to_pil(qimg)
+    def _paint_vector_frame_overlays(self, pil_frame, need_mouse, need_key, need_cam):
+        position = QCursor.pos() if need_mouse else None
+        mouse = (position.x()-self.target_rect.x(), position.y()-self.target_rect.y()) if position else None
+        mods = QApplication.keyboardModifiers() if need_key else Qt.NoModifier
+        keys = [name for flag,name in ((Qt.ControlModifier,'Ctrl'),(Qt.ShiftModifier,'Shift'),(Qt.AltModifier,'Alt')) if mods & flag]
+        return paint_recording_overlays(pil_frame, mouse, keys, need_cam, float(self.mouse_speed_combo.currentData() or 1))
 
     def _capture_tick(self) -> None:
         pil_frame = grab_screen_rect_pil(
@@ -4462,28 +4569,46 @@ class ScreenRecorderDialog(QDialog):
         return area
 
     def _show_frame_at(self, idx: int, fast: bool = False) -> None:
-        """按帧索引显示画面，非快速模式下自动缓存缩放后的 QPixmap，让循环播放与拖动游标零延迟"""
-        if not (0 <= idx < len(self.recorded_frames)):
-            return
-        if fast:
-            self._show_pil_frame(self.recorded_frames[idx], fast=True)
+        """只提交最新帧；磁盘读取、解码和缩放均不占用界面线程。"""
+        if self._record_closing or not (0 <= idx < len(self.recorded_frames)):
             return
         area = self._preview_target_area()
         if area != self._preview_cache_area:
             self._preview_cache.clear()
             self._preview_cache_area = QSize(area)
+        key = (self._preview_generation, idx, area.width(), area.height())
+        previous = self._preview_key
+        self._preview_key = key
         pix = self._preview_cache.get(idx)
-        if pix is None:
-            pil_img = self.recorded_frames[idx]
-            qimg = pil_to_qimage(pil_img)
-            pix = QPixmap.fromImage(qimg).scaled(area, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            # 预览缓存限制为约 32 MiB，避免高 DPI 下数百张 QPixmap 占满内存。
-            budget = 32 * 1024 * 1024
-            cost = pix.width() * pix.height() * 4
-            while self._preview_cache and sum(p.width() * p.height() * 4 for p in self._preview_cache.values()) + cost > budget:
-                self._preview_cache.pop(next(iter(self._preview_cache)))
-            if cost <= budget:
-                self._preview_cache[idx] = pix
+        if pix is not None:
+            self._preview_decoder.cancel('frame')
+            self.preview_lbl.setPixmap(pix)
+            return
+        if key == previous:
+            return
+        frames = self.recorded_frames
+        def decode(cancel):
+            check_cancelled(cancel)
+            frame = frames[idx]
+            check_cancelled(cancel)
+            return pil_to_qimage(frame).scaled(area, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self._preview_decoder.request('frame', key, decode)
+
+    def _preview_ready(self, result):
+        kind, key, image, error = result
+        if kind != 'frame' or key != self._preview_key or self._record_closing:
+            return
+        if error:
+            self._preview_key = None
+            self.clip_hint_lbl.setText('预览读取失败：' + error)
+            return
+        pix = QPixmap.fromImage(image)
+        budget = 32 * 1024 * 1024
+        cost = pix.width() * pix.height() * 4
+        while self._preview_cache and sum(p.width() * p.height() * 4 for p in self._preview_cache.values()) + cost > budget:
+            self._preview_cache.pop(next(iter(self._preview_cache)))
+        if cost <= budget:
+            self._preview_cache[key[1]] = pix
         self.preview_lbl.setPixmap(pix)
 
     def _show_pil_frame(self, pil_img: Image.Image, fast: bool = False) -> None:
@@ -4595,7 +4720,7 @@ class ScreenRecorderDialog(QDialog):
     def _start_export(self, frames, file_path, fps=None, durations=None):
         if self._export_running:
             return
-        release = self.recorded_frames.retain_reader()
+        store = self.recorded_frames
         self._export_running = True
         self.cancel_export_btn.setEnabled(True)
         self.clip_hint_lbl.setText("正在准备导出…")
@@ -4608,7 +4733,7 @@ class ScreenRecorderDialog(QDialog):
                     self.exportProgress.emit(done, total)
                 except RuntimeError:
                     pass
-        def work(cancel):
+        def encode(cancel):
             folder = os.path.dirname(os.path.abspath(file_path))
             fd, temporary = tempfile.mkstemp(prefix=".LumiPin-export-", suffix=os.path.splitext(file_path)[1], dir=folder)
             os.close(fd)
@@ -4625,9 +4750,15 @@ class ScreenRecorderDialog(QDialog):
             finally:
                 if os.path.exists(temporary):
                     os.unlink(temporary)
+        def work(cancel):
+            release = store.retain_reader()
+            try:
+                check_cancelled(cancel)
+                return encode(cancel)
+            finally:
+                release()
         self._export_task.start(work)
         def finished(future):
-            release()
             try:
                 self.exportStopped.emit()
             except RuntimeError:
@@ -4658,6 +4789,7 @@ class ScreenRecorderDialog(QDialog):
 
     def done(self, result: int) -> None:
         """无论点「关闭」、按 Esc 还是右上角 ×，都先停止采样与预览播放，并收起录制区域指示框"""
+        self._record_closing = True
         self._stop_playback()
         self.rec_timer.stop()
         self.is_recording = False
@@ -4665,6 +4797,19 @@ class ScreenRecorderDialog(QDialog):
         self.region_overlay.close()
         self._export_task.close()
         self.trim_slider.set_frames([])
-        self._frame_finalizer()
+        self._preview_decoder.cancel()
+        if self._record_session is not None and not self._record_session.done:
+            self._record_session.cancel()
+            self._frame_finalizer.detach()  # 会话工作线程负责最终关闭缓存。
+        else:
+            future = self._export_task.future
+            if future is not None and not future.done():
+                # 导出可能尚在等待读取锁：先等它结束，再释放对应录制缓存。
+                store, decoder = self.recorded_frames, self._preview_decoder
+                self._frame_finalizer.detach()
+                future.add_done_callback(lambda _future: decoder.retire(store))
+            else:
+                self._frame_finalizer()
+        self._preview_decoder.close()
         self._preview_cache.clear()
         super().done(result)

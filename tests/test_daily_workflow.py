@@ -271,12 +271,12 @@ class DailyWorkflowTests(unittest.TestCase):
             dialog._start_export(store[:], str(path), durations=80)
             self.assertTrue(entered.wait(1))
             dialog.done(0)
-            self.assertTrue(store.closed)
-            self.assertIsNotNone(store._file)
+            self.assertGreater(store.disk_bytes, 0)
             gate.set()
             dialog._export_task._pool.shutdown(wait=True)
             APP.processEvents()
-        self.assertIsNone(store._file)
+        wait_until(lambda: store.disk_bytes == 0)
+        self.assertTrue(store.closed)
         self.assertFalse(path.exists())
 
     def test_failed_export_preserves_destination_and_restores_controls(self):
