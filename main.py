@@ -48,6 +48,7 @@ CLI_COMMANDS = (
     "close-pins",
     "settings",
     "config",
+    "restart",
     "quit",
     "exit",
 )
@@ -87,7 +88,8 @@ def _try_send_ipc_command(cmd: str) -> bool:
 # 若非自检模式且后台已有 LumiPin 实例在运行，直接瞬时投递指令并退出（零延迟响应 Quicker）
 if __name__ == "__main__" and "--selftest" not in sys.argv:
     _early_cmd = _parse_cli_command(sys.argv)
-    if _try_send_ipc_command(_early_cmd or "show-dock"):
+    # 登录启动只确保常驻，不改变已运行实例的工作台显示状态。
+    if _try_send_ipc_command(_early_cmd or ("autostart" if "--autostart" in sys.argv else "show-dock")):
         sys.exit(0)
 
 # 预加载 onnxruntime 原生运行时，避免 Windows 下与 PyQt5 内置旧版 MSVC DLL 发生加载顺序冲突
@@ -96,7 +98,7 @@ try:
 except Exception:
     pass
 
-from PyQt5.QtCore import QEasingCurve, QPoint, QPointF, QRect, QRectF, Qt, QTimer, QVariantAnimation
+from PyQt5.QtCore import QEasingCurve, QPoint, QPointF, QProcess, QRect, QRectF, Qt, QTimer, QVariantAnimation
 from PyQt5.QtNetwork import QHostAddress, QTcpServer
 from PyQt5.QtGui import (
     QColor,
@@ -128,6 +130,7 @@ from actions_bar import paint_vector_icon
 from brand_icon import paint_brand_logo_vector
 from capture_overlay import CaptureOverlay, LongShotDialog
 from config_manager import ConfigManager
+import startup_manager
 from pin_window import OcrResultDialog, PinWindow
 from search_ui import SearchSettingsPage
 from search_hub import SearchHub
@@ -647,7 +650,7 @@ class ConfigurationWindow(DarkHudDialog):
         self._sidebar_w = S(204)
         self.setWindowTitle("LumiPin (流光贴) · 系统设置")
         pad = self._shadow_pad
-        self.resize(S(760) + pad * 2, S(590) + pad * 2)
+        self.resize(S(760) + pad * 2, S(634) + pad * 2)
 
         root_row = QHBoxLayout(self)
         root_row.setContentsMargins(pad, pad, pad, pad)
@@ -737,6 +740,15 @@ class ConfigurationWindow(DarkHudDialog):
             self.cmb_theme_mode.setCurrentIndex(idx_theme)
         self.cmb_theme_mode.currentIndexChanged.connect(self._on_theme_combo_changed)
         self._add_card_row(card_dock_vbox, "外观主题风格", self.cmb_theme_mode, add_divider=True)
+
+        self.chk_autostart = MacToggleSwitch("", card_dock)
+        self.chk_autostart.setToolTip("登录 Windows 后自动运行；保存设置后生效。")
+        try:
+            self.chk_autostart.setChecked(startup_manager.is_enabled())
+        except OSError as exc:
+            self.chk_autostart.setChecked(False)
+            self.chk_autostart.setToolTip(f"无法读取启动项：{exc}")
+        self._add_card_row(card_dock_vbox, "开机自动启动", self.chk_autostart, add_divider=True)
 
         self.chk_show_dock = MacToggleSwitch("", card_dock)
         self.chk_show_dock.setChecked(bool(self.config.get("System.ShowFloatingDock", True)))
@@ -1037,6 +1049,13 @@ class ConfigurationWindow(DarkHudDialog):
             from PyQt5.QtWidgets import QMessageBox
             QMessageBox.warning(self, "设置未保存", str(exc))
             return
+        try:
+            startup_manager.set_enabled(self.chk_autostart.isChecked())
+        except OSError as exc:
+            from PyQt5.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "设置未保存", f"无法更新开机启动项：{exc}")
+            return
+        self.config.set("System.AutoStart", self.chk_autostart.isChecked(), auto_save=False)
         self.config.set("Search", search_settings, auto_save=False)
         self.config.set("Actions", actions_settings, auto_save=False)
         chosen_theme = str(self.cmb_theme_mode.currentData() or "system")
@@ -1838,6 +1857,8 @@ class LumiPinController:
             self.close_all_pins()
         elif low in ("settings", "config"):
             self.open_settings()
+        elif low == "restart":
+            self.quit_app(restart=True)
         elif low in ("quit", "exit"):
             self.quit_app()
 
@@ -1944,6 +1965,13 @@ class LumiPinController:
         act_about.triggered.connect(lambda checked=False: self.show_about())
 
         self.tray_menu.addSeparator()
+
+        act_restart = self.tray_menu.add_vector_action(
+            "重新启动 LumiPin",
+            icon_name="history",
+            icon_color=Theme.HUD_ICON,
+        )
+        act_restart.triggered.connect(lambda checked=False: self.quit_app(restart=True))
 
         act_quit = self.tray_menu.add_vector_action(
             "退出 LumiPin (流光贴)",
@@ -2280,9 +2308,17 @@ class LumiPinController:
 
         dlg.exec_()
 
-    def quit_app(self) -> None:
+    def quit_app(self, *, restart: bool = False) -> None:
         if not self.actions.prepare_quit():
             return
+        restart_command = None
+        if restart:
+            try:
+                restart_command = startup_manager.launch_arguments()
+            except OSError as exc:
+                self.hud_toast.show_toast("无法重新启动", str(exc), duration_ms=4500)
+                return
+        self._restart_command = restart_command
         self.actions.close()
         self.search.close()
         if hasattr(self, "_theme_watch_timer") and self._theme_watch_timer.isActive():
@@ -2320,6 +2356,15 @@ def main() -> None:
     apply_app_theme(app)
 
     controller = LumiPinController(app)
+
+    # 仅正常运行时同步，导入模块、测试和 --selftest 不修改系统启动项。
+    if "--selftest" not in sys.argv:
+        try:
+            startup_manager.sync_startup(controller.config)
+        except OSError as exc:
+            print(f"[AutoStart] {exc}")
+            QTimer.singleShot(0, lambda: controller.hud_toast.show_toast(
+                "开机自动启动未生效", "请在首选项设置中重新开启。", duration_ms=4500))
 
     # 若通过 Quicker / 命令行冷启动并附带了动作指令，在事件循环启动后立即执行该动作
     init_cmd = _parse_cli_command(sys.argv)
@@ -2473,7 +2518,16 @@ def main() -> None:
 
         QTimer.singleShot(150, controller.quit_app)
 
-    sys.exit(app.exec_())
+    exit_code = app.exec_()
+    # 先结束事件循环、释放 IPC 和热键，再启动新实例，避免被旧实例拦截。
+    restart_command = getattr(controller, "_restart_command", None)
+    if restart_command:
+        started, _ = QProcess.startDetached(restart_command[0], restart_command[1:], _APP_DIR)
+        if not started:
+            from PyQt5.QtWidgets import QMessageBox
+            QMessageBox.warning(None, "重新启动失败", "LumiPin 已退出，但未能重新启动。请通过桌面快捷方式打开。")
+            exit_code = 1
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

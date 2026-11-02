@@ -21,6 +21,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "Version": "2.5.0.0",
         "Language": "zh_CN",
         "ShowTrayIcon": True,
+        "AutoStart": True,  # 当前用户登录 Windows 时自动启动
         "ShowFloatingDock": True,
         "DockCloseAction": "ask",  # "ask" | "hide_dock" | "quit_app"
         "ThemeMode": "system",     # "system" (跟随系统) | "dark" (深色) | "light" (浅色)
