@@ -6,7 +6,7 @@ import shutil
 import uuid
 
 from PyQt5.QtCore import QBuffer, QEvent, QIODevice, QPoint, QPointF, QRectF, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPen, QPixmap
+from PyQt5.QtGui import QColor, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QFileDialog, QGraphicsItem, QGraphicsObject, QGraphicsScene, QGraphicsView,
     QHBoxLayout, QInputDialog, QLabel, QMessageBox, QShortcut, QSizeGrip, QUndoCommand, QUndoStack, QVBoxLayout,
@@ -18,6 +18,7 @@ from reference_layout import pack_for_viewport
 from background_tasks import LatestTask
 from reference_export import export_png
 from reference_jobs import ReferenceJobs
+from reference_preview import DetailCache, THUMB_BUDGET, decode_preview as decode_image
 from task_control import TaskCancelled, check_cancelled
 from actions_bar import MacVectorMenu
 
@@ -35,29 +36,14 @@ def encode_image(image):
     return data
 
 
-def decode_image(data):
-    buffer = QBuffer()
-    buffer.setData(data)
-    buffer.open(QIODevice.ReadOnly)
-    reader = QImageReader(buffer)
-    size = reader.size()
-    if not size.isValid() or size.width() * size.height() > 40_000_000:
-        raise ValueError('图片尺寸无效或超过 4000 万像素')
-    if max(size.width(), size.height()) > 2048:
-        reader.setScaledSize(size.scaled(2048, 2048, Qt.KeepAspectRatio))
-    image = reader.read()
-    if image.isNull():
-        raise ValueError('图片内容损坏')
-    return image
-
-
 class ReferenceItem(QGraphicsObject):
-    def __init__(self, state, image):
+    def __init__(self, state, preview, provider):
         super().__init__()
         self.uid, self.asset, self.name = state['id'], state['asset'], state.get('name', '')
         self.group_id, self.group_name = state.get('group_id', ''), state.get('group_name', '')
-        self.pixmap = QPixmap.fromImage(image)
-        self.body = QRectF(0, 0, min(400, image.width()), min(400, image.width()) * image.height()/image.width())
+        self._provider = provider
+        size = preview.source_size
+        self.body = QRectF(0, 0, min(400, size.width()), min(400, size.width()) * size.height()/size.width())
         self.setFlags(QGraphicsItem.ItemIsMovable | QGraphicsItem.ItemIsSelectable)
         self.refresh_tooltip()
         self.setPos(state['x'], state['y'])
@@ -71,12 +57,19 @@ class ReferenceItem(QGraphicsObject):
         else:
             self.setToolTip(self.name + '\n拖动移动 · 拖右下角缩放 · Ctrl+滚轮缩放选中图片')
 
+    @property
+    def preview_image(self):
+        return self._provider(self.asset, 0)
+
     def boundingRect(self):
         return self.body.adjusted(-2, -2, 7, 7)
 
     def paint(self, painter, option, widget=None):
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
-        painter.drawPixmap(self.body, self.pixmap, QRectF(self.pixmap.rect()))
+        target = painter.worldTransform().mapRect(self.body)
+        side = max(target.width(), target.height()) * painter.device().devicePixelRatioF()
+        image = self._provider(self.asset, side)
+        painter.drawImage(self.body, image, QRectF(image.rect()))
         if self.isSelected():
             pen = QPen(QColor('#1688ff'), 2)
             pen.setCosmetic(True)
@@ -387,6 +380,10 @@ class ReferenceBoard(ProHudDialog):
         self.import_jobs = ReferenceJobs(self)
         QApplication.instance().aboutToQuit.connect(self.import_jobs.close)
         self.scene = QGraphicsScene(self)
+        self.preview_cache = DetailCache(lambda key: self.assets.get(key), self)
+        self.preview_cache.changed.connect(self._preview_changed)
+        self._preview_view = None
+        QApplication.instance().aboutToQuit.connect(self.preview_cache.close)
         self.scene.setSceneRect(-1e7, -1e7, 2e7, 2e7)
         self.stack = QUndoStack(self)
         self.stack.setUndoLimit(50)
@@ -626,18 +623,32 @@ class ReferenceBoard(ProHudDialog):
             self._images[key] = decode_image(self.assets[key])
         return self._images[key]
 
+    def preview_for(self, key, side=0):
+        marker = (self.view.transform().m11(), self.view.horizontalScrollBar().value(),
+                  self.view.verticalScrollBar().value(), self.view.viewport().width(), self.view.viewport().height())
+        if marker != self._preview_view:
+            self._preview_view = marker
+            self.preview_cache.new_view()
+        return self.preview_cache.image_for(key, side, self._images[key])
+
+    def _preview_changed(self, key):
+        for item in self.scene.items():
+            if item.asset == key:
+                item.update()
+
     def apply_items(self, states):
         self.scene.blockSignals(True)
         try:
             self.scene.clear()
             for state in states:
-                self.scene.addItem(ReferenceItem(state, self.image_for(state['asset'])))
+                self.scene.addItem(ReferenceItem(state, self.image_for(state['asset']), self.preview_for))
         finally:
             self.scene.blockSignals(False)
 
     def record_change(self, before, label):
         after = self.item_states()
         if before != after:
+            self.preview_cache.new_view()
             self.stack.push(LayoutCommand(self, before, after, label))
 
     def update_status(self, *args):
@@ -664,14 +675,14 @@ class ReferenceBoard(ProHudDialog):
         if key not in self.assets and sum(map(len, self.assets.values()))+len(data) > 512*1024*1024:
             raise ValueError('画布图片总大小超过 512 MiB，请另建画布')
         preview = self._images.get(key) or preview
-        total_pixels = sum(im.width()*im.height() for k, im in self._images.items() if k != key)
-        if (total_pixels+preview.width()*preview.height())*4 > 256*1024*1024:
+        total_bytes = sum(im.image.sizeInBytes() for k, im in self._images.items() if k != key)
+        if total_bytes+preview.image.sizeInBytes() > THUMB_BUDGET:
             raise ValueError('画布预览内存已达上限，请另建画布')
         self.assets[key] = data
         self._images[key] = preview
         before = self.item_states()
         point = point if point is not None else self.view.mapToScene(self.view.viewport().rect().center())
-        item = ReferenceItem(dict(id=uuid.uuid4().hex, asset=key, name=name, x=point.x(), y=point.y(), scale=1, z=len(before)), preview)
+        item = ReferenceItem(dict(id=uuid.uuid4().hex, asset=key, name=name, x=point.x(), y=point.y(), scale=1, z=len(before)), preview, self.preview_for)
         self.scene.clearSelection()
         self.scene.addItem(item)
         item.setSelected(True)
@@ -920,13 +931,13 @@ class ReferenceBoard(ProHudDialog):
         document, assets = load_document(path)
         # 全部解码验证成功后才替换现有画布，损坏文件不会清掉当前工作。
         images = {}
-        total_pixels = 0
+        total_bytes = 0
         for key, data in assets.items():
             check_cancelled(cancel)
             preview = decode_image(data)
-            total_pixels += preview.width()*preview.height()
-            if total_pixels*4 > 256*1024*1024:
-                raise ValueError('画布预览内存超过 256 MiB')
+            total_bytes += preview.image.sizeInBytes()
+            if total_bytes > THUMB_BUDGET:
+                raise ValueError('画布缩略图内存超过 64 MiB')
             images[key] = preview
         return document, assets, images
 
@@ -934,6 +945,7 @@ class ReferenceBoard(ProHudDialog):
         self._apply_project(path, session, self._read_project(path))
 
     def load_path_async(self, path, session=False):
+        self.status.setText('正在恢复画布…' if session else '正在打开画布…')
         snapshot = {}
         def prepare():
             snapshot.update(items=self.item_states(), index=self.stack.index(), protected=False)
@@ -969,6 +981,7 @@ class ReferenceBoard(ProHudDialog):
 
     def _apply_project(self, path, session, project):
         document, assets, images = project
+        self.preview_cache.clear()
         self.assets, self._images = assets, images
         self.apply_items(document['items'])
         self.stack.clear()
@@ -1014,6 +1027,7 @@ class ReferenceBoard(ProHudDialog):
         self.stack.clear()
         self.assets.clear()
         self._images.clear()
+        self.preview_cache.clear()
         self.file_path = None
         self.fit_all()
 
@@ -1080,6 +1094,7 @@ class ReferenceBoard(ProHudDialog):
             self.stack.clear()
             self.assets.clear()
             self._images.clear()
+            self.preview_cache.clear()
             self._loaded = False
         def failed(message):
             if self._pending_close is not token:

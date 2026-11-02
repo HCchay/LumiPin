@@ -42,6 +42,8 @@ class ReferenceBoardTests(unittest.TestCase):
         self.wait_imports()
         self.board.done(0)
         self.wait_imports()
+        self.board.preview_cache.close()
+        self.board.preview_cache.task._pool.shutdown(wait=True)
         self.board.import_jobs.close()
         self.board.import_jobs.task._pool.shutdown(wait=True)
         self.board.export_task.close()
@@ -88,7 +90,7 @@ class ReferenceBoardTests(unittest.TestCase):
         for x in range(90,110):
             image.setPixelColor(x,100,QColor('black') if x%2 else QColor('red'))
         item=self.board.add_image(image,point=QPointF(300,200))
-        self.assertEqual(item.pixmap.width(),2048)
+        self.assertLessEqual(item.preview_image.width(),2048)
         self.board.view.scale(.1,.1)
         path=self.base/'选中.png'
         self.board.export_to(path,selected_only=True)
@@ -405,6 +407,50 @@ class ReferenceBoardTests(unittest.TestCase):
         self.wait_imports()
         controller.app.quit.assert_called_once()
 
+    def test_many_large_images_fit_preview_budget_and_keep_original_export(self):
+        for index in range(22):
+            image=QImage(2048,2048,QImage.Format_ARGB32)
+            image.fill(QColor.fromHsv(index*13,255,200))
+            self.board.add_image(image,name=str(index),point=QPointF(index*450,0))
+        self.assertEqual(len(self.board.scene.items()),22)
+        self.board.select_all()
+        self.assertTrue(self.board.group_selected('大图组'))
+        self.board.stack.undo()
+        self.assertEqual(len(self.board.scene.items()),22)
+        self.board.scene.clearSelection()
+        chosen=next(i for i in self.board.scene.items() if i.name=='0')
+        chosen.setSelected(True)
+        output=self.base/'original-detail.png'
+        self.board.export_to(output,selected_only=True)
+        self.wait_export()
+        exported=QImage(str(output))
+        self.assertEqual((exported.width(),exported.height()),(2048,2048))
+        self.assertEqual(exported.pixelColor(100,100).getRgb(),(200,0,0,255))
+
+    def test_visible_zoom_requests_sharp_preview_without_changing_geometry(self):
+        from PyQt5.QtGui import QPainter
+        image=QImage(2100,1050,QImage.Format_ARGB32)
+        image.fill(QColor('red'))
+        item=self.board.add_image(image)
+        original=item.state()
+        body=QRect(item.body.toRect())
+        self.board.view.resetTransform()
+        self.board.view.scale(4,4)
+        self.board.view.centerOn(item.sceneBoundingRect().center())
+        surface=QImage(self.board.view.size(),QImage.Format_ARGB32)
+        surface.fill(Qt.transparent)
+        painter=QPainter(surface)
+        self.board.view.render(painter)
+        painter.end()
+        deadline=time.monotonic()+5
+        while self.board.preview_cache.busy and time.monotonic()<deadline:
+            QTest.qWait(10)
+        self.assertFalse(self.board.preview_cache.busy)
+        self.assertGreaterEqual(item.preview_image.width(),1600)
+        self.assertLessEqual(item.preview_image.width(),2048)
+        self.assertEqual(item.body.toRect(),body)
+        self.assertEqual(item.state(),original)
+
     def test_minimize_restore_cycles_preserve_canvas_with_and_without_topmost(self):
         self.board.add_image(self.image(),point=QPointF(23,45))
         original=self.board.item_states()
@@ -480,7 +526,7 @@ class ReferenceBoardTests(unittest.TestCase):
         source.unlink()
         self.board.load_path(target)
         self.assertEqual(self.board.item_states(), original)
-        self.assertFalse(self.board.scene.items()[0].pixmap.isNull())
+        self.assertFalse(self.board.scene.items()[0].preview_image.isNull())
         doc, _ = load_document(target)
         self.assertNotIn('file_path', doc)
 

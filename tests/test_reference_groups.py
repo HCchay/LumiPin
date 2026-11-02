@@ -39,6 +39,8 @@ class GroupTests(unittest.TestCase):
         self.wait_imports()
         self.board.done(0)
         self.wait_imports()
+        self.board.preview_cache.close()
+        self.board.preview_cache.task._pool.shutdown(wait=True)
         self.board.import_jobs.close()
         self.board.import_jobs.task._pool.shutdown(wait=True)
         self.board.export_task.close()
