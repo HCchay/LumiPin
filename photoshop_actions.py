@@ -195,7 +195,16 @@ def _place_psd(app, window, native, cancel):
     raise ValueError('Photoshop 未返回置入结果，请检查当前文档')
 
 
-def run_photoshop_action(action, window, native, cancel):
+class _ProgressApp:
+    def __init__(self, app, progress):
+        self.app, self.progress = app, progress
+
+    def DoJavaScript(self, script):
+        self.progress('selecting' if script in (PNG_DESTINATION_SCRIPT, PSD_SOURCE_SCRIPT) else 'executing')
+        return self.app.DoJavaScript(script)
+
+
+def run_photoshop_action(action, window, native, cancel, progress=None):
     if action not in ("clear_guides", "export_png", "place_psd"):
         raise ValueError("未注册的 Photoshop 动作")
     if window.executable != "photoshop.exe" or not native.valid(window):
@@ -211,6 +220,8 @@ def run_photoshop_action(action, window, native, cancel):
     try:
         # GetActiveObject 不会启动另一个 Photoshop 实例。
         app = win32com.client.GetActiveObject("Photoshop.Application")
+        if progress:
+            app = _ProgressApp(app, progress)
         check_cancelled(cancel)
         if not native.valid(window) or native.foreground() != window.hwnd:
             raise ValueError("窗口已切换，未执行动作；请回到 Photoshop 重新唤出轮盘")

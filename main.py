@@ -2416,6 +2416,8 @@ def main() -> None:
     app = QApplication(sys.argv)
     from ocr_worker import shutdown as shutdown_ocr_worker
     app.aboutToQuit.connect(shutdown_ocr_worker)
+    from photoshop_worker import shutdown as shutdown_photoshop_worker
+    app.aboutToQuit.connect(shutdown_photoshop_worker)
     app.setApplicationName("LumiPin (流光贴)")
     app.setApplicationDisplayName("LumiPin (流光贴)")
     app.setOrganizationName("LumiPin")

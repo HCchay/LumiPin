@@ -11,7 +11,7 @@ from action_mouse import PanelMouseHook
 from action_panel import ActionPanel, ActionTextResult
 from action_settings import action_settings, background_path
 from background_tasks import LatestTask
-from photoshop_actions import run_photoshop_action
+from photoshop_worker import run_photoshop_action
 from ui_theme import S
 
 CONVERSIONS = {'video_gif':'gif', 'spine_export':'spine', 'spine_bake':'bake'}
@@ -304,9 +304,7 @@ class ActionHub(QObject):
                 self.panel.set_busy(True, status.get(action.value, "正在清除参考线…"))
                 self._watchdog.stop()
                 self.worker.start(lambda cancel: run_photoshop_action(action.value, context.window, self.native, cancel))
-                # 原生文件选择框由用户决定停留时间，不使用普通动作的超时。
-                if action.value not in ('export_png', 'place_psd'):
-                    self._watchdog.start(self.WORKER_TIMEOUT_MS)
+                # 独立进程分别监管连接、文件选择与执行时限，不用普通看门狗抢先丢弃结果。
             elif action.kind == "translate":
                 if not context.text.strip() and context.image.isNull():
                     raise ValueError("没有可翻译内容，请先选择文字或复制文字/图片")
@@ -518,14 +516,19 @@ class ActionHub(QObject):
                                              icon_name="close", badge_color="#FF9F0A", duration_ms=4000)
 
     def cancel(self):
+        ps_pending = self.worker.busy and self.last_action is not None and self.last_action.kind == 'photoshop'
         self._watchdog.stop()
         self.selection.cancel()
         self.worker.cancel()
         self._keyboard_timer.stop()
         self._keyboard_job = None
-        self.panel.set_busy(False, "已取消；输入仍保留，可重试")
+        message = "已取消；输入仍保留，可重试"
+        if ps_pending:
+            from photoshop_worker import UNCERTAIN
+            message = '已停止等待。' + UNCERTAIN
+        self.panel.set_busy(False, message)
         if self.last_action is not None:
-            self.panel.offer_retry("已取消；输入仍保留，可重试", title="已取消")
+            self.panel.offer_retry(message, title="已停止等待" if ps_pending else "已取消")
 
     def close(self):
         if self.closed:

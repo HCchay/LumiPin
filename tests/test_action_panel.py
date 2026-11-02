@@ -1129,17 +1129,37 @@ class PanelTests(unittest.TestCase):
         APP.processEvents()
         self.assertTrue(self.hub.panel.isVisible())
 
-    def test_watchdog_cancels_hung_photoshop_worker(self):
-        gate = threading.Event()
-        self.addCleanup(gate.set)
-        self.hub.WORKER_TIMEOUT_MS = 80
+    def test_photoshop_process_timeout_returns_uncertain_and_wheel_recovers(self):
+        from photoshop_worker import UNCERTAIN
+        def timeout(*args):
+            time.sleep(.1)
+            raise TimeoutError(UNCERTAIN)
         self.show()
-        with patch('action_hub.run_photoshop_action', side_effect=lambda *args: (gate.wait(5), '完成')[1]):
+        with patch('action_hub.run_photoshop_action', side_effect=timeout) as run:
             self.hub.run('photoshop.clear_guides')
             self.assertTrue(self.hub.panel.busy)
+            self.assertFalse(self.hub._watchdog.isActive())
             wait_until(lambda: not self.hub.panel.busy)
+            self.assertEqual(run.call_count, 1)
         self.assertFalse(self.hub.worker.busy)
-        self.assertEqual(self.controller.hud_toast.show_toast.call_args[0][0], '动作超时')
+        self.assertIn('执行状态未确认', self.controller.hud_toast.show_toast.call_args[0][1])
+        self.hub.show(point=QPoint(220, 220))
+        self.assertTrue(self.hub.panel.isVisible())
+
+    def test_cancel_pending_photoshop_warns_about_unconfirmed_result(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.show()
+        with patch('action_hub.run_photoshop_action', side_effect=lambda *args: (gate.wait(3), '完成')[1]) as run, \
+                patch.object(self.hub.panel, 'offer_retry') as offer:
+            self.hub.run('photoshop.clear_guides')
+            wait_until(lambda: run.call_count == 1)
+            self.hub.cancel()
+            self.assertIn('执行状态未确认', offer.call_args[0][0])
+            self.assertFalse(self.hub.panel.busy)
+            gate.set()
+            QTest.qWait(40)
+            self.assertEqual(run.call_count, 1)
 
     def test_late_selection_failure_does_not_reopen_wheel_after_app_switch(self):
         self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
