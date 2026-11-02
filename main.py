@@ -2189,7 +2189,7 @@ class LumiPinController:
     def add_to_reference(self, image):
         board = self.show_reference_board()
         try:
-            board.add_image(image)
+            board.add_image_async(image)
         except Exception as exc:
             board.status.setText(str(exc))
 

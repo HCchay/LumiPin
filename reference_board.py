@@ -17,6 +17,8 @@ from reference_document import load_document, save_document, MAX_IMAGE_BYTES
 from reference_layout import pack_for_viewport
 from background_tasks import LatestTask
 from reference_export import export_png
+from reference_jobs import ReferenceJobs
+from task_control import check_cancelled
 from actions_bar import MacVectorMenu
 
 
@@ -379,6 +381,11 @@ class ReferenceBoard(ProHudDialog):
         self.assets = {}
         self._images = {}
         self._loaded = False
+        self._pending_close = None
+        self._queued_image_bytes = 0
+        self.import_jobs = ReferenceJobs(self)
+        self.import_jobs.idle.connect(self._imports_idle)
+        QApplication.instance().aboutToQuit.connect(self.import_jobs.close)
         self.scene = QGraphicsScene(self)
         self.scene.setSceneRect(-1e7, -1e7, 2e7, 2e7)
         self.stack = QUndoStack(self)
@@ -461,6 +468,7 @@ class ReferenceBoard(ProHudDialog):
                 self.status.setText(f'上次画布未能恢复：{exc}；原文件已保留')
 
     def showEvent(self, event):
+        self._pending_close = None
         self.ensure_loaded()
         if self.isMinimized() or self._restore_without_animation:
             # 从任务栏恢复不重放位移动画，保留原窗口位置和画布视角。
@@ -657,10 +665,14 @@ class ReferenceBoard(ProHudDialog):
         if len(self.scene.items()) >= 1000:
             raise ValueError('画布最多容纳 1000 张图片')
         data = encode_image(image)
-        key = hashlib.sha256(data).hexdigest()
+        return self._add_prepared(data, hashlib.sha256(data).hexdigest(), decode_image(data), name, point)
+
+    def _add_prepared(self, data, key, preview, name, point):
+        if len(self.scene.items()) >= 1000:
+            raise ValueError('画布最多容纳 1000 张图片')
         if key not in self.assets and sum(map(len, self.assets.values()))+len(data) > 512*1024*1024:
             raise ValueError('画布图片总大小超过 512 MiB，请另建画布')
-        preview = self._images.get(key) or decode_image(data)
+        preview = self._images.get(key) or preview
         total_pixels = sum(im.width()*im.height() for k, im in self._images.items() if k != key)
         if (total_pixels+preview.width()*preview.height())*4 > 256*1024*1024:
             raise ValueError('画布预览内存已达上限，请另建画布')
@@ -678,12 +690,37 @@ class ReferenceBoard(ProHudDialog):
         self.update_status()
         return item
 
+    def add_image_async(self, image, name='截图', point=None):
+        self.ensure_loaded()
+        if image.isNull() or image.width()*image.height() > 40_000_000:
+            raise ValueError('图片为空或超过 4000 万像素，请缩小后加入')
+        size = image.sizeInBytes()
+        if self._queued_image_bytes + size > 256*1024*1024:
+            raise ValueError('待处理图片已达内存上限，请稍后再加入')
+        # QImage 隐式共享提供调用时快照，后续剪贴板或截图内容变化不会改动它。
+        snapshot = QImage(image)
+        position = QPointF(point) if point is not None else self.view.mapToScene(self.view.viewport().rect().center())
+        self._queued_image_bytes += size
+        def prepare(cancel):
+            data = encode_image(snapshot)
+            check_cancelled(cancel)
+            return data, hashlib.sha256(data).hexdigest(), decode_image(data)
+        def ready(prepared):
+            # 即使交付因画布容量失败，也只扣除一次排队内存。
+            self._add_prepared(*prepared, name, position)
+            self._queued_image_bytes -= size
+        def failed(message):
+            self._queued_image_bytes -= size
+            self.status.setText(f'{name}：{message}')
+        self.import_jobs.submit(prepare, ready, failed)
+
     def add_files(self, paths, point=None):
-        point = point or self.view.mapToScene(self.view.viewport().rect().center())
-        errors = []
+        self.ensure_loaded()
+        point = QPointF(point) if point is not None else self.view.mapToScene(self.view.viewport().rect().center())
         for index, value in enumerate(paths):
             path = Path(value)
-            try:
+            position = point + QPointF(index*36, index*36)
+            def prepare(cancel, path=path):
                 if not path.is_file() or path.stat().st_size > MAX_IMAGE_BYTES:
                     raise ValueError('文件不存在或超过 64 MiB')
                 reader = QImageReader(str(path))
@@ -691,11 +728,23 @@ class ReferenceBoard(ProHudDialog):
                 size = reader.size()
                 if not size.isValid() or size.width()*size.height() > 40_000_000:
                     raise ValueError('格式不支持或图片过大')
-                self.add_image(reader.read(), path.name, point+QPointF(index*36, index*36))
-            except Exception as exc:
-                errors.append(f'{path.name}：{exc}')
-        if errors:
-            self.status.setText('；'.join(errors[:3]))
+                image = reader.read()
+                check_cancelled(cancel)
+                data = encode_image(image)
+                del image
+                check_cancelled(cancel)
+                return data, hashlib.sha256(data).hexdigest(), decode_image(data)
+            self.import_jobs.submit(
+                prepare,
+                lambda prepared, name=path.name, pos=position: self._add_prepared(*prepared, name, pos),
+                lambda message, name=path.name: self.status.setText(f'{name}：{message}'),
+            )
+
+    def _imports_idle(self):
+        if self._pending_close is not None:
+            result = self._pending_close
+            self._pending_close = None
+            self.done(result)
 
     def choose_images(self):
         paths, _ = QFileDialog.getOpenFileNames(self, '添加参考图片', '', '图片 (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.tif *.tiff)')
@@ -706,7 +755,7 @@ class ReferenceBoard(ProHudDialog):
             self.add_files([u.toLocalFile() for u in mime.urls() if u.isLocalFile()], point)
         elif mime.hasImage():
             try:
-                self.add_image(QImage(mime.imageData()), '剪贴板图片', point)
+                self.add_image_async(QImage(mime.imageData()), '剪贴板图片', point)
             except Exception as exc:
                 self.status.setText(str(exc))
 
@@ -844,24 +893,42 @@ class ReferenceBoard(ProHudDialog):
         suffix = ' · 已按大图上限等比缩小' if result['reduced'] else ''
         self.status.setText(f"已导出 {Path(result['path']).name} · {result['width']} × {result['height']}{suffix}")
 
-    def save(self):
-        if self.file_path:
-            try:
-                self.save_to(self.file_path)
-            except Exception as exc:
-                self.status.setText(f'保存失败：{exc}')
-        else:
-            self.save_as()
+    def save_async(self, path, on_saved=None):
+        snapshot = {}
+        def prepare():
+            document = self.document()
+            snapshot.update(document=document, index=self.stack.index())
+            assets = dict(self.assets)
+            def write(cancel):
+                check_cancelled(cancel)
+                save_document(path, document, assets)
+            return write
+        def ready(_):
+            self.file_path = Path(path)
+            # 写盘期间的新编辑仍须保存，不能让较早快照把它标记为已保存。
+            unchanged = (self.stack.index() == snapshot['index'] and
+                         self.item_states() == snapshot['document']['items'])
+            if unchanged:
+                self.stack.setClean()
+            self.update_status()
+            if callable(on_saved) and unchanged:
+                on_saved()
+        self.import_jobs.submit(prepare, ready,
+                                lambda message: self.status.setText(f'保存失败：{message}'),
+                                prepare=True)
 
-    def save_as(self):
+    def save(self, on_saved=None):
+        if self.file_path:
+            self.save_async(self.file_path, on_saved)
+        else:
+            self.save_as(on_saved)
+
+    def save_as(self, on_saved=None):
         path, _ = QFileDialog.getSaveFileName(self, '保存参考画布', str(self.file_path or '参考画布.lumiref'), 'LumiPin 参考画布 (*.lumiref)')
         if path:
             if not path.lower().endswith('.lumiref'):
                 path += '.lumiref'
-            try:
-                self.save_to(path)
-            except Exception as exc:
-                self.status.setText(f'保存失败：{exc}')
+            self.save_async(path, on_saved)
 
     def load_path(self, path, session=False):
         document, assets = load_document(path)
@@ -889,29 +956,36 @@ class ReferenceBoard(ProHudDialog):
         self._loaded = True
         self.update_status()
 
-    def _allow_replace(self):
+    def _allow_replace(self, after_save=None):
+        if self.import_jobs.busy:
+            self.status.setText('正在处理图片或保存，请完成后再打开或新建画布')
+            return False
         if self.stack.isClean():
             return True
         answer = QMessageBox.question(self, '保存当前画布', '当前画布有修改，是否先保存？', QMessageBox.Save|QMessageBox.Discard|QMessageBox.Cancel, QMessageBox.Save)
         if answer == QMessageBox.Cancel:
             return False
         if answer == QMessageBox.Save:
-            self.save()
-            return self.stack.isClean()
+            self.save(on_saved=after_save)
+            return False
         return True
 
     def open(self):
         path, _ = QFileDialog.getOpenFileName(self, '打开参考画布', '', 'LumiPin 参考画布 (*.lumiref)')
-        if path and self._allow_replace():
+        def replace():
             try:
                 self.load_path(path)
                 self.show()
             except Exception as exc:
                 self.status.setText(f'打开失败：{exc}')
+        if path and self._allow_replace(replace):
+            replace()
 
     def new(self):
-        if not self._allow_replace():
-            return
+        if self._allow_replace(self._new_empty):
+            self._new_empty()
+
+    def _new_empty(self):
         self.scene.clear()
         self.stack.clear()
         self.assets.clear()
@@ -920,6 +994,8 @@ class ReferenceBoard(ProHudDialog):
         self.fit_all()
 
     def save_session(self):
+        if self.import_jobs.busy:
+            raise RuntimeError('画布仍在处理图片或保存，请稍后再退出')
         if self._loaded:
             document = self.document()
             # 仅本机恢复副本记录原文件路径，手动导出的可分享文件不携带本机路径。
@@ -928,12 +1004,18 @@ class ReferenceBoard(ProHudDialog):
             save_document(self.session_path, document, self.assets)
 
     def done(self, result):
+        self.export_task.cancel()
+        if self.import_jobs.busy:
+            self._pending_close = result
+            self.hide()
+            return
         try:
             self.save_session()
         except Exception as exc:
+            if not self.isVisible():
+                self.show()
             self.status.setText(f'本地恢复副本保存失败，画布已保留：{exc}')
             return
-        self.export_task.cancel()
         super().done(result)
         # 收起后释放图片与撤销历史；下次打开从本地副本恢复。
         self.scene.clear()

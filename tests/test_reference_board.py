@@ -39,10 +39,20 @@ class ReferenceBoardTests(unittest.TestCase):
         self.addCleanup(self.cleanup_board)
 
     def cleanup_board(self):
+        self.wait_imports()
         self.board.done(0)
+        self.board.import_jobs.close()
+        self.board.import_jobs.task._pool.shutdown(wait=True)
         self.board.export_task.close()
         self.board.export_task._pool.shutdown(wait=True)
         self.board.deleteLater()
+        APP.processEvents()
+
+    def wait_imports(self):
+        deadline=time.monotonic()+8
+        while self.board.import_jobs.busy and time.monotonic()<deadline:
+            QTest.qWait(10)
+        self.assertFalse(self.board.import_jobs.busy)
         APP.processEvents()
 
     def wait_export(self):
@@ -155,6 +165,135 @@ class ReferenceBoardTests(unittest.TestCase):
         image.fill(QColor(color))
         return image
 
+    def test_file_import_decodes_off_ui_thread_and_keeps_original_pixels(self):
+        from PyQt5.QtGui import QImageReader
+        path=self.base/'large.png'
+        image=QImage(3000,1800,QImage.Format_RGB32)
+        image.fill(QColor('blue'))
+        image.save(str(path))
+        ui_thread=threading.get_ident()
+        calls=[]
+        read=QImageReader.read
+        def tracked(reader):
+            calls.append(threading.get_ident())
+            return read(reader)
+        with patch.object(QImageReader,'read',tracked):
+            self.board.add_files([str(path)])
+            deadline=time.monotonic()+5
+            while not self.board.scene.items() and time.monotonic()<deadline:
+                QTest.qWait(10)
+        self.assertTrue(calls)
+        self.assertNotIn(ui_thread,calls)
+        self.assertEqual(len(self.board.scene.items()),1)
+        embedded=next(iter(self.board.assets.values()))
+        self.assertEqual(QImage.fromData(embedded).size(),image.size())
+
+    def test_import_batches_remain_responsive_and_close_restores_all_images(self):
+        from PyQt5.QtGui import QImageReader
+        paths=[]
+        for color in ('red','blue'):
+            path=self.base/(color+'.png')
+            self.image(color).save(str(path))
+            paths.append(str(path))
+        entered=threading.Event()
+        release=threading.Event()
+        read=QImageReader.read
+        def blocked(reader):
+            entered.set()
+            release.wait(3)
+            return read(reader)
+        beats=[]
+        timer=QTimer(self.board)
+        timer.timeout.connect(lambda: beats.append(1))
+        timer.start(10)
+        try:
+            with patch.object(QImageReader,'read',blocked):
+                self.board.add_files(paths[:1])
+                self.board.add_files(paths[1:])
+                QTest.qWait(100)
+                self.assertTrue(entered.is_set())
+                self.assertGreater(len(beats),2)
+                self.board.done(0)
+                self.assertFalse(self.board.isVisible())
+                release.set()
+                self.wait_imports()
+            self.assertFalse(self.board.assets)
+            self.board.ensure_loaded()
+            self.assertEqual({i.name for i in self.board.scene.items()},{'red.png','blue.png'})
+        finally:
+            release.set()
+            timer.stop()
+
+    def test_save_runs_off_ui_thread_and_does_not_mark_later_edits_clean(self):
+        self.board.add_image(self.image())
+        path=self.base/'async-save.lumiref'
+        self.board.save_to(path)
+        before=self.board.item_states()
+        self.board.scene.items()[0].setPos(10,20)
+        self.board.record_change(before,'移动')
+        entered=threading.Event()
+        release=threading.Event()
+        threads=[]
+        write=zipfile.ZipFile.writestr
+        def slow(archive,*args,**kwargs):
+            threads.append(threading.get_ident())
+            entered.set()
+            release.wait(2)
+            return write(archive,*args,**kwargs)
+        try:
+            with patch.object(zipfile.ZipFile,'writestr',slow):
+                self.board.save()
+                QTest.qWait(70)
+                self.assertTrue(entered.is_set())
+                self.assertNotIn(threading.get_ident(),threads)
+                before=self.board.item_states()
+                self.board.scene.items()[0].setPos(30,40)
+                self.board.record_change(before,'再次移动')
+                release.set()
+                self.wait_imports()
+            self.assertFalse(self.board.stack.isClean())
+            doc,_=load_document(path)
+            self.assertEqual((doc['items'][0]['x'],doc['items'][0]['y']),(10,20))
+            self.board.save()
+            self.wait_imports()
+            self.assertTrue(self.board.stack.isClean())
+        finally:
+            release.set()
+
+    def test_screenshot_entry_encodes_off_ui_thread_and_preserves_snapshot(self):
+        controller=main.LumiPinController.__new__(main.LumiPinController)
+        controller.reference_board=self.board
+        source=self.image('red')
+        threads=[]
+        save=QImage.save
+        def tracked(image,*args,**kwargs):
+            threads.append(threading.get_ident())
+            return save(image,*args,**kwargs)
+        with patch.object(QImage,'save',tracked):
+            controller.add_to_reference(source)
+            source.fill(QColor('blue'))
+            self.wait_imports()
+        self.assertTrue(threads)
+        self.assertNotIn(threading.get_ident(),threads)
+        self.assertEqual(len(self.board.scene.items()),1)
+        data=next(iter(self.board.assets.values()))
+        self.assertEqual(QImage.fromData(data).pixelColor(10,10),QColor('red'))
+
+    def test_failed_recovery_save_after_import_keeps_board_visible_and_retryable(self):
+        path=self.base/'pending.png'
+        self.image().save(str(path))
+        self.board.add_files([str(path)])
+        self.board.done(0)
+        with patch('reference_document.os.replace',side_effect=OSError('disk busy')):
+            self.wait_imports()
+        self.assertTrue(self.board.isVisible())
+        self.assertEqual(len(self.board.scene.items()),1)
+        self.assertFalse(self.board.stack.isClean())
+        self.board.done(0)
+        self.assertFalse(self.board.assets)
+        self.board.ensure_loaded()
+        self.assertEqual(len(self.board.scene.items()),1)
+
     def test_minimize_restore_cycles_preserve_canvas_with_and_without_topmost(self):
         self.board.add_image(self.image(),point=QPointF(23,45))
         original=self.board.item_states()
@@ -220,6 +359,7 @@ class ReferenceBoardTests(unittest.TestCase):
         source = self.base/'source.png'
         self.image().save(str(source))
         self.board.add_files([str(source)])
+        self.wait_imports()
         item = self.board.scene.items()[0]
         item.setScale(1.7)
         item.setPos(345, -210)
@@ -331,6 +471,7 @@ class ReferenceBoardTests(unittest.TestCase):
         mime = QMimeData()
         mime.setImageData(self.image('blue'))
         self.board.import_mime(mime)
+        self.wait_imports()
         self.assertEqual(len(self.board.scene.items()), 2)
 
     def test_mouse_drag_is_undoable(self):
