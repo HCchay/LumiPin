@@ -15,3 +15,9 @@
 ## 2026-11-03 桌面验收重试
 
 电脑操作工具初始化连续两次返回 `trusted Node process exited unexpectedly; kernel reset, rerun your request`，未向用户窗口发送输入。PS、画布、DDA 和原生前台事件的真实桌面验收继续保留；当前驻留进程未重启，生产索引未主动迁移。搜索与轮盘通知代码及其自动回归已经完成，整体目标仍未完成。
+
+## 持续运行与原生订阅证据补充
+
+120 秒合成 1080p 管线实测完成：真实 NVENC 编码 3588 帧、零丢帧、原始队列最多 3 帧、父进程定点采样约 91–92 MiB；停止排空 62 ms，首中尾像素校验及关闭清理通过。压缩暂存约 80.9 MiB，仍随时长增长；未将合成画面替代真实 DDA 验收。详见 `recording-pipeline-progress.md`。
+
+只读原生探针成功附加默认桌面并通过真实 `SetWinEventHook` 安装/卸载。1.5 秒观察期无前台切换事件，故只证明订阅可用，不证明 A→B→A 实际通知。探针没有激活窗口或注入输入。桌面工具本轮仍报 `helper_unknown_error: setup refresh had errors`，其余真实操作验收继续保留。

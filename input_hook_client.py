@@ -148,7 +148,7 @@ class InputHookBridge:
         return state
 
     def push_state(self):
-        """只有状态真正变化时才发送；Qt 定时器每 150 ms 调用也不会产生额外管道流量。"""
+        """只有状态真正变化时才发送；重复的界面状态通知也不会产生额外管道流量。"""
         state = self.build_state()
         with self.lock:
             if state == self._last_sent:
