@@ -69,7 +69,8 @@ class GroupTests(unittest.TestCase):
         self.assertTrue(self.board.rename_selected_group('改名'))
         renamed=self.board.item_states()
         self.board.ungroup_selected()
-        self.assertEqual(self.board.item_states(),before)
+        ungrouped=[{k:v for k,v in state.items() if k not in ('group_id','group_name')} for state in grouped]
+        self.assertEqual(self.board.item_states(),ungrouped)
         self.board.stack.undo()
         self.assertEqual(self.board.item_states(),renamed)
         self.board.stack.undo()
@@ -191,10 +192,70 @@ class GroupTests(unittest.TestCase):
         while self.board.export_task.busy and time.monotonic()<deadline:
             QTest.qWait(10)
         output=QImage(str(path))
-        self.assertEqual((output.width(),output.height()),(370,110))
+        self.assertEqual((output.width(),output.height()),(345,100))
         self.assertEqual(output.pixelColor(0,0),QColor('red'))
-        self.assertEqual(output.pixelColor(220,20),QColor('blue'))
-        self.assertEqual(output.pixelColor(190,50).alpha(),0)
+        self.assertEqual(output.pixelColor(195,20),QColor('blue'))
+        self.assertEqual(output.pixelColor(170,50).alpha(),0)
+
+    def test_group_creation_compacts_scattered_members_only_in_one_undo(self):
+        outside=self.board.add_image(self.image(),point=QPointF(3000,3000))
+        outside_state=outside.state()
+        members=[self.board.add_image(self.image(),point=point) for point in
+                 (QPointF(0,0),QPointF(2000,0),QPointF(0,1500))]
+        for item in members:
+            item.setSelected(True)
+        before=self.board.item_states()
+        before_frame=group_frame(members)
+        self.board.group_selected('紧凑组')
+        after=self.board.item_states()
+        after_frame=group_frame(members)
+        self.assertLess(after_frame.width()*after_frame.height(),before_frame.width()*before_frame.height()*.1)
+        self.assertEqual(outside.state(),outside_state)
+        self.assertFalse(after_frame.contains(outside.sceneBoundingRect()))
+        for i,item in enumerate(members):
+            self.assertEqual(item.scale(),1)
+            self.assertTrue(after_frame.contains(item.sceneBoundingRect()))
+            for other in members[:i]:
+                self.assertFalse(item.sceneBoundingRect().intersects(other.sceneBoundingRect()))
+        self.board.stack.undo()
+        self.assertEqual(self.board.item_states(),before)
+        self.board.stack.redo()
+        self.assertEqual(self.board.item_states(),after)
+
+    def test_existing_scattered_group_compacts_on_smart_arrange_and_stays_stable(self):
+        a,b=self.pair()
+        b.setPos(2000,1800)  # 模拟旧工程中保留了分散位置的分组。
+        old_frame=group_frame([a,b])
+        outside=self.board.add_image(self.image(),point=QPointF(5000,5000))
+        outside_state=outside.state()
+        self.board.scene.clearSelection()
+        a.setSelected(True)
+        before=self.board.item_states()
+        self.board.arrange()
+        after=self.board.item_states()
+        frame=group_frame([a,b])
+        self.assertLess(frame.width()*frame.height(),old_frame.width()*old_frame.height()*.1)
+        self.assertEqual(outside.state(),outside_state)
+        self.assertEqual(a.group_id,b.group_id)
+        self.assertEqual(a.group_name,'角色参考')
+        self.board.compact_selected_groups()
+        self.assertEqual(self.board.item_states(),after)
+        self.board.stack.undo()
+        self.assertEqual(self.board.item_states(),before)
+
+    def test_compact_scaled_group_repeat_does_not_add_empty_undo_steps(self):
+        a,b=self.pair()
+        a.setScale(.713)
+        b.setScale(1.319)
+        a.setPos(-1234.123,2345.789)
+        b.setPos(345.456,-234.19)
+        self.board.compact_selected_groups()
+        before=self.board.item_states()
+        count=self.board.stack.count()
+        for _ in range(5):
+            self.board.compact_selected_groups()
+        self.assertEqual(self.board.item_states(),before)
+        self.assertEqual(self.board.stack.count(),count)
 
     def test_cancel_and_invalid_name_do_not_change_state(self):
         self.pair()

@@ -504,8 +504,39 @@ class ReferenceBoard(ProHudDialog):
         for item in members:
             item.group_id, item.group_name = group_id,name
             item.refresh_tooltip()
+        # 创建分组同时收紧成员间距；一次撤销可恢复打组前的全部位置。
+        self._compact_members(members)
         self.record_change(before,'创建分组')
         return True
+
+    def _compact_members(self, members):
+        members = sorted(members,key=lambda i:(i.zValue(),i.uid))
+        if len(members)<2:
+            return
+        rects = [item.sceneBoundingRect() for item in members]
+        origin = QPointF(min(r.left() for r in rects), min(r.top() for r in rects))
+        viewport = self.view.viewport().size()
+        positions = pack_for_viewport([(r.width(),r.height()) for r in rects],
+                                      (max(1,viewport.width()-32),max(1,viewport.height()-32)))
+        for item,rect,(x,y) in zip(members,rects,positions):
+            delta = origin+QPointF(x,y)-rect.topLeft()
+            # 消除缩放后的小数抵消误差，重复整理不能产生空撤销步骤。
+            delta = QPointF(0 if abs(delta.x())<1e-8 else delta.x(), 0 if abs(delta.y())<1e-8 else delta.y())
+            item.setPos(item.pos()+delta)
+
+    def compact_selected_groups(self):
+        selected_ids = {i.group_id for i in self.scene.selectedItems() if i.group_id}
+        if not selected_ids:
+            self.status.setText('请先选中需要整理的分组')
+            return
+        before = self.item_states()
+        members = []
+        for group_id, group in self.groups().items():
+            if group_id in selected_ids:
+                self._compact_members(group)
+                members.extend(group)
+        self.record_change(before,'整理组内图片')
+        self.fit_items(members)
 
     def selected_group_id(self):
         selected = self.scene.selectedItems()
@@ -551,6 +582,9 @@ class ReferenceBoard(ProHudDialog):
         rename = menu.add_vector_action('重命名分组…  F2',icon_name='edit')
         rename.setEnabled(bool(self.selected_group_id()))
         rename.triggered.connect(self.rename_group)
+        compact = menu.add_vector_action('整理组内图片',icon_name='table')
+        compact.setEnabled(any(i.group_id for i in self.scene.selectedItems()))
+        compact.triggered.connect(self.compact_selected_groups)
         dissolve = menu.add_vector_action('解散组  Ctrl+Shift+G',icon_name='table')
         dissolve.setEnabled(any(i.group_id for i in self.scene.selectedItems()))
         dissolve.triggered.connect(self.ungroup_selected)
@@ -664,6 +698,10 @@ class ReferenceBoard(ProHudDialog):
         self.record_change(before, '移除图片')
 
     def arrange(self):
+        # 只选中一个组时，按钮直接整理组内，避免对整组零位移而看起来无效。
+        if self.selected_group_id():
+            self.compact_selected_groups()
+            return
         items = self.scene.selectedItems()
         if len(items) < 2:
             items = self.scene.items()
