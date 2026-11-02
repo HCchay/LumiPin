@@ -22,8 +22,10 @@ class LiveIndex:
 
     notify_filter = 0x1F
 
-    def __init__(self, engine):
+    def __init__(self, engine, changed=None, notification_failed=None):
         self.engine = engine
+        self.changed = changed
+        self.notification_failed = notification_failed
         self.stop_event = threading.Event()
         self.pending = queue.Queue()
         self.handles = []
@@ -195,3 +197,14 @@ class LiveIndex:
             self.engine._entries = list(old.values())
             self.engine._last_index_count = len(old)
             self.revision += 1
+        # SQLite 提交和内存快照都完成后，在索引锁外通知消费者。
+        if self.changed and not self.stop_event.is_set():
+            try:
+                self.changed()
+            except Exception:
+                log.exception('增量索引已提交，但更新通知失败')
+                if self.notification_failed:
+                    try:
+                        self.notification_failed()
+                    except Exception:
+                        log.exception('无法启用索引通知回退')

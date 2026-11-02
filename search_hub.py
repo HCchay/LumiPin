@@ -56,7 +56,9 @@ class SearchHub(QObject):
         self.poll = QTimer(self)
         self.poll.setInterval(500)
         self.poll.timeout.connect(self._poll)
-        if start:
+        self.service.liveNotificationFailed.connect(self._enable_polling_fallback)
+        # 正常依赖提交后的 indexChanged；仅故障或明确回退时固定检查。
+        if start and os.environ.get('LUMIPIN_POLLING') == '1':
             self.poll.start()
 
     def _handle_command(self, command):
@@ -102,7 +104,14 @@ class SearchHub(QObject):
     def hide_for_capture(self):
         self.window.reject()
 
+    def _enable_polling_fallback(self):
+        if not self._closed and not self.poll.isActive():
+            logging.warning('搜索增量通知异常，回退到 500 ms 修订检查')
+            self.poll.start()
+
     def _poll(self):
+        if self._closed:
+            return
         live = self.service.live
         if live and live.revision != self._revision:
             self._revision = live.revision

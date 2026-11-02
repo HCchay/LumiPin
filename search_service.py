@@ -88,6 +88,7 @@ class SearchService(QObject):
     resultsReady = pyqtSignal(int, object)
     statusChanged = pyqtSignal(str)
     indexChanged = pyqtSignal()
+    liveNotificationFailed = pyqtSignal()
     historyChanged = pyqtSignal()
     ocrFinished = pyqtSignal(str)
 
@@ -143,8 +144,11 @@ class SearchService(QObject):
             self.statusChanged.emit("正在更新文件索引…")
             with self.engine._mutation_lock:
                 self._apply_engine_settings(settings)
-                self.live = LiveIndex(self.engine)
-                self.live.start()
+                live = LiveIndex(self.engine,
+                    changed=lambda: self._live_changed(live),
+                    notification_failed=lambda: self._live_notification_failed(live))
+                self.live = live
+                live.start()
                 self.engine.rebuild_index_sync()
             if self.closed.is_set():
                 self.live.stop()
@@ -168,6 +172,15 @@ class SearchService(QObject):
             if not self.closed.is_set():
                 logging.exception("搜索索引更新失败")
                 self.statusChanged.emit(f"索引更新失败：{exc}")
+
+    def _live_changed(self, live):
+        # 重建或关闭之后到达的旧监听器通知不能刷新新的窗口状态。
+        if not self.closed.is_set() and self.live is live and not live.stop_event.is_set():
+            self.indexChanged.emit()
+
+    def _live_notification_failed(self, live):
+        if not self.closed.is_set() and self.live is live and not live.stop_event.is_set():
+            self.liveNotificationFailed.emit()
 
     def search(self, token, query, folders_only=False, refresh_context=False, scope="files"):
         if self.closed.is_set():
