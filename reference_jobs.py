@@ -10,6 +10,7 @@ class ReferenceJobs(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._queue = deque()
+        self._idle_callbacks = deque()
         self._active = None
         self._closed = False
         self.task = LatestTask(self, 'LumiReferenceIO')
@@ -18,7 +19,12 @@ class ReferenceJobs(QObject):
 
     @property
     def busy(self):
-        return self._active is not None or bool(self._queue)
+        return self._active is not None or bool(self._queue) or bool(self._idle_callbacks)
+
+    def when_idle(self, callback):
+        self._idle_callbacks.append(callback)
+        if self._active is None and not self._queue:
+            QTimer.singleShot(0, self._start_next)
 
     def submit(self, work, ready, failed, *, prepare=False):
         if self._closed:
@@ -31,7 +37,10 @@ class ReferenceJobs(QObject):
         if self._closed or self._active is not None:
             return
         if not self._queue:
-            self.idle.emit()
+            while self._idle_callbacks and self._active is None and not self._queue and not self._closed:
+                self._idle_callbacks.popleft()()
+            if not self.busy:
+                self.idle.emit()
             return
         self._active = self._queue.popleft()
         try:
@@ -67,5 +76,6 @@ class ReferenceJobs(QObject):
     def close(self):
         self._closed = True
         self._queue.clear()
+        self._idle_callbacks.clear()
         self._active = None
         self.task.close()

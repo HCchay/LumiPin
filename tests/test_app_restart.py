@@ -8,6 +8,8 @@ from main import LumiPinController, _parse_cli_command
 class RestartTests(unittest.TestCase):
     def controller(self, allowed=True):
         controller = Mock()
+        controller.reference_board = None
+        controller._reference_quit_pending = False
         controller.actions.prepare_quit.return_value = allowed
         controller._restart_command = None
         return controller

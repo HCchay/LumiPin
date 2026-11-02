@@ -18,7 +18,7 @@ from reference_layout import pack_for_viewport
 from background_tasks import LatestTask
 from reference_export import export_png
 from reference_jobs import ReferenceJobs
-from task_control import check_cancelled
+from task_control import TaskCancelled, check_cancelled
 from actions_bar import MacVectorMenu
 
 
@@ -381,10 +381,10 @@ class ReferenceBoard(ProHudDialog):
         self.assets = {}
         self._images = {}
         self._loaded = False
+        self._session_protected = False
         self._pending_close = None
         self._queued_image_bytes = 0
         self.import_jobs = ReferenceJobs(self)
-        self.import_jobs.idle.connect(self._imports_idle)
         QApplication.instance().aboutToQuit.connect(self.import_jobs.close)
         self.scene = QGraphicsScene(self)
         self.scene.setSceneRect(-1e7, -1e7, 2e7, 2e7)
@@ -456,16 +456,7 @@ class ReferenceBoard(ProHudDialog):
             return
         self._loaded = True
         if self.session_path.exists():
-            try:
-                self.load_path(self.session_path, session=True)
-            except Exception as exc:
-                # 恢复副本损坏时先保留原件，不能在下次关闭时把它静默覆盖为空画布。
-                backup = self.session_path.with_name(self.session_path.name + '.recovery-' + uuid.uuid4().hex[:8])
-                try:
-                    shutil.copy2(self.session_path, backup)
-                except OSError:
-                    self._loaded = False
-                self.status.setText(f'上次画布未能恢复：{exc}；原文件已保留')
+            self.load_path_async(self.session_path, session=True)
 
     def showEvent(self, event):
         self._pending_close = None
@@ -740,12 +731,6 @@ class ReferenceBoard(ProHudDialog):
                 lambda message, name=path.name: self.status.setText(f'{name}：{message}'),
             )
 
-    def _imports_idle(self):
-        if self._pending_close is not None:
-            result = self._pending_close
-            self._pending_close = None
-            self.done(result)
-
     def choose_images(self):
         paths, _ = QFileDialog.getOpenFileNames(self, '添加参考图片', '', '图片 (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.tif *.tiff)')
         self.add_files(paths)
@@ -930,17 +915,60 @@ class ReferenceBoard(ProHudDialog):
                 path += '.lumiref'
             self.save_async(path, on_saved)
 
-    def load_path(self, path, session=False):
+    @staticmethod
+    def _read_project(path, cancel=None):
         document, assets = load_document(path)
         # 全部解码验证成功后才替换现有画布，损坏文件不会清掉当前工作。
         images = {}
         total_pixels = 0
         for key, data in assets.items():
+            check_cancelled(cancel)
             preview = decode_image(data)
             total_pixels += preview.width()*preview.height()
             if total_pixels*4 > 256*1024*1024:
                 raise ValueError('画布预览内存超过 256 MiB')
             images[key] = preview
+        return document, assets, images
+
+    def load_path(self, path, session=False):
+        self._apply_project(path, session, self._read_project(path))
+
+    def load_path_async(self, path, session=False):
+        snapshot = {}
+        def prepare():
+            snapshot.update(items=self.item_states(), index=self.stack.index(), protected=False)
+            def read(cancel):
+                try:
+                    return self._read_project(path, cancel)
+                except TaskCancelled:
+                    raise
+                except Exception:
+                    if session:
+                        backup = self.session_path.with_name(self.session_path.name + '.recovery-' + uuid.uuid4().hex[:8])
+                        try:
+                            shutil.copy2(self.session_path, backup)
+                        except OSError:
+                            snapshot['protected'] = True
+                    raise
+            return read
+        def failed(message):
+            if session:
+                self._session_protected = snapshot.get('protected', False)
+                self.status.setText(f'上次画布未能恢复：{message}；原文件已保留')
+            else:
+                self.status.setText(f'打开失败：{message}')
+        def ready(project):
+            if self.item_states() != snapshot['items'] or self.stack.index() != snapshot['index']:
+                failed('读取期间画布有修改，已保留当前内容，请重新打开')
+                return
+            visible = self.isVisible()
+            self._apply_project(path, session, project)
+            if visible:
+                self.show()  # 置顶标志变化可能暂时隐藏原窗口。
+        self.import_jobs.submit(prepare, ready, failed, prepare=True)
+
+    def _apply_project(self, path, session, project):
+        document, assets, images = project
         self.assets, self._images = assets, images
         self.apply_items(document['items'])
         self.stack.clear()
@@ -973,11 +1001,7 @@ class ReferenceBoard(ProHudDialog):
     def open(self):
         path, _ = QFileDialog.getOpenFileName(self, '打开参考画布', '', 'LumiPin 参考画布 (*.lumiref)')
         def replace():
-            try:
-                self.load_path(path)
-                self.show()
-            except Exception as exc:
-                self.status.setText(f'打开失败：{exc}')
+            self.load_path_async(path)
         if path and self._allow_replace(replace):
             replace()
 
@@ -993,33 +1017,74 @@ class ReferenceBoard(ProHudDialog):
         self.file_path = None
         self.fit_all()
 
+    def _session_document(self):
+        if self._session_protected:
+            if self.file_path and self.stack.isClean():
+                return None  # 用户已另存；继续保护无法备份的旧恢复副本。
+            raise RuntimeError('原恢复文件无法备份，已保留原文件；请手动另存当前画布')
+        if not self._loaded:
+            return None
+        document = self.document()
+        document['file_path'] = str(self.file_path) if self.file_path else ''
+        document['dirty'] = not self.stack.isClean()
+        return document
+
     def save_session(self):
         if self.import_jobs.busy:
             raise RuntimeError('画布仍在处理图片或保存，请稍后再退出')
-        if self._loaded:
-            document = self.document()
-            # 仅本机恢复副本记录原文件路径，手动导出的可分享文件不携带本机路径。
-            document['file_path'] = str(self.file_path) if self.file_path else ''
-            document['dirty'] = not self.stack.isClean()
+        document = self._session_document()
+        if document is not None:
             save_document(self.session_path, document, self.assets)
+
+    def flush_session(self, on_saved, on_failed, valid=None):
+        """等已有任务交付后写入最新快照；写盘期间的新编辑也必须落盘。"""
+        snapshot = {}
+        def prepare():
+            if valid is not None and not valid():
+                return lambda cancel: None
+            document = self._session_document()
+            snapshot['document'] = document
+            assets = dict(self.assets)
+            def write(cancel):
+                check_cancelled(cancel)
+                if document is not None:
+                    save_document(self.session_path, document, assets)
+            return write
+        def ready(_):
+            def drained():
+                if valid is not None and not valid():
+                    return
+                try:
+                    if snapshot['document'] != self._session_document():
+                        self.flush_session(on_saved, on_failed, valid)
+                    else:
+                        on_saved()
+                except Exception as exc:
+                    on_failed(str(exc))
+            # 等排队导入实际交付后再核对，而不是让两个保存任务互相等待。
+            self.import_jobs.when_idle(drained)
+        self.import_jobs.submit(prepare, ready, on_failed, prepare=True)
 
     def done(self, result):
         self.export_task.cancel()
-        if self.import_jobs.busy:
-            self._pending_close = result
-            self.hide()
+        if self._pending_close is not None:
             return
-        try:
-            self.save_session()
-        except Exception as exc:
-            if not self.isVisible():
-                self.show()
-            self.status.setText(f'本地恢复副本保存失败，画布已保留：{exc}')
-            return
-        super().done(result)
-        # 收起后释放图片与撤销历史；下次打开从本地副本恢复。
-        self.scene.clear()
-        self.stack.clear()
-        self.assets.clear()
-        self._images.clear()
-        self._loaded = False
+        token = object()
+        self._pending_close = token
+        self.hide()
+        def saved():
+            self._pending_close = None
+            super(ReferenceBoard, self).done(result)
+            # 持久化成功且未重新打开，才释放预览与撤销历史。
+            self.scene.clear()
+            self.stack.clear()
+            self.assets.clear()
+            self._images.clear()
+            self._loaded = False
+        def failed(message):
+            if self._pending_close is not token:
+                return
+            self._pending_close = None
+            self.show()
+            self.status.setText(f'本地恢复副本保存失败，画布已保留：{message}')
+        self.flush_session(saved, failed, lambda: self._pending_close is token)

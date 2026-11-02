@@ -2366,39 +2366,50 @@ class LumiPinController:
         dlg.exec_()
 
     def quit_app(self, *, restart: bool = False) -> None:
+        if getattr(self, '_reference_quit_pending', False):
+            return
         if not self.actions.prepare_quit():
             return
         board = getattr(self, 'reference_board', None)
-        if board is not None:
-            try:
-                board.save_session()
-            except Exception as exc:
-                self.hud_toast.show_toast("参考画布保存失败", str(exc), duration_ms=4500)
-                return
-        restart_command = None
-        if restart:
-            try:
-                restart_command = startup_manager.launch_arguments()
-            except OSError as exc:
-                self.hud_toast.show_toast("无法重新启动", str(exc), duration_ms=4500)
-                return
-        self._restart_command = restart_command
-        self._quitting = True
-        self.actions.close()
-        self.search.close()
-        if hasattr(self, "_theme_watch_timer") and self._theme_watch_timer.isActive():
-            self._theme_watch_timer.stop()
-        if hasattr(self, "hud_toast"):
-            self.hud_toast.hide()
-        if hasattr(self, "ipc_server") and self.ipc_server.isListening():
-            self.ipc_server.close()
-        self.shortcut_mgr.unregister_all()
-        self.app.removeNativeEventFilter(self.shortcut_mgr)
-        self.close_all_pins()
-        if board is not None:
-            board.hide()
-        self.tray.hide()
-        self.app.quit()
+        def finish():
+            restart_command = None
+            if restart:
+                try:
+                    restart_command = startup_manager.launch_arguments()
+                except OSError as exc:
+                    self.hud_toast.show_toast("无法重新启动", str(exc), duration_ms=4500)
+                    return
+            self._restart_command = restart_command
+            self._quitting = True
+            self.actions.close()
+            self.search.close()
+            if hasattr(self, "_theme_watch_timer") and self._theme_watch_timer.isActive():
+                self._theme_watch_timer.stop()
+            if hasattr(self, "hud_toast"):
+                self.hud_toast.hide()
+            if hasattr(self, "ipc_server") and self.ipc_server.isListening():
+                self.ipc_server.close()
+            self.shortcut_mgr.unregister_all()
+            self.app.removeNativeEventFilter(self.shortcut_mgr)
+            self.close_all_pins()
+            if board is not None:
+                board.hide()
+            self.tray.hide()
+            self.app.quit()
+
+        if board is None:
+            finish()
+            return
+        self._reference_quit_pending = True
+        def saved():
+            self._reference_quit_pending = False
+            # 保存期间可能又启动了动作，仍遵守正在执行任务的退出保护。
+            if self.actions.prepare_quit():
+                finish()
+        def failed(message):
+            self._reference_quit_pending = False
+            self.hud_toast.show_toast("参考画布保存失败", message, duration_ms=4500)
+        board.flush_session(saved, failed)
 
 
 def main() -> None:

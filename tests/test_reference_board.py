@@ -41,6 +41,7 @@ class ReferenceBoardTests(unittest.TestCase):
     def cleanup_board(self):
         self.wait_imports()
         self.board.done(0)
+        self.wait_imports()
         self.board.import_jobs.close()
         self.board.import_jobs.task._pool.shutdown(wait=True)
         self.board.export_task.close()
@@ -219,6 +220,7 @@ class ReferenceBoardTests(unittest.TestCase):
                 self.wait_imports()
             self.assertFalse(self.board.assets)
             self.board.ensure_loaded()
+            self.wait_imports()
             self.assertEqual({i.name for i in self.board.scene.items()},{'red.png','blue.png'})
         finally:
             release.set()
@@ -290,9 +292,118 @@ class ReferenceBoardTests(unittest.TestCase):
         self.assertEqual(len(self.board.scene.items()),1)
         self.assertFalse(self.board.stack.isClean())
         self.board.done(0)
+        self.wait_imports()
         self.assertFalse(self.board.assets)
         self.board.ensure_loaded()
+        self.wait_imports()
         self.assertEqual(len(self.board.scene.items()),1)
+
+    def test_open_reads_and_decodes_off_ui_thread_without_losing_original_pixels(self):
+        from PyQt5.QtGui import QImageReader
+        self.board.add_image(self.image('blue'))
+        path=self.base/'open.lumiref'
+        self.board.save_to(path)
+        self.board.new()
+        threads=[]
+        read=QImageReader.read
+        def tracked(reader):
+            threads.append(threading.get_ident())
+            return read(reader)
+        with patch('reference_board.QFileDialog.getOpenFileName',return_value=(str(path),'')):
+            with patch.object(QImageReader,'read',tracked):
+                self.board.open()
+                self.wait_imports()
+        self.assertTrue(threads)
+        self.assertNotIn(threading.get_ident(),threads)
+        self.assertEqual(len(self.board.scene.items()),1)
+        self.assertEqual(QImage.fromData(next(iter(self.board.assets.values()))).pixelColor(1,1),QColor('blue'))
+        self.assertEqual(self.board.file_path,path)
+
+    def test_close_saves_off_ui_thread_and_reopening_preserves_new_edits(self):
+        self.board.add_image(self.image())
+        entered=threading.Event()
+        release=threading.Event()
+        threads=[]
+        import os
+        fsync=os.fsync
+        def slow(fd):
+            threads.append(threading.get_ident())
+            entered.set()
+            release.wait(2)
+            return fsync(fd)
+        try:
+            with patch('reference_document.os.fsync',slow):
+                self.board.done(0)
+                QTest.qWait(70)
+                self.assertTrue(entered.is_set())
+                self.assertNotIn(threading.get_ident(),threads)
+                self.assertFalse(self.board.isVisible())
+                self.board.show()
+                original=self.board.item_states()
+                self.board.scene.items()[0].setPos(123,456)
+                self.board.record_change(original,'重新打开后移动')
+                release.set()
+                self.wait_imports()
+            self.assertTrue(self.board.isVisible())
+            self.assertEqual(len(self.board.scene.items()),1)
+            self.assertFalse(self.board.stack.isClean())
+            self.board.done(0)
+            self.wait_imports()
+            self.assertFalse(self.board.assets)
+            self.board.ensure_loaded()
+            self.wait_imports()
+            item=self.board.scene.items()[0]
+            self.assertEqual((item.x(),item.y()),(123,456))
+        finally:
+            release.set()
+
+    def test_app_quit_waits_for_pending_import_and_saved_recovery(self):
+        path=self.base/'quit-pending.png'
+        self.image('blue').save(str(path))
+        self.board.add_files([str(path)])
+        controller=Mock()
+        controller.reference_board=self.board
+        controller._reference_quit_pending=False
+        controller.actions.prepare_quit.return_value=True
+        saved_at_quit=[]
+        controller.app.quit.side_effect=lambda: saved_at_quit.append(load_document(self.board.session_path)[0])
+        main.LumiPinController.quit_app(controller)
+        self.wait_imports()
+        controller.app.quit.assert_called_once()
+        self.assertEqual([i['name'] for i in saved_at_quit[0]['items']],['quit-pending.png'])
+        controller.hud_toast.show_toast.assert_not_called()
+
+    def test_close_and_app_quit_share_queue_without_deadlock_or_empty_overwrite(self):
+        self.board.add_image(self.image('blue'))
+        controller=Mock()
+        controller.reference_board=self.board
+        controller._reference_quit_pending=False
+        controller.actions.prepare_quit.return_value=True
+        self.board.done(0)
+        main.LumiPinController.quit_app(controller)
+        main.LumiPinController.quit_app(controller)  # 重复退出不追加另一条保存链。
+        self.wait_imports()
+        controller.app.quit.assert_called_once()
+        doc,assets=load_document(self.board.session_path)
+        self.assertEqual(len(doc['items']),1)
+        self.assertEqual(QImage.fromData(next(iter(assets.values()))).pixelColor(1,1),QColor('blue'))
+
+    def test_app_quit_save_failure_keeps_instance_and_retry_succeeds(self):
+        self.board.add_image(self.image())
+        controller=Mock()
+        controller.reference_board=self.board
+        controller._reference_quit_pending=False
+        controller.actions.prepare_quit.return_value=True
+        with patch('reference_document.os.replace',side_effect=OSError('disk busy')):
+            main.LumiPinController.quit_app(controller)
+            self.wait_imports()
+        controller.app.quit.assert_not_called()
+        controller.actions.close.assert_not_called()
+        self.assertFalse(controller._reference_quit_pending)
+        self.assertEqual(len(self.board.scene.items()),1)
+        main.LumiPinController.quit_app(controller)
+        self.wait_imports()
+        controller.app.quit.assert_called_once()
 
     def test_minimize_restore_cycles_preserve_canvas_with_and_without_topmost(self):
         self.board.add_image(self.image(),point=QPointF(23,45))
@@ -420,10 +531,12 @@ class ReferenceBoardTests(unittest.TestCase):
         self.board.record_change(before, '移动')
         expected = self.board.item_states()
         self.board.done(0)
+        self.wait_imports()
         self.assertFalse(self.board.assets)
         self.assertFalse(self.board._images)
         self.assertFalse(self.board.scene.items())
         self.board.ensure_loaded()
+        self.wait_imports()
         self.assertEqual(self.board.item_states(), expected)
         self.assertEqual(self.board.file_path, self.base/'project.lumiref')
         self.assertFalse(self.board.stack.isClean())

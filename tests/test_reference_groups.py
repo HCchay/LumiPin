@@ -28,8 +28,19 @@ class GroupTests(unittest.TestCase):
         self.board.show()
         APP.processEvents()
 
+    def wait_imports(self):
+        deadline=time.monotonic()+8
+        while self.board.import_jobs.busy and time.monotonic()<deadline:
+            QTest.qWait(10)
+        self.assertFalse(self.board.import_jobs.busy)
+        APP.processEvents()
+
     def tearDown(self):
+        self.wait_imports()
         self.board.done(0)
+        self.wait_imports()
+        self.board.import_jobs.close()
+        self.board.import_jobs.task._pool.shutdown(wait=True)
         self.board.export_task.close()
         self.board.export_task._pool.shutdown(wait=True)
         self.board.deleteLater()
@@ -154,8 +165,10 @@ class GroupTests(unittest.TestCase):
         self.board.load_path(path)
         self.assertEqual(self.board.item_states(),before)
         self.board.done(0)
+        self.wait_imports()
         self.assertFalse(self.board.scene.items())
         self.board.ensure_loaded()
+        self.wait_imports()
         self.assertEqual(self.board.item_states(),before)
         self.board.select_all()
         self.board.ungroup_selected()
