@@ -13,15 +13,28 @@ from PIL import Image
 from recording_store import FrameView
 
 
-def find_ffmpeg():
-    executable = shutil.which('ffmpeg')
-    if executable:
-        return executable
+def encoder_candidates():
+    """仅查找文件；可用性由有超时/取消保护的实际试编码判断。"""
+    paths = [os.environ.get('LUMIPIN_RECORDING_FFMPEG'), os.environ.get('IMAGEIO_FFMPEG_EXE')]
     try:
         import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except ImportError:
-        return None
+        binaries = Path(imageio_ffmpeg.__file__).parent / 'binaries'
+        paths.extend(str(path) for path in sorted(binaries.glob('ffmpeg*'))
+                     if path.is_file() and (os.name != 'nt' or path.suffix.lower() == '.exe'))
+    except (ImportError, OSError, TypeError):
+        pass
+    paths.append(shutil.which('ffmpeg'))
+    unique = {}
+    for path in paths:
+        if path and Path(path).is_file():
+            absolute = str(Path(path).resolve())
+            unique.setdefault(os.path.normcase(absolute), absolute)
+    return list(unique.values())
+
+
+def find_ffmpeg():
+    candidates = encoder_candidates()
+    return candidates[0] if candidates else None
 
 
 class _Encoder:
@@ -132,6 +145,17 @@ class EncodedFrameStore(Sequence):
         self._sealed_bytes = 0
         self._free_checked_at = 0.0
         self._free_estimate = 0
+
+    def configure_encoder(self, executable, codec):
+        """开始接收画面前设置已验证的后端，不改变已有片段的编码参数。"""
+        with self._lock:
+            if self._length or self._encoder is not None or self.closed:
+                raise RuntimeError('录制已开始，不能切换编码器')
+            if codec not in ('ffv1', 'nvenc'):
+                raise ValueError('未知录屏编码器')
+            self.ffmpeg = executable
+            self._hardware = codec == 'nvenc'
+            self.codec = 'H.264 RGB lossless (NVENC)' if self._hardware else 'FFV1'
 
     def __len__(self):
         return self._length

@@ -3,6 +3,7 @@ import queue
 import threading
 import time
 from PIL import Image
+from task_control import TaskCancelled
 
 
 class RecordingSession:
@@ -75,7 +76,7 @@ class RecordingSession:
         try:
             self.store.clear()
             if self.prepare:
-                self.prepare(self.store)
+                self.prepare(self.store, self._stop)
             self._ready.set()
             while not self._abort.is_set():
                 if self._captured.is_set() and self._queue.empty():
@@ -103,6 +104,8 @@ class RecordingSession:
                 self.store.finish()
                 if not self.frame_times and not self.error:
                     self.error = '未捕获到可用画面'
+        except TaskCancelled:
+            pass  # 用户在试编码期间停止，不继续试下一个后端。
         except Exception as exc:
             if not self._abort.is_set():
                 self.error = str(exc) or type(exc).__name__

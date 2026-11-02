@@ -38,6 +38,7 @@ from recording_store import DiskFrameStore, FrameView, export_gif_stream
 from recording_encoded import EncodedFrameStore
 from recording_session import RecordingSession
 from recording_preview import RecordingDecoder
+from recording_backend import prepare_recording_store
 
 # 必须在导入 PyQt5 之前优先加载 onnxruntime，避免 Windows 下 PyQt5 旧版 msvcp140.dll 引发 DLL 初始化冲突
 try:
@@ -4345,6 +4346,7 @@ class ScreenRecorderDialog(QDialog):
             self._preview_cache.clear()
             self.preview_lbl.setPixmap(None)
             self.preview_lbl.setText('正在等待录制画面…')
+            self.clip_info_lbl.setText('正在准备录制…')
             self.preview_lbl.set_playback_state(False, False)
             self.playhead_idx = 0
             self._rec_started_at = time.perf_counter()
@@ -4372,10 +4374,12 @@ class ScreenRecorderDialog(QDialog):
                     self.rec_timer.start(self.frame_interval_ms)
             else:
                 self.recorded_frames.fps = self.target_fps
+                capture_size = (self.target_rect.width(), self.target_rect.height())
                 session = RecordingSession(
                     self.recorded_frames, self._record_capture_source(), fps=self.target_fps,
                     queue_frames=max(1,min(3,32*1024*1024//max(1,self.target_rect.width()*self.target_rect.height()*4))),
-                    notify=lambda: self.recordPreview.emit(session), finished=lambda: self.recordFinished.emit(session))
+                    notify=lambda: self.recordPreview.emit(session), finished=lambda: self.recordFinished.emit(session),
+                    prepare=lambda store, cancel: prepare_recording_store(store, capture_size, cancel))
                 self._record_session = session
                 session.start()
         elif self._record_session is not None and not self._record_session.done:
@@ -4414,6 +4418,7 @@ class ScreenRecorderDialog(QDialog):
             self.preview_lbl.setPixmap(None)
             self.preview_lbl.setText('未录到画面，请重新录制')
             self.kept_info_lbl.setText('未录到画面')
+            self.clip_info_lbl.setText('未录到画面，可以重新录制')
             self.clip_hint_lbl.setText('请检查录制区域后重试')
             self._set_export_enabled(False)
 

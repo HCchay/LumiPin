@@ -54,6 +54,14 @@ def working_set():
     return counters.working
 
 
+def wait_recorded_frames(dialog, count):
+    deadline=time.monotonic()+5
+    while len(dialog.recorded_frames)<count and time.monotonic()<deadline:
+        QTest.qWait(10)
+    if len(dialog.recorded_frames)<count:
+        raise AssertionError('录制没有产生预期帧数：'+dialog.clip_info_lbl.text())
+
+
 class RecordingTests(unittest.TestCase):
     def tearDown(self):
         self.assertEqual(EVENT_ERRORS, [])
@@ -157,7 +165,7 @@ class RecordingTests(unittest.TestCase):
             for option in (dialog.chk_mouse,dialog.chk_key,dialog.chk_camera):option.setChecked(False)
             for color in ('red','blue'):
                 with patch('pro_features.grab_screen_rect_pil',return_value=Image.new('RGB',(160,90),color)):
-                    dialog._toggle_recording();QTest.qWait(180);dialog._toggle_recording()
+                    dialog._toggle_recording();wait_recorded_frames(dialog,3);dialog._toggle_recording()
                     deadline=time.monotonic()+5
                     while dialog.is_recording and time.monotonic()<deadline:QTest.qWait(10)
                 self.assertFalse(dialog.is_recording)
@@ -195,6 +203,7 @@ class RecordingTests(unittest.TestCase):
             self.assertFalse(dialog.is_recording)
             self.assertIsNone(dialog.preview_lbl.pixmap())
             self.assertIn('未',dialog.kept_info_lbl.text())
+            self.assertNotIn('准备',dialog.clip_info_lbl.text())
             self.assertTrue(dialog.rec_btn.isEnabled())
             self.assertFalse(dialog.export_video_btn.isEnabled())
         finally:
@@ -214,7 +223,7 @@ class RecordingTests(unittest.TestCase):
                 option.setChecked(False)
             with patch('pro_features.grab_screen_rect_pil',side_effect=capture):
                 dialog._toggle_recording()
-                QTest.qWait(350)
+                wait_recorded_frames(dialog,4)
                 dialog._toggle_recording()
                 deadline=time.monotonic()+5
                 while getattr(dialog,'_record_stopping',False) and time.monotonic()<deadline:
@@ -266,8 +275,9 @@ class RecordingTests(unittest.TestCase):
             for option in (dialog.chk_mouse,dialog.chk_key,dialog.chk_camera):option.setChecked(False)
             frame=Image.new('RGB',(640,360),(12,34,56))
             with patch('pro_features.grab_screen_rect_pil',return_value=frame):
-                dialog._toggle_recording();QTest.qWait(180)
-                dialog.chk_camera.setChecked(True);QTest.qWait(180)
+                dialog._toggle_recording();wait_recorded_frames(dialog,3)
+                before=len(dialog.recorded_frames)
+                dialog.chk_camera.setChecked(True);wait_recorded_frames(dialog,before+5)
                 dialog._toggle_recording()
                 deadline=time.monotonic()+5
                 while dialog._record_stopping and time.monotonic()<deadline:QTest.qWait(10)

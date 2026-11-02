@@ -6,3 +6,6 @@ opencv-python>=4.8.0
 # 高精度离线 OCR；未安装时仍可回退到 Windows OCR。
 rapidocr_onnxruntime>=1.4.4,<2
 onnxruntime>=1.17.0,<2
+
+# 固定随包的 FFmpeg，录屏仍实际探测驱动兼容性并回退软件无损编码。
+imageio-ffmpeg==0.6.0
