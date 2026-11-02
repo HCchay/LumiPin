@@ -11,7 +11,7 @@ import threading
 from PyQt5.QtCore import QObject, pyqtSignal
 from search_core.engine import FileSearchEngine
 from search_core.live_index import LiveIndex
-from search_core.global_index import GlobalFileIndex
+from search_core.index_migration import MigratingGlobalIndex as GlobalFileIndex
 from search_core.interop import FileAppPluginHost
 from legacy_import import search_source
 

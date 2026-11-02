@@ -292,7 +292,7 @@ class GlobalFileIndex:
     def _scan_directory(self, db, directory, recursive=True, commit=True):
         if self.stop_event.is_set():
             return
-        generation = uuid.uuid4().hex
+        generation = self._new_generation()
         children, directories = [], []
         known_entries = {os.path.normcase(path): is_dir for path, is_dir in db.execute(
             "SELECT path,is_dir FROM files WHERE parent=?", (directory,))}
@@ -340,11 +340,7 @@ class GlobalFileIndex:
             return
         with (db if commit else nullcontext()):
             # 未改变的名称和路径不会再次写入 FTS，启动后的补扫只更新目录清单。
-            db.executemany("""INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(path) DO UPDATE SET path=excluded.path,parent=excluded.parent,
-                name=excluded.name,name_lower=excluded.name_lower,full_pinyin=excluded.full_pinyin,
-                initials=excluded.initials,is_dir=excluded.is_dir,search_text=excluded.search_text,
-                generation=excluded.generation""", children)
+            self._upsert_children(db, children)
             self.count += sum(os.path.normcase(child[0]) not in known_entries for child in children)
             removed = list(db.execute("SELECT path,is_dir FROM files WHERE parent=? AND generation!=?",
                                       (directory, generation)))
@@ -352,11 +348,31 @@ class GlobalFileIndex:
                 if was_dir:
                     self._remove_tree(db, old_path)
                 else:
-                    self.count -= db.execute("DELETE FROM files WHERE path=?", (old_path,)).rowcount
+                    self.count -= self._delete_file(db, old_path)
             db.executemany("INSERT INTO pending_dirs VALUES(?,1) ON CONFLICT(path) DO UPDATE SET recursive=1", directories)
             db.execute("DELETE FROM pending_dirs WHERE path=?", (directory,))
             db.execute("INSERT OR REPLACE INTO directory_state VALUES(?,?)", (directory, mtime_ns))
         self.errors.pop(directory, None)
+
+    def _new_generation(self):
+        return uuid.uuid4().hex
+
+    def _upsert_children(self, db, children):
+        db.executemany("""INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(path) DO UPDATE SET path=excluded.path,parent=excluded.parent,
+            name=excluded.name,name_lower=excluded.name_lower,full_pinyin=excluded.full_pinyin,
+            initials=excluded.initials,is_dir=excluded.is_dir,search_text=excluded.search_text,
+            generation=excluded.generation""", children)
+
+    def _delete_file(self, db, path):
+        return db.execute("DELETE FROM files WHERE path=?", (path,)).rowcount
+
+    def _query_source(self, names, long_terms):
+        if not long_terms:
+            return 'files f', [], []
+        table = 'name_terms' if names else 'terms'
+        match = ' AND '.join('"' + term.replace('"', '""') + '"' for term in long_terms)
+        return f'{table} JOIN files f ON f.rowid={table}.rowid', [table+' MATCH ?'], [match]
 
     def _run(self):
         # 降低此线程的调度优先级，避免批量索引抢占截图和鼠标交互。
@@ -463,12 +479,9 @@ class GlobalFileIndex:
         metadata_filtered = bool(parsed.size_ranges or parsed.date_ranges)
         def rows_for(names, row_limit):
             clauses, parameters = list(where), list(values)
-            source = "files f"
-            if long_terms:
-                table = "name_terms" if names else "terms"
-                source = f"{table} JOIN files f ON f.rowid={table}.rowid"
-                clauses.append(table + " MATCH ?")
-                parameters.append(" AND ".join('"' + term.replace('"', '""') + '"' for term in long_terms))
+            source, index_clauses, index_parameters = self._query_source(names, long_terms)
+            clauses.extend(index_clauses)
+            parameters.extend(index_parameters)
             for term in terms:
                 fields = ("name_lower",) if names and term in parsed.exact_phrases else (
                     ("name_lower", "full_pinyin", "initials") if names else ("search_text",))
