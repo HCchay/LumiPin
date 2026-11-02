@@ -19,6 +19,7 @@ class ActionPanel(QDialog):
         super().__init__(parent)
         self.registry = registry
         self.profile, self.order, self.favorites = "general", [], []
+        self.spine_selected = False
         self.busy = False
         self._menu_open = False
         self._presenting = False
@@ -186,6 +187,8 @@ class ActionPanel(QDialog):
 
     def refresh(self):
         actions = self.registry.applicable(self.profile, self.order, self.favorites)
+        if not self.spine_selected:
+            actions = [a for a in actions if a.kind not in ('spine_export', 'spine_bake')]
         self.wheel.set_items(actions, self.favorites)
 
     def run(self, index):

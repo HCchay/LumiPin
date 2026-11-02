@@ -121,8 +121,82 @@ def _export_png(app, window, native, cancel):
         temporary.unlink(missing_ok=True)
 
 
+PSD_SOURCE_SCRIPT = r'''(function () {
+    if (!app.documents.length) return "no_document";
+    var doc = app.activeDocument;
+    var documentId = doc.id;
+    var source = File.openDialog("选择要置入为智能对象的 PSD", "Photoshop 文档:*.psd", false);
+    if (!source) return "cancelled";
+    return "ready:" + documentId + "\n" + encodeURIComponent(source.fsName);
+})()'''
+
+
+def _place_psd_script(document_id, source):
+    path_literal = json.dumps(str(source), ensure_ascii=True)
+    return r'''(function () {
+        if (!app.documents.length) return "no_document";
+        var doc = app.activeDocument;
+        if (doc.id !== DOCUMENT_ID) return "document_changed";
+        var file = new File(SOURCE_PATH);
+        if (!file.exists || !/\.psd$/i.test(file.name)) return "invalid_source";
+        var currentPath = "";
+        try { currentPath = doc.fullName.fsName; } catch (e) {}
+        if (currentPath && currentPath.toLowerCase() === file.fsName.toLowerCase()) return "same_document";
+        var previousState = doc.activeHistoryState;
+        try {
+            var descriptor = new ActionDescriptor();
+            descriptor.putPath(charIDToTypeID("null"), file);
+            descriptor.putBoolean(stringIDToTypeID("linked"), false);
+            descriptor.putEnumerated(charIDToTypeID("FTcs"), charIDToTypeID("QCSt"), charIDToTypeID("Qcsa"));
+            executeAction(charIDToTypeID("Plc "), descriptor, DialogModes.NO);
+            if (doc.activeLayer.kind !== LayerKind.SMARTOBJECT) {
+                doc.activeHistoryState = previousState;
+                return "not_smart_object";
+            }
+            return "placed:" + encodeURIComponent(doc.activeLayer.name);
+        } catch (e) {
+            // 本次同步置入失败时恢复其前置状态，不留下半成品图层。
+            doc.activeHistoryState = previousState;
+            throw e;
+        }
+    })()'''.replace('DOCUMENT_ID', str(int(document_id))).replace('SOURCE_PATH', path_literal)
+
+
+def _place_psd(app, window, native, cancel):
+    result = str(app.DoJavaScript(PSD_SOURCE_SCRIPT))
+    if result == 'no_document':
+        raise ValueError('Photoshop 没有打开文档，请先打开要放入智能对象的文档')
+    if result == 'cancelled':
+        return '已取消置入 PSD'
+    try:
+        header, encoded_path = result.split('\n', 1)
+        if not header.startswith('ready:'):
+            raise ValueError()
+        document_id = int(header[6:])
+        source = Path(unquote(encoded_path))
+        if not source.is_absolute() or source.suffix.lower() != '.psd' or not source.is_file():
+            raise ValueError()
+    except (ValueError, OSError) as exc:
+        raise ValueError('请选择存在的 PSD 文件') from exc
+    check_cancelled(cancel)
+    if not native.valid(window) or native.foreground() != window.hwnd:
+        raise ValueError('窗口已切换，未置入 PSD；请回到 Photoshop 重新唤出轮盘')
+    result = str(app.DoJavaScript(_place_psd_script(document_id, source)))
+    if result in ('no_document', 'document_changed'):
+        raise ValueError('当前文档已切换，未置入 PSD；请重新唤出轮盘')
+    if result == 'same_document':
+        raise ValueError('请选择其他 PSD，不能将当前文档置入自身')
+    if result == 'invalid_source':
+        raise ValueError('PSD 文件已移动或不可用，请重新选择')
+    if result == 'not_smart_object':
+        raise ValueError('Photoshop 未生成智能对象，本次置入已撤回')
+    if result.startswith('placed:'):
+        return '已置入智能对象：' + unquote(result[7:]) + ' · 可在 Photoshop 中撤销'
+    raise ValueError('Photoshop 未返回置入结果，请检查当前文档')
+
+
 def run_photoshop_action(action, window, native, cancel):
-    if action not in ("clear_guides", "export_png"):
+    if action not in ("clear_guides", "export_png", "place_psd"):
         raise ValueError("未注册的 Photoshop 动作")
     if window.executable != "photoshop.exe" or not native.valid(window):
         raise ValueError("原 Photoshop 窗口已关闭，请重新唤出轮盘")
@@ -142,6 +216,8 @@ def run_photoshop_action(action, window, native, cancel):
             raise ValueError("窗口已切换，未执行动作；请回到 Photoshop 重新唤出轮盘")
         if action == 'export_png':
             return _export_png(app, window, native, cancel)
+        if action == 'place_psd':
+            return _place_psd(app, window, native, cancel)
         result = str(app.DoJavaScript(CLEAR_GUIDES_SCRIPT))
     except pythoncom.com_error as exc:
         raise ValueError("Photoshop 暂时无法执行，请关闭其对话框后重试") from exc

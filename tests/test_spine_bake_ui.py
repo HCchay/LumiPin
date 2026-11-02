@@ -206,28 +206,50 @@ class BakeWheelTests(unittest.TestCase):
     def tearDown(self):
         self.fixture.tearDown()
 
-    def test_bake_action_fits_first_page_and_empty_selection_opens_importable_queue(self):
+    def test_empty_selection_hides_spine_actions_and_does_not_open_queue(self):
         f=self.fixture
         f.native.selected_files=lambda window,cancel: []
         f.show()
+        wait(lambda:not f.hub._visibility_task.busy)
         items=f.hub.panel.wheel.items
-        self.assertEqual(len(items),16)
-        self.assertIn('explorer.spine_bake',[item.id for item in items])
-        self.assertIn('explorer.spine_export',[item.id for item in items])
+        self.assertNotIn('explorer.spine_bake',[item.id for item in items])
+        self.assertNotIn('explorer.spine_export',[item.id for item in items])
         self.assertEqual(f.hub.panel.wheel.pages,1)
         snapshot=f.config.get('Actions') if hasattr(f,'config') else f.controller.config.get('Actions')
         f.hub.run('explorer.spine_bake')
+        self.assertNotIn('bake',f.hub._conversion_dialogs)
+        self.assertFalse(f.hub.panel.busy)
+        self.assertEqual(f.controller.config.get('Actions'),snapshot)
+
+    def test_selected_spine_shows_actions_and_populates_queue_on_first_page(self):
+        f=self.fixture
+        source=Path(f.tmp.name)/'角色.SPINE'
+        source.touch()
+        f.native.selected_files=lambda window,cancel: [str(source)]
+        f.show()
+        wait(lambda:not f.hub._visibility_task.busy)
+        items=f.hub.panel.wheel.items
+        self.assertIn('explorer.spine_bake',[item.id for item in items])
+        self.assertIn('explorer.spine_export',[item.id for item in items])
+        self.assertLessEqual(len(items),16)
+        self.assertEqual(f.hub.panel.wheel.pages,1)
+        f.hub.run('explorer.spine_bake')
         wait(lambda:'bake' in f.hub._conversion_dialogs)
         dialog=f.hub._conversion_dialogs['bake']
-        self.assertEqual(dialog.paths,())
+        self.assertEqual(dialog.paths,(str(source),))
         self.assertTrue(dialog.add_btn.isEnabled())
-        self.assertFalse(dialog.start_btn.isEnabled())
-        self.assertEqual(f.controller.config.get('Actions'),snapshot)
+        dialog.reject()
+        f.native.selected_files=lambda window,cancel: []
+        f.show()
+        wait(lambda:not f.hub._visibility_task.busy)
+        self.assertNotIn('explorer.spine_bake',[a.id for a in f.hub.panel.wheel.items])
+        self.assertNotIn('explorer.spine_export',[a.id for a in f.hub.panel.wheel.items])
 
     def test_busy_bake_reopens_without_reading_new_selection(self):
         f=self.fixture
         source=Path(f.tmp.name)/'queue.spine'
         source.touch()
+        f.native.selected_files=lambda window,cancel: [str(source)]
         f.show()
         f.hub.show_conversion('bake',[str(source)])
         dialog=f.hub._conversion_dialogs['bake']
@@ -241,6 +263,7 @@ class BakeWheelTests(unittest.TestCase):
                 dialog._start()
                 dialog.reject()
                 f.show()
+                wait(lambda:not f.hub._visibility_task.busy)
                 with patch.object(f.hub.selection,'start') as capture:
                     f.hub.run('explorer.spine_bake')
                     capture.assert_not_called()

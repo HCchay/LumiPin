@@ -550,6 +550,18 @@ class PanelTests(unittest.TestCase):
             self.hub.run('photoshop.export_png')
             run.assert_not_called()
 
+    def test_photoshop_place_psd_waits_for_picker_and_closes_after_success(self):
+        self.show()
+        self.assertIn('photoshop.place_psd', [a.id for a in self.hub.panel.wheel.items])
+        QApplication.clipboard().setText('保留剪贴板')
+        with patch('action_hub.run_photoshop_action', return_value='已置入智能对象：素材') as run:
+            self.hub.run('photoshop.place_psd')
+            self.assertFalse(self.hub._watchdog.isActive())
+            wait_until(lambda: not self.hub.worker.busy)
+            self.assertEqual(run.call_args.args[0], 'place_psd')
+        self.assertFalse(self.hub.panel.isVisible())
+        self.assertEqual(QApplication.clipboard().text(), '保留剪贴板')
+
     def test_mouse_click_runs_single_action_and_release_can_run_hovered_action(self):
         self.show()
         panel = self.hub.panel
@@ -1223,6 +1235,66 @@ class PanelTests(unittest.TestCase):
                 APP.processEvents()
                 dialog.reject()
 
+    def test_spine_entries_only_show_for_selected_spine_files(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        root = Path(self.tmp.name)
+        project, image, folder = root/'角色.SPINE', root/'图片.png', root/'目录.spine'
+        project.touch()
+        image.touch()
+        folder.mkdir()
+        ids = {'explorer.spine_export', 'explorer.spine_bake'}
+        QApplication.clipboard().setText('保留剪贴板')
+        for paths, visible in (((), False), ((str(image),), False), ((str(folder),), False),
+                               ((str(root/'missing.spine'),), False), ((str(project),), True),
+                               ((str(image), str(project)), True), ((), False), (None, False)):
+            with self.subTest(paths=paths):
+                self.native.selected_files = Mock(return_value=paths)
+                self.show()
+                wait_until(lambda: not self.hub._visibility_task.busy)
+                actual = {a.id for a in self.hub.panel.wheel.items}
+                self.assertEqual(ids & actual, ids if visible else set())
+                self.hub.panel.refresh()  # 收藏或排序刷新不能绕过筛选。
+                self.assertEqual(ids & {a.id for a in self.hub.panel.wheel.items}, ids if visible else set())
+        self.assertEqual(QApplication.clipboard().text(), '保留剪贴板')
+        with patch.object(self.hub.selection, 'start') as capture:
+            self.hub.run('explorer.spine_bake')
+            capture.assert_not_called()
+
+    def test_spine_visibility_slow_or_stale_selection_never_blocks_or_leaks(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        project = Path(self.tmp.name)/'角色.spine'
+        project.touch()
+        gate, started, finished = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+        def slow(window, cancel):
+            started.set()
+            gate.wait(3)
+            finished.set()
+            return (str(project),)
+        self.native.selected_files = slow
+        self.show()
+        wait_until(started.is_set)
+        self.assertTrue(self.hub.panel.isVisible())
+        self.assertFalse(self.hub.panel.busy)
+        self.assertFalse(self.hub.panel.spine_selected)
+        self.native.selected_files = Mock(return_value=())
+        self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        gate.set()
+        wait_until(finished.is_set)
+        QTest.qWait(30)
+        self.assertFalse(self.hub.panel.spine_selected)
+        self.assertNotIn('explorer.spine_export', [a.id for a in self.hub.panel.wheel.items])
+
+    def test_spine_visibility_read_failure_stays_hidden(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        self.native.selected_files = Mock(side_effect=RuntimeError('Explorer unavailable'))
+        self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        self.assertFalse(self.hub.panel.spine_selected)
+        self.assertFalse(self.hub.panel.busy)
+        self.assertFalse(self.hub.panel._retry_available)
+
     def test_conversion_entries_use_current_explorer_snapshot_and_fit_first_page(self):
         self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
         video = Path(self.tmp.name)/'中文 视频.mp4'
@@ -1230,25 +1302,30 @@ class PanelTests(unittest.TestCase):
         video.touch()
         project.touch()
         self.native.copy_files = (str(video), str(project))
+        self.native.selected_files = lambda window, cancel: self.native.copy_files
         from conversion_dialog import ConversionDialog
         def create(*args):
             dialog = ConversionDialog(*args)
             dialog.setAttribute(Qt.WA_DontShowOnScreen)
             return dialog
         self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
         actions = self.hub.panel.wheel.items
         self.assertLessEqual(len(actions), 16)
         self.assertIn('explorer.video_gif', [a.id for a in actions])
         self.assertIn('explorer.spine_export', [a.id for a in actions])
         with patch('conversion_dialog.ConversionDialog', side_effect=create):
             self.hub.run('explorer.video_gif')
+            wait_until(lambda: 'gif' in self.hub._conversion_dialogs)
             gif = self.hub._conversion_dialogs['gif']
             self.assertEqual(gif.paths, (str(video),))
             self.assertEqual(gif.skipped, (str(project),))
             self.assertFalse(self.hub.panel.busy)
             self.assertFalse(gif.job.busy)
             self.show()
+            wait_until(lambda: not self.hub._visibility_task.busy)
             self.hub.run('explorer.spine_export')
+            wait_until(lambda: 'spine' in self.hub._conversion_dialogs)
             spine = self.hub._conversion_dialogs['spine']
             self.assertEqual(spine.paths, (str(project),))
             self.assertIsNot(gif.job, spine.job)

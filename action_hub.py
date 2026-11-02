@@ -36,6 +36,13 @@ class ActionHub(QObject):
         self._background_key = None
         self.selection = SelectionCapture(self.native, self)
         self.worker = LatestTask(self, "LumiAction")
+        self._visibility_task = LatestTask(self, "LumiActionSelection")
+        self._visibility_task.succeeded.connect(self._selection_visibility_ready)
+        self._visibility_task.failed.connect(lambda message: self._visibility_timer.stop())
+        self._visibility_timer = QTimer(self)
+        self._visibility_timer.setSingleShot(True)
+        self._visibility_timer.setInterval(1500)
+        self._visibility_timer.timeout.connect(self._visibility_task.cancel)
         self.settings = action_settings(controller.config)
         self.source = getattr(controller, "_action_initial_source", WindowContext())
         self.context = None
@@ -134,10 +141,42 @@ class ActionHub(QObject):
             self.source = window
         # 唤出不读取可能昂贵的延迟渲染剪贴板；选择相关动作时再取快照。
         self.context = ActionContext(self.source)
+        self._visibility_task.cancel()
+        self._visibility_timer.stop()
+        self.panel.spine_selected = False
         self.last_action = None
         self.panel.set_busy(False, "移动选择 · 点击执行 · 滚轮翻页 · Esc 收起")
         self._present(point, mouse)
+        self._check_selection_visibility()
         self.last_show_ms = (time.perf_counter()-start)*1000
+
+    def _check_selection_visibility(self):
+        window = self.source
+        reader = getattr(self.native, 'selected_files', None)
+        if window.executable != 'explorer.exe' or reader is None:
+            return
+        generation = self.panel._present_generation
+        def inspect(cancel):
+            from task_control import check_cancelled
+            paths = reader(window, cancel)
+            for value in paths or ():
+                check_cancelled(cancel)
+                path = Path(value)
+                if path.suffix.lower() == '.spine' and path.is_file():
+                    return generation, True
+            return generation, False
+        self._visibility_task.start(inspect)
+        self._visibility_timer.start()
+
+    def _selection_visibility_ready(self, result):
+        self._visibility_timer.stop()
+        generation, selected = result
+        if (self.closed or self.panel.busy or not self.panel.isVisible()
+                or generation != self.panel._present_generation):
+            return
+        if self.panel.spine_selected != selected:
+            self.panel.spine_selected = selected
+            self.panel.refresh()
 
     def _present(self, point=None, mouse=False):
         profile = EXECUTABLES.get(self.source.executable, "general")
@@ -202,6 +241,8 @@ class ActionHub(QObject):
         action = self.registry.resolve(action_id, EXECUTABLES.get(self.source.executable, 'general'))
         if action.profile not in ("general", EXECUTABLES.get(self.source.executable, "general")):
             return
+        if action.kind in ('spine_export', 'spine_bake') and not self.panel.spine_selected:
+            return
         if action.kind in CONVERSIONS:
             kind = CONVERSIONS[action.kind]
             existing = self._conversion_dialogs.get(kind)
@@ -259,9 +300,12 @@ class ActionHub(QObject):
             elif action.kind == "photoshop":
                 if not self.native.restore(context.window):
                     raise ValueError("无法恢复 Photoshop 窗口，未执行动作")
-                self.panel.set_busy(True, "正在导出 PNG…" if action.value == 'export_png' else "正在清除参考线…")
+                status = {'export_png': '正在导出 PNG…', 'place_psd': '请选择要置入的 PSD…'}
+                self.panel.set_busy(True, status.get(action.value, "正在清除参考线…"))
+                self._watchdog.stop()
                 self.worker.start(lambda cancel: run_photoshop_action(action.value, context.window, self.native, cancel))
-                if action.value != 'export_png':
+                # 原生文件选择框由用户决定停留时间，不使用普通动作的超时。
+                if action.value not in ('export_png', 'place_psd'):
                     self._watchdog.start(self.WORKER_TIMEOUT_MS)
             elif action.kind == "translate":
                 if not context.text.strip() and context.image.isNull():
@@ -491,6 +535,8 @@ class ActionHub(QObject):
         self.cancel()
         self.selection.close()
         self.worker.close()
+        self._visibility_timer.stop()
+        self._visibility_task.close()
         self.mouse.stop()
         self.panel.hide()
         for dialog in list(self._active_dialogs):

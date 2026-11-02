@@ -50,6 +50,7 @@ ACTIONS = (
     Action("photoshop.transform", "自由变换", "rect", "keys", "Ctrl+T", profile="photoshop", hint="Ctrl+T", keywords="ziyou bianhuan"),
     Action("photoshop.clear_guides", "清除参考线", "eraser", "photoshop", "clear_guides", profile="photoshop", hint="当前文档 · 可撤销", keywords="qingchu cankaoxian guides"),
     Action("photoshop.export_png", "导出 PNG", "save", "photoshop", "export_png", profile="photoshop", hint="当前画布 · 透明背景 · 自动编号", keywords="daochu png huabu export"),
+    Action("photoshop.place_psd", "置入 PSD", "paste_pin", "photoshop", "place_psd", profile="photoshop", hint="选择 PSD · 嵌入智能对象 · 可撤销", keywords="zhiru psd zhineng duixiang place smart object"),
     Action("unity.save", "保存场景", "save", "keys", "Ctrl+S", profile="unity", hint="Ctrl+S", keywords="baocun changjing"),
     Action("unity.undo", "撤销一步", "undo", "keys", "Ctrl+Z", profile="unity", hint="Ctrl+Z", keywords="chexiao"),
     Action("unity.duplicate", "复制选中对象", "copy", "keys", "Ctrl+D", profile="unity", hint="Ctrl+D", keywords="fuzhi duixiang"),
