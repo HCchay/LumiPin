@@ -81,6 +81,45 @@ class ReferenceBoardTests(unittest.TestCase):
         doc, _ = load_document(target)
         self.assertNotIn('file_path', doc)
 
+    def test_portrait_arrangement_fits_all_and_repeat_does_not_drift(self):
+        self.board.resize(860,1200)
+        APP.processEvents()
+        image=QImage(640,360,QImage.Format_RGB32)
+        image.fill(QColor('blue'))
+        for i in range(6):
+            self.board.add_image(image, point=QPointF(i*30,i*20))
+        self.board.select_all()
+        before=self.board.item_states()
+        self.board.arrange()
+        after=self.board.item_states()
+        for old,new in zip(before,after):
+            self.assertEqual(old['scale'],new['scale'])
+        view=self.board.view
+        visible=view.mapToScene(view.viewport().rect()).boundingRect()
+        self.assertTrue(all(visible.contains(item.sceneBoundingRect()) for item in self.board.scene.items()))
+        self.assertEqual(len({round(s['x'],6) for s in after}),2)
+        self.assertEqual(len({round(s['y'],6) for s in after}),3)
+        self.board.arrange()
+        self.assertEqual(self.board.item_states(),after)
+        self.board.stack.undo()
+        self.assertEqual(self.board.item_states(),before)
+        self.board.stack.redo()
+        self.assertEqual(self.board.item_states(),after)
+
+    def test_selected_arrangement_fits_selection_and_leaves_distant_image_unchanged(self):
+        distant=self.board.add_image(self.image(),point=QPointF(100000,100000))
+        original=distant.state()
+        a=self.board.add_image(self.image(),point=QPointF(0,0))
+        b=self.board.add_image(self.image(),point=QPointF(10,10))
+        a.setSelected(True)
+        b.setSelected(True)
+        self.board.arrange()
+        self.assertEqual(distant.state(),original)
+        visible=self.board.view.mapToScene(self.board.view.viewport().rect()).boundingRect()
+        self.assertTrue(visible.contains(a.sceneBoundingRect()))
+        self.assertTrue(visible.contains(b.sceneBoundingRect()))
+        self.assertFalse(visible.intersects(distant.sceneBoundingRect()))
+
     def test_close_releases_images_and_restores_session_and_dirty_state(self):
         self.board.add_image(self.image())
         self.board.save_to(self.base/'project.lumiref')

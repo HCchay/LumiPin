@@ -14,6 +14,7 @@ from PyQt5.QtWidgets import (
 from pro_features import ProHudDialog, RecorderVectorButton
 from ui_theme import S, is_dark_mode
 from reference_document import load_document, save_document, MAX_IMAGE_BYTES
+from reference_layout import pack_for_viewport
 
 
 def encode_image(image):
@@ -274,7 +275,7 @@ class ReferenceBoard(ProHudDialog):
         toolbar = QHBoxLayout()
         for text, icon, callback in (
             ('添加图片', 'paste_pin', self.choose_images), ('粘贴', 'paste_pin', self.paste),
-            ('截图加入', 'capture', self.request_capture), ('排列', 'table', self.arrange),
+            ('截图加入', 'capture', self.request_capture), ('智能排列', 'table', self.arrange),
             ('适应', 'magnifier', self.fit_all), ('保存', 'save', self.save),
             ('打开', 'history', self.open), ('新建', 'capture', self.new),
         ):
@@ -295,7 +296,8 @@ class ReferenceBoard(ProHudDialog):
         for key, callback in (('Ctrl+V', self.paste), ('Ctrl+O', self.open), ('Ctrl+S', self.save),
                               ('Ctrl+Shift+S', self.save_as), ('Ctrl+N', self.new), ('Ctrl+Z', self.stack.undo),
                               ('Ctrl+Shift+Z', self.stack.redo), ('Ctrl+Y', self.stack.redo),
-                              ('Delete', self.delete_selected), ('Ctrl+A', self.select_all), ('F', self.fit_all)):
+                              ('Delete', self.delete_selected), ('Ctrl+A', self.select_all), ('F', self.fit_all),
+                              ('Ctrl+P', self.arrange)):
             shortcut = QShortcut(QKeySequence(key), self)
             shortcut.activated.connect(callback)
             self._shortcuts.append(shortcut)
@@ -435,27 +437,32 @@ class ReferenceBoard(ProHudDialog):
         if not items:
             return
         before = self.item_states()
-        items.sort(key=lambda item: (item.y(), item.x(), item.uid))
-        origin = QPointF(min(i.x() for i in items), min(i.y() for i in items))
-        columns = math.ceil(math.sqrt(len(items)))
-        x = y = row_height = 0
-        for index, item in enumerate(items):
-            if index and index % columns == 0:
-                x = 0
-                y += row_height+24
-                row_height = 0
-            item.setPos(origin+QPointF(x, y))
-            x += item.body.width()*item.scale()+24
-            row_height = max(row_height, item.body.height()*item.scale())
+        # 固定排序使连续点击结果稳定，不受上一轮排列后坐标变化影响。
+        items.sort(key=lambda item: (item.zValue(), item.uid))
+        origin = QPointF(min(i.sceneBoundingRect().left() for i in items), min(i.sceneBoundingRect().top() for i in items))
+        sizes = [(item.boundingRect().width()*item.scale(), item.boundingRect().height()*item.scale()) for item in items]
+        viewport = self.view.viewport().size()
+        positions = pack_for_viewport(sizes, (max(1, viewport.width()-32), max(1, viewport.height()-32)))
+        for item, (x,y) in zip(items, positions):
+            bounds = item.boundingRect()
+            item.setPos(origin+QPointF(x-bounds.x()*item.scale(), y-bounds.y()*item.scale()))
         self.record_change(before, '排列图片')
-        self.fit_all()
+        self.fit_items(items)
 
     def fit_all(self):
-        if self.scene.items():
-            self.view.fitInView(self.scene.itemsBoundingRect().adjusted(-35,-35,35,35), Qt.KeepAspectRatio)
-            zoom = self.view.transform().m11()
+        self.fit_items(self.scene.items())
+
+    def fit_items(self, items):
+        if items:
+            bounds = QRectF()
+            for item in items:
+                bounds = bounds.united(item.sceneBoundingRect())
+            viewport = self.view.viewport().size()
+            zoom = min(max(1, viewport.width()-32)/bounds.width(), max(1, viewport.height()-32)/bounds.height())
             target = max(.02, min(8, zoom))
-            self.view.scale(target/zoom, target/zoom)
+            self.view.resetTransform()
+            self.view.scale(target, target)
+            self.view.centerOn(bounds.center())
         else:
             self.view.resetTransform()
             self.view.centerOn(0, 0)
