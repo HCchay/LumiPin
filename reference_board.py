@@ -1,0 +1,576 @@
+"""参考图画布：多图整理、自由视角、可撤销编辑与嵌入图片的本地文件。"""
+import hashlib
+import math
+from pathlib import Path
+import shutil
+import uuid
+
+from PyQt5.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPen, QPixmap
+from PyQt5.QtWidgets import (
+    QApplication, QFileDialog, QGraphicsItem, QGraphicsObject, QGraphicsScene, QGraphicsView,
+    QHBoxLayout, QLabel, QMessageBox, QShortcut, QSizeGrip, QUndoCommand, QUndoStack, QVBoxLayout,
+)
+from pro_features import ProHudDialog, RecorderVectorButton
+from ui_theme import S, is_dark_mode
+from reference_document import load_document, save_document, MAX_IMAGE_BYTES
+
+
+def encode_image(image):
+    if image.isNull() or image.width() * image.height() > 40_000_000:
+        raise ValueError('图片为空或超过 4000 万像素，请缩小后加入')
+    buffer = QBuffer()
+    buffer.open(QIODevice.WriteOnly)
+    if not image.save(buffer, 'PNG'):
+        raise ValueError('无法读取该图片')
+    data = bytes(buffer.data())
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError('单张图片超过 64 MiB，请缩小后加入')
+    return data
+
+
+def decode_image(data):
+    buffer = QBuffer()
+    buffer.setData(data)
+    buffer.open(QIODevice.ReadOnly)
+    reader = QImageReader(buffer)
+    size = reader.size()
+    if not size.isValid() or size.width() * size.height() > 40_000_000:
+        raise ValueError('图片尺寸无效或超过 4000 万像素')
+    if max(size.width(), size.height()) > 2048:
+        reader.setScaledSize(size.scaled(2048, 2048, Qt.KeepAspectRatio))
+    image = reader.read()
+    if image.isNull():
+        raise ValueError('图片内容损坏')
+    return image
+
+
+class ReferenceItem(QGraphicsObject):
+    def __init__(self, state, image):
+        super().__init__()
+        self.uid, self.asset, self.name = state['id'], state['asset'], state.get('name', '')
+        self.pixmap = QPixmap.fromImage(image)
+        self.body = QRectF(0, 0, min(400, image.width()), min(400, image.width()) * image.height()/image.width())
+        self.setFlags(QGraphicsItem.ItemIsMovable | QGraphicsItem.ItemIsSelectable)
+        self.setToolTip(self.name + '\n拖动移动 · 拖右下角缩放 · Ctrl+滚轮缩放选中图片')
+        self.setPos(state['x'], state['y'])
+        self.setScale(state['scale'])
+        self.setZValue(state['z'])
+        self._resize_origin = None
+
+    def boundingRect(self):
+        return self.body.adjusted(-2, -2, 7, 7)
+
+    def paint(self, painter, option, widget=None):
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.drawPixmap(self.body, self.pixmap, QRectF(self.pixmap.rect()))
+        if self.isSelected():
+            pen = QPen(QColor('#1688ff'), 2)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(self.body)
+            painter.setBrush(QColor('#1688ff'))
+            painter.drawEllipse(self.body.bottomRight(), 6, 6)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.isSelected() and (event.pos()-self.body.bottomRight()).manhattanLength() < 24:
+            self._resize_origin = (event.scenePos(), self.scale())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._resize_origin:
+            start, scale = self._resize_origin
+            factor = 1 + (event.scenePos().x()-start.x()) / max(1, self.body.width()*scale)
+            self.setScale(max(.05, min(20, scale*factor)))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._resize_origin:
+            self._resize_origin = None
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def state(self):
+        return dict(id=self.uid, asset=self.asset, name=self.name, x=self.x(), y=self.y(), scale=self.scale(), z=self.zValue())
+
+
+class ReferenceView(QGraphicsView):
+    changed = pyqtSignal(object)
+    filesDropped = pyqtSignal(object, object)
+
+    def __init__(self, board):
+        super().__init__(board.scene, board)
+        self.board = board
+        self.setFrameShape(QGraphicsView.NoFrame)
+        self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
+        self.setDragMode(QGraphicsView.RubberBandDrag)
+        self.setAcceptDrops(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self._pan = None
+        self._before = None
+        self._space = False
+
+    def drawBackground(self, painter, rect):
+        dark = is_dark_mode()
+        painter.fillRect(rect, QColor('#20242b' if dark else '#f0f3f8'))
+        zoom = self.transform().m11()
+        step = 32 / max(zoom, .02)
+        painter.setPen(QPen(QColor('#363d48' if dark else '#d1d9e5'), 0))
+        left, top = math.floor(rect.left()/step)*step, math.floor(rect.top()/step)*step
+        for x in range(int(rect.width()/step)+2):
+            for y in range(int(rect.height()/step)+2):
+                painter.drawPoint(QPointF(left+x*step, top+y*step))
+
+    def drawForeground(self, painter, rect):
+        if self.scene().items():
+            return
+        painter.save()
+        painter.resetTransform()
+        painter.setPen(QColor('#aeb8c9' if is_dark_mode() else '#69788e'))
+        font = painter.font()
+        font.setPointSize(18)
+        painter.setFont(font)
+        area = QRectF(self.viewport().rect())
+        painter.drawText(area.adjusted(15, -24, -15, -24), Qt.AlignCenter, '拖入图片，建立参考画布')
+        font.setPointSize(10)
+        painter.setFont(font)
+        painter.drawText(area.adjusted(15, 38, -15, 38), Qt.AlignCenter, '也可粘贴图片，或从 LumiPin 截图与贴图加入')
+        painter.restore()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MiddleButton or (self._space and event.button() == Qt.LeftButton):
+            self._pan = event.pos()
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+        self._before = self.board.item_states()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._pan is not None:
+            delta = event.pos()-self._pan
+            self._pan = event.pos()
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value()-delta.x())
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value()-delta.y())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._pan is not None:
+            self._pan = None
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+        if self._before is not None:
+            self.board.record_change(self._before, '移动或缩放图片')
+            self._before = None
+
+    def wheelEvent(self, event):
+        factor = 1.0015 ** event.angleDelta().y()
+        selected = self.scene().selectedItems()
+        if event.modifiers() & Qt.ControlModifier and selected:
+            before = self.board.item_states()
+            for item in selected:
+                item.setScale(max(.05, min(20, item.scale()*factor)))
+            self.board.record_change(before, '缩放图片')
+        else:
+            zoom = self.transform().m11()
+            target = max(.02, min(8, zoom*factor))
+            self.scale(target/zoom, target/zoom)
+        self.board.update_status()
+        event.accept()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Space:
+            self._space = True
+            self.setCursor(Qt.OpenHandCursor)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key_Space:
+            self._space = False
+            self.unsetCursor()
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event):
+        self._space = False
+        self._pan = None
+        self.unsetCursor()
+        super().focusOutEvent(event)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls() or event.mimeData().hasImage():
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        point = self.mapToScene(event.pos())
+        self.board.import_mime(event.mimeData(), point)
+        event.acceptProposedAction()
+
+
+class LayoutCommand(QUndoCommand):
+    def __init__(self, board, before, after, label):
+        super().__init__(label)
+        self.board, self.before, self.after = board, before, after
+        self.first = True
+
+    def redo(self):
+        if self.first:
+            self.first = False
+        else:
+            self.board.apply_items(self.after)
+        self.board.update_status()
+
+    def undo(self):
+        self.board.apply_items(self.before)
+        self.board.update_status()
+
+
+class ReferenceBoard(ProHudDialog):
+    captureRequested = pyqtSignal()
+
+    def __init__(self, session_path, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('LumiPin · 参考画布')
+        self.setMinimumSize(S(700), S(440))
+        self.resize(S(1100), S(720))
+        self.session_path = Path(session_path)
+        self.file_path = None
+        self.assets = {}
+        self._images = {}
+        self._loaded = False
+        self.scene = QGraphicsScene(self)
+        self.scene.setSceneRect(-1e7, -1e7, 2e7, 2e7)
+        self.stack = QUndoStack(self)
+        self.stack.setUndoLimit(50)
+        self.stack.indexChanged.connect(self.update_status)
+        self.scene.selectionChanged.connect(self.update_status)
+        self.view = ReferenceView(self)
+        self.top_button = RecorderVectorButton('置顶', self, icon_name='pin')
+        self.top_button.setCheckable(True)
+        self.top_button.setChecked(True)
+        self.top_button.clicked.connect(self.toggle_top)
+        root = QVBoxLayout(self)
+        pad = self._shadow_pad
+        root.setContentsMargins(pad+S(16), pad+S(12), pad+S(16), pad+S(12))
+        root.addLayout(self.build_hud_header('paste_pin', '#8b6cf5', '参考画布', right_widgets=[self.top_button]))
+        toolbar = QHBoxLayout()
+        for text, icon, callback in (
+            ('添加图片', 'paste_pin', self.choose_images), ('粘贴', 'paste_pin', self.paste),
+            ('截图加入', 'capture', self.request_capture), ('排列', 'table', self.arrange),
+            ('适应', 'magnifier', self.fit_all), ('保存', 'save', self.save),
+            ('打开', 'history', self.open), ('新建', 'capture', self.new),
+        ):
+            button = RecorderVectorButton(text, self, icon_name=icon)
+            button.clicked.connect(callback)
+            toolbar.addWidget(button)
+        toolbar.addStretch(1)
+        root.addLayout(toolbar)
+        root.addWidget(self.view, 1)
+        footer = QHBoxLayout()
+        self.status = QLabel('', self)
+        self.status.setObjectName('dlgSubTitle')
+        footer.addWidget(self.status, 1)
+        grip = QSizeGrip(self)
+        footer.addWidget(grip)
+        root.addLayout(footer)
+        self._shortcuts = []
+        for key, callback in (('Ctrl+V', self.paste), ('Ctrl+O', self.open), ('Ctrl+S', self.save),
+                              ('Ctrl+Shift+S', self.save_as), ('Ctrl+N', self.new), ('Ctrl+Z', self.stack.undo),
+                              ('Ctrl+Shift+Z', self.stack.redo), ('Ctrl+Y', self.stack.redo),
+                              ('Delete', self.delete_selected), ('Ctrl+A', self.select_all), ('F', self.fit_all)):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(callback)
+            self._shortcuts.append(shortcut)
+        self.update_status()
+
+    def ensure_loaded(self):
+        if self._loaded:
+            return
+        self._loaded = True
+        if self.session_path.exists():
+            try:
+                self.load_path(self.session_path, session=True)
+            except Exception as exc:
+                # 恢复副本损坏时先保留原件，不能在下次关闭时把它静默覆盖为空画布。
+                backup = self.session_path.with_name(self.session_path.name + '.recovery-' + uuid.uuid4().hex[:8])
+                try:
+                    shutil.copy2(self.session_path, backup)
+                except OSError:
+                    self._loaded = False
+                self.status.setText(f'上次画布未能恢复：{exc}；原文件已保留')
+
+    def showEvent(self, event):
+        self.ensure_loaded()
+        super().showEvent(event)
+
+    def item_states(self):
+        return [item.state() for item in sorted(self.scene.items(), key=lambda i: i.uid)]
+
+    def image_for(self, key):
+        if key not in self._images:
+            self._images[key] = decode_image(self.assets[key])
+        return self._images[key]
+
+    def apply_items(self, states):
+        self.scene.blockSignals(True)
+        try:
+            self.scene.clear()
+            for state in states:
+                self.scene.addItem(ReferenceItem(state, self.image_for(state['asset'])))
+        finally:
+            self.scene.blockSignals(False)
+
+    def record_change(self, before, label):
+        after = self.item_states()
+        if before != after:
+            self.stack.push(LayoutCommand(self, before, after, label))
+
+    def update_status(self, *args):
+        if not hasattr(self, 'status'):
+            return
+        count = len(self.scene.items())
+        selected = len(self.scene.selectedItems())
+        self.status.setText(f'{count} 张 · 选中 {selected} · {self.view.transform().m11():.0%}   |   滚轮缩放 · 空格/中键平移 · 拖右下角缩放 · Ctrl+Z 撤销')
+        title = self.file_path.stem if self.file_path else '参考画布'
+        self.hud_title_lbl.setText(title + (' · 已修改' if not self.stack.isClean() else ''))
+
+    def add_image(self, image, name='截图', point=None):
+        self.ensure_loaded()
+        if len(self.scene.items()) >= 1000:
+            raise ValueError('画布最多容纳 1000 张图片')
+        data = encode_image(image)
+        key = hashlib.sha256(data).hexdigest()
+        if key not in self.assets and sum(map(len, self.assets.values()))+len(data) > 512*1024*1024:
+            raise ValueError('画布图片总大小超过 512 MiB，请另建画布')
+        preview = self._images.get(key) or decode_image(data)
+        total_pixels = sum(im.width()*im.height() for k, im in self._images.items() if k != key)
+        if (total_pixels+preview.width()*preview.height())*4 > 256*1024*1024:
+            raise ValueError('画布预览内存已达上限，请另建画布')
+        self.assets[key] = data
+        self._images[key] = preview
+        before = self.item_states()
+        point = point if point is not None else self.view.mapToScene(self.view.viewport().rect().center())
+        item = ReferenceItem(dict(id=uuid.uuid4().hex, asset=key, name=name, x=point.x(), y=point.y(), scale=1, z=len(before)), preview)
+        self.scene.clearSelection()
+        self.scene.addItem(item)
+        item.setSelected(True)
+        if not before:
+            self.view.centerOn(item.sceneBoundingRect().center())
+        self.record_change(before, '加入图片')
+        self.update_status()
+        return item
+
+    def add_files(self, paths, point=None):
+        point = point or self.view.mapToScene(self.view.viewport().rect().center())
+        errors = []
+        for index, value in enumerate(paths):
+            path = Path(value)
+            try:
+                if not path.is_file() or path.stat().st_size > MAX_IMAGE_BYTES:
+                    raise ValueError('文件不存在或超过 64 MiB')
+                reader = QImageReader(str(path))
+                reader.setAutoTransform(True)
+                size = reader.size()
+                if not size.isValid() or size.width()*size.height() > 40_000_000:
+                    raise ValueError('格式不支持或图片过大')
+                self.add_image(reader.read(), path.name, point+QPointF(index*36, index*36))
+            except Exception as exc:
+                errors.append(f'{path.name}：{exc}')
+        if errors:
+            self.status.setText('；'.join(errors[:3]))
+
+    def choose_images(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, '添加参考图片', '', '图片 (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.tif *.tiff)')
+        self.add_files(paths)
+
+    def import_mime(self, mime, point=None):
+        if mime.hasUrls():
+            self.add_files([u.toLocalFile() for u in mime.urls() if u.isLocalFile()], point)
+        elif mime.hasImage():
+            try:
+                self.add_image(QImage(mime.imageData()), '剪贴板图片', point)
+            except Exception as exc:
+                self.status.setText(str(exc))
+
+    def paste(self):
+        self.import_mime(QApplication.clipboard().mimeData())
+
+    def request_capture(self):
+        self.hide()
+        self.captureRequested.emit()
+
+    def select_all(self):
+        for item in self.scene.items():
+            item.setSelected(True)
+
+    def delete_selected(self):
+        before = self.item_states()
+        for item in self.scene.selectedItems():
+            self.scene.removeItem(item)
+            item.deleteLater()
+        self.record_change(before, '移除图片')
+
+    def arrange(self):
+        items = self.scene.selectedItems()
+        if len(items) < 2:
+            items = self.scene.items()
+        if not items:
+            return
+        before = self.item_states()
+        items.sort(key=lambda item: (item.y(), item.x(), item.uid))
+        origin = QPointF(min(i.x() for i in items), min(i.y() for i in items))
+        columns = math.ceil(math.sqrt(len(items)))
+        x = y = row_height = 0
+        for index, item in enumerate(items):
+            if index and index % columns == 0:
+                x = 0
+                y += row_height+24
+                row_height = 0
+            item.setPos(origin+QPointF(x, y))
+            x += item.body.width()*item.scale()+24
+            row_height = max(row_height, item.body.height()*item.scale())
+        self.record_change(before, '排列图片')
+        self.fit_all()
+
+    def fit_all(self):
+        if self.scene.items():
+            self.view.fitInView(self.scene.itemsBoundingRect().adjusted(-35,-35,35,35), Qt.KeepAspectRatio)
+            zoom = self.view.transform().m11()
+            target = max(.02, min(8, zoom))
+            self.view.scale(target/zoom, target/zoom)
+        else:
+            self.view.resetTransform()
+            self.view.centerOn(0, 0)
+        self.update_status()
+
+    def toggle_top(self, checked):
+        geometry = self.geometry()
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, checked)
+        self.show()
+        self.setGeometry(geometry)
+
+    def document(self):
+        center = self.view.mapToScene(self.view.viewport().rect().center())
+        return dict(version=1, items=self.item_states(), view={'center':[center.x(),center.y()], 'zoom':self.view.transform().m11()},
+                    always_on_top=self.top_button.isChecked())
+
+    def save_to(self, path):
+        save_document(path, self.document(), self.assets)
+        self.file_path = Path(path)
+        self.stack.setClean()
+        self.update_status()
+
+    def save(self):
+        if self.file_path:
+            try:
+                self.save_to(self.file_path)
+            except Exception as exc:
+                self.status.setText(f'保存失败：{exc}')
+        else:
+            self.save_as()
+
+    def save_as(self):
+        path, _ = QFileDialog.getSaveFileName(self, '保存参考画布', str(self.file_path or '参考画布.lumiref'), 'LumiPin 参考画布 (*.lumiref)')
+        if path:
+            if not path.lower().endswith('.lumiref'):
+                path += '.lumiref'
+            try:
+                self.save_to(path)
+            except Exception as exc:
+                self.status.setText(f'保存失败：{exc}')
+
+    def load_path(self, path, session=False):
+        document, assets = load_document(path)
+        # 全部解码验证成功后才替换现有画布，损坏文件不会清掉当前工作。
+        images = {}
+        total_pixels = 0
+        for key, data in assets.items():
+            preview = decode_image(data)
+            total_pixels += preview.width()*preview.height()
+            if total_pixels*4 > 256*1024*1024:
+                raise ValueError('画布预览内存超过 256 MiB')
+            images[key] = preview
+        self.assets, self._images = assets, images
+        self.apply_items(document['items'])
+        self.stack.clear()
+        self.file_path = Path(document['file_path']) if session and document.get('file_path') else (None if session else Path(path))
+        if session and document.get('dirty'):
+            self.stack.resetClean()
+        view = document.get('view', {'zoom':1, 'center':[0,0]})
+        self.view.resetTransform()
+        self.view.scale(view['zoom'], view['zoom'])
+        self.view.centerOn(*view['center'])
+        self.top_button.setChecked(bool(document.get('always_on_top', True)))
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, self.top_button.isChecked())
+        self._loaded = True
+        self.update_status()
+
+    def _allow_replace(self):
+        if self.stack.isClean():
+            return True
+        answer = QMessageBox.question(self, '保存当前画布', '当前画布有修改，是否先保存？', QMessageBox.Save|QMessageBox.Discard|QMessageBox.Cancel, QMessageBox.Save)
+        if answer == QMessageBox.Cancel:
+            return False
+        if answer == QMessageBox.Save:
+            self.save()
+            return self.stack.isClean()
+        return True
+
+    def open(self):
+        path, _ = QFileDialog.getOpenFileName(self, '打开参考画布', '', 'LumiPin 参考画布 (*.lumiref)')
+        if path and self._allow_replace():
+            try:
+                self.load_path(path)
+                self.show()
+            except Exception as exc:
+                self.status.setText(f'打开失败：{exc}')
+
+    def new(self):
+        if not self._allow_replace():
+            return
+        self.scene.clear()
+        self.stack.clear()
+        self.assets.clear()
+        self._images.clear()
+        self.file_path = None
+        self.fit_all()
+
+    def save_session(self):
+        if self._loaded:
+            document = self.document()
+            # 仅本机恢复副本记录原文件路径，手动导出的可分享文件不携带本机路径。
+            document['file_path'] = str(self.file_path) if self.file_path else ''
+            document['dirty'] = not self.stack.isClean()
+            save_document(self.session_path, document, self.assets)
+
+    def done(self, result):
+        try:
+            self.save_session()
+        except Exception as exc:
+            self.status.setText(f'本地恢复副本保存失败，画布已保留：{exc}')
+            return
+        super().done(result)
+        # 收起后释放图片与撤销历史；下次打开从本地副本恢复。
+        self.scene.clear()
+        self.stack.clear()
+        self.assets.clear()
+        self._images.clear()
+        self._loaded = False

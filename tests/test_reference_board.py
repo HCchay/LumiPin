@@ -1,0 +1,227 @@
+"""参考画布的真实 Qt 编辑、持久化、失败保护与截图联动，不操作用户桌面。"""
+import copy
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+import zipfile
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import main
+from PyQt5.QtCore import QMimeData, QPointF, QRect, Qt, QUrl
+from PyQt5.QtGui import QColor, QImage
+from PyQt5.QtWidgets import QApplication
+from PyQt5.QtTest import QTest
+from reference_board import ReferenceBoard
+from reference_document import load_document, save_document
+from capture_overlay import CaptureOverlay
+from config_manager import ConfigManager
+
+APP = QApplication.instance() or QApplication([])
+APP.setQuitOnLastWindowClosed(False)
+
+
+class ReferenceBoardTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.board = ReferenceBoard(self.base/'session.lumiref')
+        self.board.setAttribute(Qt.WA_DontShowOnScreen)
+        self.board.show()
+        APP.processEvents()
+        self.addCleanup(self.cleanup_board)
+
+    def cleanup_board(self):
+        self.board.done(0)
+        self.board.deleteLater()
+        APP.processEvents()
+
+    def image(self, color='red'):
+        image = QImage(160, 100, QImage.Format_RGBA8888)
+        image.fill(QColor(color))
+        return image
+
+    def test_add_arrange_multiselect_delete_and_undo(self):
+        for i in range(3):
+            self.board.add_image(self.image(), point=QPointF(i*10, i*20))
+        self.board.select_all()
+        original = self.board.item_states()
+        self.board.arrange()
+        arranged = self.board.item_states()
+        self.assertNotEqual(original, arranged)
+        self.board.stack.undo()
+        self.assertEqual(self.board.item_states(), original)
+        self.board.stack.redo()
+        self.assertEqual(self.board.item_states(), arranged)
+        self.board.select_all()
+        self.board.delete_selected()
+        self.assertEqual(len(self.board.scene.items()), 0)
+        self.board.stack.undo()
+        self.assertEqual(self.board.item_states(), arranged)
+        self.assertEqual(len(self.board.assets), 1)  # 相同图片只嵌入一次。
+
+    def test_embedded_images_restore_without_original_files(self):
+        source = self.base/'source.png'
+        self.image().save(str(source))
+        self.board.add_files([str(source)])
+        item = self.board.scene.items()[0]
+        item.setScale(1.7)
+        item.setPos(345, -210)
+        original = self.board.item_states()
+        target = self.base/'共享中文画布.lumiref'
+        self.board.save_to(target)
+        source.unlink()
+        self.board.load_path(target)
+        self.assertEqual(self.board.item_states(), original)
+        self.assertFalse(self.board.scene.items()[0].pixmap.isNull())
+        doc, _ = load_document(target)
+        self.assertNotIn('file_path', doc)
+
+    def test_close_releases_images_and_restores_session_and_dirty_state(self):
+        self.board.add_image(self.image())
+        self.board.save_to(self.base/'project.lumiref')
+        before = self.board.item_states()
+        self.board.scene.items()[0].setPos(-600, 900)
+        self.board.record_change(before, '移动')
+        expected = self.board.item_states()
+        self.board.done(0)
+        self.assertFalse(self.board.assets)
+        self.assertFalse(self.board._images)
+        self.assertFalse(self.board.scene.items())
+        self.board.ensure_loaded()
+        self.assertEqual(self.board.item_states(), expected)
+        self.assertEqual(self.board.file_path, self.base/'project.lumiref')
+        self.assertFalse(self.board.stack.isClean())
+
+    def test_atomic_save_failure_preserves_previous_file(self):
+        self.board.add_image(self.image())
+        path = self.base/'protected.lumiref'
+        self.board.save_to(path)
+        previous = path.read_bytes()
+        self.board.add_image(self.image('blue'))
+        with patch('reference_document.os.replace', side_effect=OSError('busy')):
+            with self.assertRaises(OSError):
+                self.board.save_to(path)
+        self.assertEqual(path.read_bytes(), previous)
+        self.assertFalse(list(self.base.glob('*.tmp')))
+
+    def test_corrupt_document_does_not_replace_current_canvas(self):
+        self.board.add_image(self.image())
+        original = self.board.item_states()
+        path = self.base/'broken.lumiref'
+        with zipfile.ZipFile(path, 'w') as archive:
+            archive.writestr('manifest.json', json.dumps({'version':1,'items':[{'asset':'../../outside'}]}))
+        with self.assertRaises(ValueError):
+            self.board.load_path(path)
+        self.assertEqual(self.board.item_states(), original)
+
+    def test_digest_and_nonfinite_geometry_are_rejected(self):
+        self.board.add_image(self.image())
+        document = self.board.document()
+        document['items'][0]['x'] = float('nan')
+        with self.assertRaises(ValueError):
+            save_document(self.base/'bad.lumiref', document, self.board.assets)
+        document['items'][0]['x'] = 0
+        assets = dict(self.board.assets)
+        assets[next(iter(assets))] = b'not image'
+        with self.assertRaises(ValueError):
+            save_document(self.base/'bad.lumiref', document, assets)
+
+    def test_import_mime_urls_and_image(self):
+        source = self.base/'image.png'
+        self.image().save(str(source))
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(source)), QUrl('https://example.com/no-download.png')])
+        self.board.import_mime(mime, QPointF(1, 2))
+        mime = QMimeData()
+        mime.setImageData(self.image('blue'))
+        self.board.import_mime(mime)
+        self.assertEqual(len(self.board.scene.items()), 2)
+
+    def test_mouse_drag_is_undoable(self):
+        self.board.add_image(self.image(), point=QPointF(0,0))
+        self.board.fit_all()
+        item = self.board.scene.items()[0]
+        point = self.board.view.mapFromScene(item.sceneBoundingRect().center())
+        original = item.pos()
+        QTest.mousePress(self.board.view.viewport(), Qt.LeftButton, pos=point)
+        # QtTest.mouseMove 不携带按键状态，用真实 QMouseEvent 模拟该控件的拖动。
+        from PyQt5.QtGui import QMouseEvent
+        from PyQt5.QtCore import QEvent, QPoint
+        moved = point+QPoint(30,20)
+        APP.sendEvent(self.board.view.viewport(), QMouseEvent(QEvent.MouseMove, moved, Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+        QTest.mouseRelease(self.board.view.viewport(), Qt.LeftButton, pos=moved)
+        self.assertNotEqual(item.pos(), original)
+        self.board.stack.undo()
+        self.assertEqual(self.board.scene.items()[0].pos(), original)
+
+    def test_top_flag_and_view_transform_round_trip(self):
+        self.board.add_image(self.image())
+        self.board.top_button.setChecked(False)
+        self.board.toggle_top(False)
+        self.board.view.resetTransform()
+        self.board.view.scale(.7,.7)
+        self.board.view.centerOn(100, 200)
+        self.board.save_to(self.base/'view.lumiref')
+        self.board.load_path(self.base/'view.lumiref')
+        self.assertFalse(bool(self.board.windowFlags() & Qt.WindowStaysOnTopHint))
+        self.assertAlmostEqual(self.board.view.transform().m11(), .7)
+
+    def test_corner_resize_and_wheel_zoom_are_separate_and_undoable(self):
+        from PyQt5.QtGui import QMouseEvent, QWheelEvent
+        from PyQt5.QtCore import QEvent, QPoint
+        item = self.board.add_image(self.image(), point=QPointF(0, 0))
+        self.board.fit_all()
+        viewport = self.board.view.viewport()
+        corner = self.board.view.mapFromScene(item.mapToScene(item.body.bottomRight()))
+        moved = corner + QPoint(30, 0)
+        QTest.mousePress(viewport, Qt.LeftButton, pos=corner)
+        APP.sendEvent(viewport, QMouseEvent(QEvent.MouseMove, moved, Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+        QTest.mouseRelease(viewport, Qt.LeftButton, pos=moved)
+        self.assertGreater(item.scale(), 1)
+        self.board.stack.undo()
+        item = self.board.scene.items()[0]
+        self.assertAlmostEqual(item.scale(), 1)
+        item.setSelected(True)
+        position = QPointF(viewport.rect().center())
+        def wheel(modifiers):
+            APP.sendEvent(viewport, QWheelEvent(position, position, QPoint(), QPoint(0, 120), Qt.NoButton, modifiers, Qt.NoScrollPhase, False))
+        zoom = self.board.view.transform().m11()
+        wheel(Qt.NoModifier)
+        self.assertGreater(self.board.view.transform().m11(), zoom)
+        self.assertAlmostEqual(item.scale(), 1)
+        zoom = self.board.view.transform().m11()
+        wheel(Qt.ControlModifier)
+        self.assertGreater(item.scale(), 1)
+        self.assertAlmostEqual(self.board.view.transform().m11(), zoom)
+        self.board.stack.undo()
+        self.assertAlmostEqual(self.board.scene.items()[0].scale(), 1)
+
+    def test_capture_reference_releases_overlay_and_routes_pixels(self):
+        config = ConfigManager(str(self.base/'config'))
+        detector = SimpleNamespace(get_region_at=lambda *a, **k: (QRect(0,0,50,50), 'test'))
+        image = QImage(640,400,QImage.Format_RGB32)
+        image.fill(QColor('white'))
+        with patch('capture_overlay.set_window_virtual_geometry'):
+            overlay = CaptureOverlay(image, QRect(0,0,640,400), detector, config, auto_reference=True)
+        overlay.setAttribute(Qt.WA_DontShowOnScreen)
+        outputs = []
+        overlay.captureCompleted.connect(lambda *args: outputs.append(args))
+        overlay.selection_rect = QRect(10,10,100,80)
+        overlay.state = overlay.STATE_LOCKED
+        overlay._refresh_crop_cache()
+        overlay._on_action_triggered('reference')
+        self.assertEqual(len(outputs), 1)
+        self.assertEqual(outputs[0][3], 'reference')
+        self.assertFalse(outputs[0][0].isNull())
+        self.assertFalse(overlay.isVisible())
+        overlay.deleteLater()
+        APP.processEvents()
+
+
+if __name__ == '__main__':
+    unittest.main()

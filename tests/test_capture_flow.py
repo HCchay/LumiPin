@@ -64,8 +64,8 @@ class CaptureFlowTests(unittest.TestCase):
         APP.processEvents()
         self.tmp.cleanup()
 
-    def overlay(self, auto_ocr=True, connect=False, auto_translate=False):
-        overlay = CaptureOverlay(self.image, QRect(0, 0, 640, 400), self.detector, self.config, auto_ocr=auto_ocr, auto_translate=auto_translate)
+    def overlay(self, auto_ocr=True, connect=False, auto_translate=False, auto_reference=False):
+        overlay = CaptureOverlay(self.image, QRect(0, 0, 640, 400), self.detector, self.config, auto_ocr=auto_ocr, auto_translate=auto_translate, auto_reference=auto_reference)
         overlay.setAttribute(Qt.WA_DontShowOnScreen)
         self.windows.append(overlay)
         if connect:
@@ -237,13 +237,33 @@ class CaptureFlowTests(unittest.TestCase):
         self.controller.active_overlay = None
         self.controller.pin_windows = []
         self.controller.detector = SimpleNamespace(snapshot_all_win_rect=Mock())
-        def create(image, geometry, detector, config, auto_ocr=False, auto_translate=False):
+        def create(image, geometry, detector, config, auto_ocr=False, auto_translate=False, auto_reference=False):
+            self.assertFalse(auto_reference)
             return self.overlay(auto_ocr=auto_ocr, auto_translate=auto_translate)
         with patch('main.get_virtual_desktop_rect', return_value=QRect(0, 0, 640, 400)), \
                 patch('main.grab_screen_rect', return_value=self.image), \
                 patch('main.CaptureOverlay', side_effect=create):
             self.controller._do_start_capture(restore_dock=False, auto_ocr=True)
         self.assertTrue(self.controller.active_overlay.auto_ocr)
+
+    def test_reference_capture_cancel_restores_board_without_destroying_overlay(self):
+        self.controller.active_overlay = None
+        self.controller.pin_windows = []
+        self.controller.reference_board = None
+        self.controller.detector = SimpleNamespace(snapshot_all_win_rect=Mock())
+        self.controller.show_reference_board = Mock()
+        def create(image, geometry, detector, config, **kwargs):
+            return self.overlay(**kwargs)
+        with patch('main.get_virtual_desktop_rect', return_value=QRect(0, 0, 640, 400)), \
+                patch('main.grab_screen_rect', return_value=self.image), \
+                patch('main.CaptureOverlay', side_effect=create):
+            self.controller._do_start_capture(restore_dock=False, auto_reference=True)
+        overlay = self.controller.active_overlay
+        self.assertTrue(overlay.isVisible())
+        QTest.keyClick(overlay, Qt.Key_Escape)
+        wait_until(lambda: self.controller.show_reference_board.called)
+        self.assertFalse(overlay.isVisible())
+        self.controller.show_reference_board.assert_called_once()
 
 
 if __name__ == '__main__':

@@ -42,6 +42,8 @@ CLI_COMMANDS = (
     "paste",
     "ocr",
     "capture-translate",
+    "reference-board",
+    "capture-reference",
     "video-gif",
     "spine-export",
     "spine-bake",
@@ -1640,6 +1642,7 @@ class LumiPinController:
 
         self.active_overlay: Optional[CaptureOverlay] = None
         self.pin_windows: List[PinWindow] = []
+        self.reference_board = None
         self._should_restore_dock: bool = False
 
         # 1. 创建悬浮工作台与纯矢量灵动通知胶囊（严格遵循配置 System.ShowFloatingDock，若已设为永久隐藏则不显示）
@@ -1849,6 +1852,10 @@ class LumiPinController:
             self.start_capture_with_delay(auto_ocr=True, delay_ms=120)
         elif low == "capture-translate":
             self.start_capture_with_delay(delay_ms=120, auto_translate=True)
+        elif low == "reference-board":
+            self.show_reference_board()
+        elif low == "capture-reference":
+            self.capture_to_reference()
         elif low == "restore":
             self.restore_last_history_pin()
         elif low == "toggle-dock":
@@ -1892,6 +1899,8 @@ class LumiPinController:
 
     def _rebuild_tray_menu(self) -> None:
         self.tray_menu.clear()
+        board_action = self.tray_menu.add_vector_action("参考画布", icon_name="paste_pin", icon_color="#8b6cf5")
+        board_action.triggered.connect(lambda checked=False: self.show_reference_board())
         actions_action = self.tray_menu.add_vector_action("快捷动作台", icon_name="keyboard", icon_color="#0071e3")
         actions_action.triggered.connect(lambda checked=False: self.actions.toggle())
         search_action = self.tray_menu.add_vector_action("搜索文件与图片", icon_name="magnifier", icon_color="#0071e3")
@@ -2019,14 +2028,14 @@ class LumiPinController:
         if self._should_restore_dock and bool(self.config.get("System.ShowFloatingDock", True)):
             self.dock.show()
 
-    def start_capture_with_delay(self, auto_ocr: bool = False, delay_ms: int = 25, auto_translate: bool = False) -> None:
+    def start_capture_with_delay(self, auto_ocr: bool = False, delay_ms: int = 25, auto_translate: bool = False, auto_reference: bool = False) -> None:
         """从悬浮工作台、菜单或 Quicker 点击时，立即隐藏工作台并在指定延迟后抓取干净的全虚拟桌面"""
         self.search.hide_for_capture()
         was_dock_visible = self.dock.isVisible() and bool(self.config.get("System.ShowFloatingDock", True))
         if self.dock.isVisible():
             self.dock.hide()
             QApplication.processEvents()
-        QTimer.singleShot(int(delay_ms), lambda: self._do_start_capture(restore_dock=was_dock_visible, auto_ocr=auto_ocr, auto_translate=auto_translate))
+        QTimer.singleShot(int(delay_ms), lambda: self._do_start_capture(restore_dock=was_dock_visible, auto_ocr=auto_ocr, auto_translate=auto_translate, auto_reference=auto_reference))
 
     def start_capture(self) -> None:
         self.search.hide_for_capture()
@@ -2036,7 +2045,7 @@ class LumiPinController:
             QApplication.processEvents()
         QTimer.singleShot(15, lambda: self._do_start_capture(restore_dock=was_dock_visible))
 
-    def _do_start_capture(self, restore_dock: bool = True, auto_ocr: bool = False, auto_translate: bool = False) -> None:
+    def _do_start_capture(self, restore_dock: bool = True, auto_ocr: bool = False, auto_translate: bool = False, auto_reference: bool = False) -> None:
         if self.active_overlay is not None and self.active_overlay.isVisible():
             return
 
@@ -2060,7 +2069,10 @@ class LumiPinController:
         )
 
         # 3. 启动覆盖全虚拟桌面的 CaptureOverlay（支持选区跨屏幕自由移动与拉伸）
-        self.active_overlay = CaptureOverlay(full_qimg, virtual_geo, self.detector, self.config, auto_ocr=auto_ocr, auto_translate=auto_translate)
+        self.active_overlay = CaptureOverlay(full_qimg, virtual_geo, self.detector, self.config, auto_ocr=auto_ocr, auto_translate=auto_translate, auto_reference=auto_reference)
+        if auto_reference:
+            # close() 只隐藏覆盖层；延后一轮恢复，先让成功截图完成加入。
+            self.active_overlay.captureClosed.connect(lambda: QTimer.singleShot(0, self._restore_reference_after_capture))
         self.active_overlay.captureCompleted.connect(self._on_capture_completed)
         self.active_overlay.destroyed.connect(self._restore_dock_if_needed)
         self.active_overlay.show()
@@ -2076,6 +2088,10 @@ class LumiPinController:
 
         # 记录到 _ScreenshotRecord 历史库
         history_path = self.config.save_history_record(qimg, (global_rect.x(), global_rect.y(), global_rect.width(), global_rect.height()))
+
+        if action == "reference":
+            self.add_to_reference(qimg)
+            return
 
         if action == "ocr":
             self._restore_dock_if_needed()
@@ -2150,10 +2166,42 @@ class LumiPinController:
         return pin
 
     def _register_pin(self, pin: PinWindow) -> None:
+        pin.reference_handler = self.add_to_reference
         pin.save_handler = lambda image, callback: self.search.save_image(image, "保存贴图", callback)
         pin.save_as_handler = lambda image, callback: self.search.save_image(image, "贴图另存为", callback)
         pin.closed.connect(self._on_pin_closed)
         self.pin_windows.append(pin)
+
+    def show_reference_board(self):
+        if self.reference_board is None:
+            from reference_board import ReferenceBoard
+            self.reference_board = ReferenceBoard(self.config.base_dir / 'Reference' / 'last-session.lumiref')
+            self.reference_board.captureRequested.connect(self.capture_to_reference)
+        self.reference_board.ensure_loaded()
+        self.reference_board.show()
+        self.reference_board.raise_()
+        self.reference_board.activateWindow()
+        return self.reference_board
+
+    def add_to_reference(self, image):
+        board = self.show_reference_board()
+        try:
+            board.add_image(image)
+        except Exception as exc:
+            board.status.setText(str(exc))
+
+    def capture_to_reference(self):
+        if self.active_overlay is not None and self.active_overlay.isVisible():
+            return
+        if self.reference_board is not None:
+            self.reference_board.hide()
+        self.start_capture_with_delay(delay_ms=120, auto_reference=True)
+
+    def _restore_reference_after_capture(self, *args):
+        if not getattr(self, '_quitting', False):
+            board = getattr(self, 'reference_board', None)
+            if board is None or not board.isVisible():
+                self.show_reference_board()
 
     def _on_pin_closed(self, pin_obj: PinWindow) -> None:
         if pin_obj in self.pin_windows:
@@ -2317,6 +2365,13 @@ class LumiPinController:
     def quit_app(self, *, restart: bool = False) -> None:
         if not self.actions.prepare_quit():
             return
+        board = getattr(self, 'reference_board', None)
+        if board is not None:
+            try:
+                board.save_session()
+            except Exception as exc:
+                self.hud_toast.show_toast("参考画布保存失败", str(exc), duration_ms=4500)
+                return
         restart_command = None
         if restart:
             try:
@@ -2325,6 +2380,7 @@ class LumiPinController:
                 self.hud_toast.show_toast("无法重新启动", str(exc), duration_ms=4500)
                 return
         self._restart_command = restart_command
+        self._quitting = True
         self.actions.close()
         self.search.close()
         if hasattr(self, "_theme_watch_timer") and self._theme_watch_timer.isActive():
@@ -2336,6 +2392,8 @@ class LumiPinController:
         self.shortcut_mgr.unregister_all()
         self.app.removeNativeEventFilter(self.shortcut_mgr)
         self.close_all_pins()
+        if board is not None:
+            board.hide()
         self.tray.hide()
         self.app.quit()
 

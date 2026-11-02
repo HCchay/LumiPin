@@ -36,6 +36,7 @@ ACTIONS = (
     Action("pin", "剪贴板贴图", "paste_pin", "pin", input="clipboard", keywords="tietu jiantieban"),
     Action("search", "搜索文件", "magnifier", "search", input="selection_optional_text", hint="选中文字时直接搜索", keywords="search sousuo"),
     Action("history", "截图历史", "history", "command", "history", keywords="jietu lishi"),
+    Action("reference.board", "参考画布", "paste_pin", "command", "reference-board", hint="整理参考图 · 自由缩放 · 保存恢复", keywords="cankao huabu PureRef"),
     Action("text.clean", "整理文本空行", "text", "transform", "clean", input="clipboard_text", hint="结果复制到剪贴板", keywords="zhengli wenben konghang"),
     Action("explorer.paths", "复制文件路径", "copy", "paths", "paths", "selection_files", "explorer", "当前选中文件"),
     Action("explorer.names", "复制文件名称", "copy", "paths", "names", "selection_files", "explorer", "当前选中文件"),

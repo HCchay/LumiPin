@@ -1295,7 +1295,7 @@ class PanelTests(unittest.TestCase):
         self.assertFalse(self.hub.panel.busy)
         self.assertFalse(self.hub.panel._retry_available)
 
-    def test_conversion_entries_use_current_explorer_snapshot_and_fit_first_page(self):
+    def test_conversion_entries_use_current_explorer_snapshot_with_pagination(self):
         self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
         video = Path(self.tmp.name)/'中文 视频.mp4'
         project = Path(self.tmp.name)/'角色.spine'
@@ -1311,7 +1311,8 @@ class PanelTests(unittest.TestCase):
         self.show()
         wait_until(lambda: not self.hub._visibility_task.busy)
         actions = self.hub.panel.wheel.items
-        self.assertLessEqual(len(actions), 16)
+        self.assertEqual(self.hub.panel.wheel.pages, (len(actions) + 15) // 16)
+        self.assertIn('reference.board', [a.id for a in actions])
         self.assertIn('explorer.video_gif', [a.id for a in actions])
         self.assertIn('explorer.spine_export', [a.id for a in actions])
         with patch('conversion_dialog.ConversionDialog', side_effect=create):

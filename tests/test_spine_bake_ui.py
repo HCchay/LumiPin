@@ -221,7 +221,7 @@ class BakeWheelTests(unittest.TestCase):
         self.assertFalse(f.hub.panel.busy)
         self.assertEqual(f.controller.config.get('Actions'),snapshot)
 
-    def test_selected_spine_shows_actions_and_populates_queue_on_first_page(self):
+    def test_selected_spine_shows_actions_and_populates_queue_across_pages(self):
         f=self.fixture
         source=Path(f.tmp.name)/'角色.SPINE'
         source.touch()
@@ -231,8 +231,8 @@ class BakeWheelTests(unittest.TestCase):
         items=f.hub.panel.wheel.items
         self.assertIn('explorer.spine_bake',[item.id for item in items])
         self.assertIn('explorer.spine_export',[item.id for item in items])
-        self.assertLessEqual(len(items),16)
-        self.assertEqual(f.hub.panel.wheel.pages,1)
+        self.assertEqual(f.hub.panel.wheel.pages, (len(items)+15)//16)
+        self.assertIn('reference.board', [item.id for item in items])
         f.hub.run('explorer.spine_bake')
         wait(lambda:'bake' in f.hub._conversion_dialogs)
         dialog=f.hub._conversion_dialogs['bake']

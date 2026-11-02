@@ -887,6 +887,10 @@ class PinWindow(QWidget):
                 return
 
         menu = MacVectorMenu(self)
+        reference_handler = getattr(self, 'reference_handler', None)
+        if reference_handler:
+            menu.add_vector_action("paste_pin", "加入参考画布", lambda: reference_handler(self.render_flattened_qimage()))
+            menu.addSeparator()
         if self.source_path:
             from search_core.interop import ShellInterop
             menu.add_vector_action("save", "定位来源文件", lambda: ShellInterop.open_folder_and_select_item(self.source_path))
