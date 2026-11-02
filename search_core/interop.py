@@ -1169,6 +1169,193 @@ class FileAppPluginHost:
 #   2) 当文件对话框还开着时，用户去点击或切换任意一个已打开的 Explorer 窗口，对话框也会在后台立即实时同步跳转到该 Explorer 窗口的目录！
 # ============================================================================
 
+EVENT_SYSTEM_FOREGROUND = 0x0003
+EVENT_OBJECT_SHOW = 0x8002
+EVENT_OBJECT_NAMECHANGE = 0x800C
+WINEVENT_OUTOFCONTEXT = 0x0000
+WINEVENT_SKIPOWNPROCESS = 0x0002
+_EXPLORER_CLASSES = ("CabinetWClass", "ExploreWClass")
+
+WINEVENTPROC = ctypes.WINFUNCTYPE(
+    None,
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.HWND,
+    wintypes.LONG,
+    wintypes.LONG,
+    wintypes.DWORD,
+    wintypes.DWORD,
+)
+
+
+def winevent_is_relevant(event: int, hwnd: int, id_object: int, id_child: int,
+                         class_of: Callable[[int], str],
+                         foreground: Callable[[], int]) -> bool:
+    """判断一条 WinEvent 是否需要唤醒对话框跟随线程（纯函数，便于单测）。
+
+    - 前台切换：一律唤醒（切到 Explorer / 对话框 / 其他软件都可能影响跟随目标）；
+    - 窗口显示：只关心顶层 #32770（文件 / 文件夹选择对话框）；
+    - 标题变化：只关心前台 Explorer 顶层窗口（切换目录或标签页时标题会跟着变）。
+    """
+    if event == EVENT_SYSTEM_FOREGROUND:
+        return True
+    if id_object != 0 or id_child != 0 or not hwnd:
+        return False
+    if event == EVENT_OBJECT_SHOW:
+        return class_of(hwnd) == "#32770"
+    if event == EVENT_OBJECT_NAMECHANGE:
+        return hwnd == foreground() and class_of(hwnd) in _EXPLORER_CLASSES
+    return False
+
+
+class _WinEventWaiter:
+    """在监控线程上订阅系统窗口事件，用「事件唤醒 + 低频兜底」替代固定间隔轮询。
+
+    必须在调用 wait() 的同一线程上 install()：WINEVENT_OUTOFCONTEXT 的回调会投递到
+    安装钩子的线程，只有在该线程抽取消息时才会执行。
+    """
+
+    QS_ALLINPUT = 0x04FF
+    PM_REMOVE = 0x0001
+    WAIT_OBJECT_0 = 0x0000
+
+    def __init__(self) -> None:
+        # 使用私有 DLL 对象，避免与模块级 user32 的 argtypes 互相影响（单测也会替换模块级 user32）。
+        self._u32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        u, k = self._u32, self._k32
+        u.SetWinEventHook.argtypes = [
+            wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE, WINEVENTPROC,
+            wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        ]
+        u.SetWinEventHook.restype = wintypes.HANDLE
+        u.UnhookWinEvent.argtypes = [wintypes.HANDLE]
+        u.UnhookWinEvent.restype = wintypes.BOOL
+        u.MsgWaitForMultipleObjects.argtypes = [
+            wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), wintypes.BOOL,
+            wintypes.DWORD, wintypes.DWORD,
+        ]
+        u.MsgWaitForMultipleObjects.restype = wintypes.DWORD
+        u.PeekMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT,
+            wintypes.UINT, wintypes.UINT,
+        ]
+        u.PeekMessageW.restype = wintypes.BOOL
+        u.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        k.CreateEventW.argtypes = [
+            wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR,
+        ]
+        k.CreateEventW.restype = wintypes.HANDLE
+        k.SetEvent.argtypes = [wintypes.HANDLE]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        self._hooks: List[int] = []
+        self._name_hook = 0
+        self._name_pid = 0
+        self._proc = WINEVENTPROC(self._on_event)  # 必须持有引用，防止被回收
+        self._dirty = False
+        # 自动复位事件：stop() 时用来立即唤醒等待中的线程
+        self._wake_event = k.CreateEventW(None, False, False, None)
+        self.wake_count = 0
+
+    def _class_of(self, hwnd: int) -> str:
+        buf = ctypes.create_unicode_buffer(64)
+        self._u32.GetClassNameW(wintypes.HWND(hwnd), buf, 64)
+        return buf.value
+
+    def _foreground(self) -> int:
+        return int(self._u32.GetForegroundWindow() or 0)
+
+    def _on_event(self, _hook, event, hwnd, id_object, id_child, _thread, _time) -> None:
+        try:
+            if winevent_is_relevant(
+                int(event), int(hwnd or 0), int(id_object), int(id_child),
+                self._class_of, self._foreground,
+            ):
+                self._dirty = True
+        except Exception:
+            # 回调里不能抛异常；出错时宁可多唤醒一次
+            self._dirty = True
+
+    def install(self) -> bool:
+        # 标题变化事件全系统非常频繁（浏览器、IDE、终端都在不停改文字），
+        # 不全局订阅，只在前台是 Explorer 时按该进程订阅（见 track_explorer）。
+        for event in (EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_SHOW):
+            handle = self._hook(event, 0)
+            if not handle:
+                self.uninstall()
+                return False
+            self._hooks.append(handle)
+        return True
+
+    def _hook(self, event: int, process_id: int) -> int:
+        flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+        return int(self._u32.SetWinEventHook(
+            event, event, None, self._proc, process_id, 0, flags
+        ) or 0)
+
+    def track_explorer(self, process_id: int) -> None:
+        """前台 Explorer 所在进程变化时，改订阅该进程的标题变化事件；0 表示取消。"""
+        if process_id == self._name_pid:
+            return
+        if self._name_hook:
+            try:
+                self._u32.UnhookWinEvent(wintypes.HANDLE(self._name_hook))
+            except Exception:
+                pass
+            self._name_hook = 0
+        self._name_pid = process_id
+        if process_id:
+            self._name_hook = self._hook(EVENT_OBJECT_NAMECHANGE, process_id)
+
+    def uninstall(self) -> None:
+        self.track_explorer(0)
+        for handle in self._hooks:
+            try:
+                self._u32.UnhookWinEvent(wintypes.HANDLE(handle))
+            except Exception:
+                pass
+        self._hooks.clear()
+
+    def wake(self) -> None:
+        if self._wake_event:
+            self._k32.SetEvent(self._wake_event)
+
+    def close(self) -> None:
+        self.uninstall()
+        if self._wake_event:
+            self._k32.CloseHandle(self._wake_event)
+            self._wake_event = None
+
+    def _pump(self) -> None:
+        msg = wintypes.MSG()
+        while self._u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, self.PM_REMOVE):
+            self._u32.TranslateMessage(ctypes.byref(msg))
+            self._u32.DispatchMessageW(ctypes.byref(msg))
+
+    def wait(self, timeout_s: float) -> bool:
+        """等待到相关事件发生或超时；返回 True 表示被事件唤醒。"""
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        handles = (wintypes.HANDLE * 1)(self._wake_event)
+        while True:
+            self._pump()
+            if self._dirty:
+                self._dirty = False
+                self.wake_count += 1
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            result = self._u32.MsgWaitForMultipleObjects(
+                1, handles, False, max(1, int(remaining * 1000)), self.QS_ALLINPUT
+            )
+            if result == self.WAIT_OBJECT_0:
+                return True  # stop() 主动唤醒
+
+
 class FileDialogAutoSwitchMonitor:
     """
     后台全自动静默目录跟随监听器：
@@ -1202,6 +1389,9 @@ class FileDialogAutoSwitchMonitor:
         self._requested_dialog_folders: Dict[int, str] = {}
         self._active_dialog_hwnd: int = 0
         self._last_fg_was_explorer: bool = False
+        # 系统事件等待器；在监控线程上创建，None 表示固定间隔轮询
+        self._waiter: Optional[_WinEventWaiter] = None
+        self._burst_until: float = 0.0
 
     def start(self) -> None:
         if self._running:
@@ -1214,6 +1404,54 @@ class FileDialogAutoSwitchMonitor:
 
     def stop(self) -> None:
         self._running = False
+        waiter = self._waiter
+        if waiter is not None:
+            waiter.wake()
+
+    # 有对话框打开时保持 150 ms 连续跟随；空闲时靠系统事件唤醒，2 秒兜底一次。
+    ACTIVE_INTERVAL_S = 0.15
+    IDLE_INTERVAL_S = 2.0
+    # 事件唤醒后再高频跟随一小段时间：对话框刚显示时子控件可能还没建好，
+    # 第一轮可能识别不到，短时间内多看几轮更稳妥。
+    EVENT_BURST_S = 1.2
+
+    def _setup_waiter(self) -> None:
+        """在监控线程上安装 WinEvent 钩子；设置 LUMIPIN_POLLING=1 或安装失败时回到固定轮询。"""
+        self._waiter = None
+        if os.environ.get("LUMIPIN_POLLING", "").strip() == "1":
+            logging.info("对话框跟随：LUMIPIN_POLLING=1，使用固定 150 ms 轮询")
+            return
+        try:
+            waiter = _WinEventWaiter()
+            if waiter.install():
+                self._waiter = waiter
+                return
+            waiter.close()
+            logging.warning("对话框跟随：SetWinEventHook 安装失败，回到固定轮询")
+        except Exception:
+            logging.exception("对话框跟随：事件订阅初始化失败，回到固定轮询")
+
+    def _track_foreground_explorer(self, fg_hwnd: int, fg_cls: str) -> None:
+        """前台是 Explorer 时订阅其进程的标题变化（切换目录 / 标签页），否则取消订阅。"""
+        waiter = self._waiter
+        if waiter is None:
+            return
+        process_id = 0
+        if fg_hwnd and fg_cls in _EXPLORER_CLASSES:
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(wintypes.HWND(fg_hwnd), ctypes.byref(pid))
+            process_id = int(pid.value)
+        waiter.track_explorer(process_id)
+
+    def _wait(self, active: bool) -> None:
+        waiter = self._waiter
+        if waiter is None:
+            time.sleep(self.ACTIVE_INTERVAL_S)
+            return
+        if not active and time.monotonic() < self._burst_until:
+            active = True
+        if waiter.wait(self.ACTIVE_INTERVAL_S if active else self.IDLE_INTERVAL_S):
+            self._burst_until = time.monotonic() + self.EVENT_BURST_S
 
     def _try_switch_dialog(self, dlg_hwnd: int, target_folder: str) -> None:
         """失败保持待跟随状态；只在地址匹配后记录成功，重试有间隔。"""
@@ -1246,13 +1484,17 @@ class FileDialogAutoSwitchMonitor:
     def _poll_loop(self) -> None:
         ShellInterop.attach_to_default_desktop()
         ole32.CoInitialize(None)
+        # 钩子须在切换到 Default 桌面之后、在本线程上安装
+        self._setup_waiter()
+        active = False
         while self._running:
             if not self.auto_switch_on_open and not self.on_dialog_detected:
-                time.sleep(0.30)
+                self._wait(False)
                 continue
             try:
                 fg_hwnd = int(user32.GetForegroundWindow() or 0)
                 fg_cls = FileAppPluginHost.get_window_class(fg_hwnd) if fg_hwnd else ""
+                self._track_foreground_explorer(fg_hwnd, fg_cls)
 
                 # 1. 若用户当前点击/激活了 Explorer 窗口，立即以该窗口为最高优先级刷新活跃文件夹
                 if fg_cls in ("CabinetWClass", "ExploreWClass"):
@@ -1288,6 +1530,8 @@ class FileDialogAutoSwitchMonitor:
                     if process_id.value != self.ignore_process_id:
                         external_dialogs.append(dialog)
                 open_dialogs = external_dialogs
+                # 有外部文件对话框时保持高频跟随，等待其就绪、重试与连续切换目录
+                active = bool(open_dialogs)
 
                 if open_dialogs:
                     dlg_hwnd = open_dialogs[0]
@@ -1384,7 +1628,11 @@ class FileDialogAutoSwitchMonitor:
             except Exception:
                 pass
 
-            time.sleep(0.15)
+            self._wait(active)
+
+        waiter, self._waiter = self._waiter, None
+        if waiter is not None:
+            waiter.close()
 
 
 # ============================================================================

@@ -1,5 +1,6 @@
 """覆盖目录导航的消息边界、明确按钮选择和连续切换；不操作用户窗口。"""
 import ctypes
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -155,6 +156,8 @@ class FollowStateTests(unittest.TestCase):
         self.user=Mock()
         self.user.IsWindow.return_value=True
         self.addCleanup(patch.stopall)
+        # 这些用例用 time.sleep(0.15) 驱动轮询节拍，走固定轮询回退路径（第 2B 步事件等待另有单测）
+        patch.dict(os.environ,{'LUMIPIN_POLLING':'1'}).start()
         patch.object(i,'user32',self.user).start()
         patch.object(i.time,'sleep').start()
         self.clock=[10.0]
