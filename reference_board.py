@@ -5,10 +5,10 @@ from pathlib import Path
 import shutil
 import uuid
 
-from PyQt5.QtCore import QBuffer, QIODevice, QPoint, QPointF, QRectF, Qt, pyqtSignal
+from PyQt5.QtCore import QBuffer, QEvent, QIODevice, QPoint, QPointF, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import (
-    QApplication, QFileDialog, QGraphicsItem, QGraphicsObject, QGraphicsScene, QGraphicsView,
+    QApplication, QDialog, QFileDialog, QGraphicsItem, QGraphicsObject, QGraphicsScene, QGraphicsView,
     QHBoxLayout, QInputDialog, QLabel, QMessageBox, QShortcut, QSizeGrip, QUndoCommand, QUndoStack, QVBoxLayout,
 )
 from pro_features import ProHudDialog, RecorderVectorButton
@@ -367,6 +367,10 @@ class ReferenceBoard(ProHudDialog):
 
     def __init__(self, session_path, parent=None):
         super().__init__(parent)
+        # 参考画布是独立工作窗口，提供任务栏入口；不改变识字等其他 HUD 子弹窗。
+        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint |
+                            Qt.WindowSystemMenuHint | Qt.WindowMinimizeButtonHint)
+        self._restore_without_animation = False
         self.setWindowTitle('LumiPin · 参考画布')
         self.setMinimumSize(S(700), S(440))
         self.resize(S(1100), S(720))
@@ -392,6 +396,12 @@ class ReferenceBoard(ProHudDialog):
         self.group_button = RecorderVectorButton('打组', self, icon_name='table')
         self.group_button.setToolTip('多选图片后打组（Ctrl+G） · 右键可重命名或解散组')
         self.group_button.clicked.connect(self.create_group)
+        self.minimize_button = RecorderVectorButton('−', self, radius=7.0)
+        self.minimize_button.setFixedSize(S(28),S(28))
+        self.minimize_button.setAutoDefault(False)
+        self.minimize_button.setToolTip('最小化到任务栏')
+        self.minimize_button.setAccessibleName('最小化')
+        self.minimize_button.clicked.connect(self.minimize_to_taskbar)
         self.export_task = LatestTask(self, 'LumiReferenceExport')
         self.export_task.busyChanged.connect(lambda busy: self.export_button.setEnabled(not busy))
         self.export_task.succeeded.connect(self._export_ready)
@@ -400,7 +410,7 @@ class ReferenceBoard(ProHudDialog):
         root = QVBoxLayout(self)
         pad = self._shadow_pad
         root.setContentsMargins(pad+S(16), pad+S(12), pad+S(16), pad+S(12))
-        root.addLayout(self.build_hud_header('paste_pin', '#8b6cf5', '参考画布', right_widgets=[self.group_button, self.export_button, self.top_button]))
+        root.addLayout(self.build_hud_header('paste_pin', '#8b6cf5', '参考画布', right_widgets=[self.group_button, self.export_button, self.top_button, self.minimize_button]))
         toolbar = QHBoxLayout()
         for text, icon, callback in (
             ('添加图片', 'paste_pin', self.choose_images), ('粘贴', 'paste_pin', self.paste),
@@ -452,7 +462,28 @@ class ReferenceBoard(ProHudDialog):
 
     def showEvent(self, event):
         self.ensure_loaded()
+        if self.isMinimized() or self._restore_without_animation:
+            # 从任务栏恢复不重放位移动画，保留原窗口位置和画布视角。
+            if not self.isMinimized():
+                self._restore_without_animation = False
+                self.setWindowOpacity(1.0)
+            QDialog.showEvent(self,event)
+            return
         super().showEvent(event)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.WindowStateChange and self.isMinimized():
+            self._restore_without_animation = True
+        super().changeEvent(event)
+
+    def minimize_to_taskbar(self):
+        animation = getattr(self,'_lumipin_enter_anim',None)
+        if animation is not None and animation.state() == animation.Running:
+            animation.stop()
+            self.move(getattr(self,'_lumipin_target_pos',self.pos()))
+        self.setWindowOpacity(1.0)
+        self._restore_without_animation = True
+        self.showMinimized()
 
     def item_states(self):
         return [item.state() for item in sorted(self.scene.items(), key=lambda i: i.uid)]

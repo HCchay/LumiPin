@@ -2178,7 +2178,10 @@ class LumiPinController:
             self.reference_board = ReferenceBoard(self.config.base_dir / 'Reference' / 'last-session.lumiref')
             self.reference_board.captureRequested.connect(self.capture_to_reference)
         self.reference_board.ensure_loaded()
-        self.reference_board.show()
+        if self.reference_board.isMinimized():
+            self.reference_board.showNormal()
+        else:
+            self.reference_board.show()
         self.reference_board.raise_()
         self.reference_board.activateWindow()
         return self.reference_board

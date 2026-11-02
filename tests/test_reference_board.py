@@ -155,6 +155,48 @@ class ReferenceBoardTests(unittest.TestCase):
         image.fill(QColor(color))
         return image
 
+    def test_minimize_restore_cycles_preserve_canvas_with_and_without_topmost(self):
+        self.board.add_image(self.image(),point=QPointF(23,45))
+        original=self.board.item_states()
+        index=self.board.stack.index()
+        for topmost in (True,False):
+            self.board.top_button.setChecked(topmost)
+            self.board.toggle_top(topmost)
+            QTest.qWait(220)
+            geometry=self.board.geometry()
+            view=self.board.document()['view']
+            for _ in range(3):
+                with patch.object(self.board.export_task,'cancel') as cancel:
+                    QTest.mouseClick(self.board.minimize_button,Qt.LeftButton)
+                    APP.processEvents()
+                    self.assertTrue(self.board.isMinimized())
+                    self.assertTrue(self.board.assets)
+                    self.board.showNormal()
+                    APP.processEvents()
+                    cancel.assert_not_called()
+                self.assertFalse(self.board.isMinimized())
+                self.assertEqual(self.board.geometry(),geometry)
+                self.assertEqual(self.board.item_states(),original)
+                self.assertEqual(self.board.stack.index(),index)
+                self.assertEqual(self.board.document()['view'],view)
+                self.assertEqual(bool(self.board.windowFlags() & Qt.WindowStaysOnTopHint),topmost)
+
+    def test_controller_entry_restores_minimized_board(self):
+        self.board.add_image(self.image())
+        controller=main.LumiPinController.__new__(main.LumiPinController)
+        controller.reference_board=self.board
+        self.board.minimize_to_taskbar()
+        self.assertTrue(self.board.isMinimized())
+        self.assertIs(controller.show_reference_board(),self.board)
+        self.assertFalse(self.board.isMinimized())
+        self.assertTrue(self.board.isVisible())
+        self.assertEqual(len(self.board.scene.items()),1)
+
+    def test_canvas_is_standalone_window_with_native_minimize_hint(self):
+        self.assertEqual(self.board.windowFlags() & Qt.WindowType_Mask,Qt.Window)
+        self.assertTrue(self.board.windowFlags() & Qt.WindowMinimizeButtonHint)
+        self.assertIsNone(self.board.parentWidget())
+
     def test_add_arrange_multiselect_delete_and_undo(self):
         for i in range(3):
             self.board.add_image(self.image(), point=QPointF(i*10, i*20))
