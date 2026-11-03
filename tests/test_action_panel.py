@@ -808,8 +808,11 @@ class PanelTests(unittest.TestCase):
             for ms in range(0, wheel.OPEN_MS+1, 20):
                 wheel.open_animation.setCurrentTime(ms)
                 rendered = panel.grab().toImage()
-                center = wheel.mapTo(panel, wheel.geometry_values()[0].toPoint())
-                alphas.append(rendered.pixelColor(center).alpha())
+                # 取中心圆内、标题文字上方的一点：正中心落在“快捷轮盘”字形边缘，
+                # 字形抗锯齿会随尺寸回弹变化，不能代表淡入透明度是否单调。
+                origin, _, inner = wheel.geometry_values()
+                probe = wheel.mapTo(panel, (origin + QPointF(0, -(inner-ui_theme.S(5))*.85)).toPoint())
+                alphas.append(rendered.pixelColor(probe).alpha())
                 self.assertEqual(rendered.pixelColor(1, 1).alpha(), 0)
             self.assertLess(alphas[0], 100)
             center_alpha = 205 if ui_theme.is_dark_mode() else 180
