@@ -495,7 +495,9 @@ class ReferenceBoard(ProHudDialog):
     def showEvent(self, event):
         self._pending_close = None
         self.ensure_loaded()
-        if self.isMinimized() or self._restore_without_animation:
+        # 系统发出的显示事件（从任务栏恢复、重新露出）可能连续到达多次，
+        # 只有程序主动 show() 才播放入场动画，否则每次恢复都会把窗口下移一段。
+        if event.spontaneous() or self.isMinimized() or self._restore_without_animation:
             # 从任务栏恢复不重放位移动画，保留原窗口位置和画布视角。
             if not self.isMinimized():
                 self._restore_without_animation = False
@@ -509,12 +511,16 @@ class ReferenceBoard(ProHudDialog):
             self._restore_without_animation = True
         super().changeEvent(event)
 
-    def minimize_to_taskbar(self):
+    def _finish_entrance_motion(self):
+        """结束进行中的入场动画并停在目标位置，避免记录或恢复到动画中途的位置。"""
         animation = getattr(self,'_lumipin_enter_anim',None)
         if animation is not None and animation.state() == animation.Running:
             animation.stop()
             self.move(getattr(self,'_lumipin_target_pos',self.pos()))
         self.setWindowOpacity(1.0)
+
+    def minimize_to_taskbar(self):
+        self._finish_entrance_motion()
         self._restore_without_animation = True
         self.showMinimized()
 
@@ -892,8 +898,12 @@ class ReferenceBoard(ProHudDialog):
         self.update_status()
 
     def toggle_top(self, checked):
+        self._finish_entrance_motion()
         geometry = self.geometry()
-        self.setWindowFlag(Qt.WindowStaysOnTopHint, checked)
+        if bool(self.windowFlags() & Qt.WindowStaysOnTopHint) != bool(checked):
+            # 切换置顶会重建原生窗口并重新显示；这次显示只是恢复原位，不重放入场动画。
+            self._restore_without_animation = True
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, checked)
         self.show()
         self.setGeometry(geometry)
 
