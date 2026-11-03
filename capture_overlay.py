@@ -31,7 +31,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from actions_bar import ActionsBar, ColorPalette
+from actions_bar import ActionsBar, ColorPalette, prewarm_ocr_worker
 from annotation_canvas import AnnotationItem, AnnotationRenderer, apply_shift_constraint
 from config_manager import ConfigManager
 from window_layout import set_dialog_anchor
@@ -613,6 +613,9 @@ class CaptureOverlay(QWidget):
         # 每次截图单独持有用途，取消或并发唤出不会污染下一次普通截图。
         self.auto_ocr = bool(auto_ocr)
         self.auto_action = "reference" if auto_reference else ("translate" if auto_translate else ("ocr" if auto_ocr else ""))
+        if self.auto_action in ("ocr", "translate"):
+            # 识字/翻译截图：用户框选期间在后台预热 OCR 工作进程，松手后少等模型加载。
+            prewarm_ocr_worker()
         self._ocr_submitted = False
         self.dpr = full_screen_qimg.devicePixelRatio() or 1.0
 

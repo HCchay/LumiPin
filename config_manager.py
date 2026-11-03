@@ -127,6 +127,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "ApiKey": "",
         "Model": "deepseek-chat",
     },
+    "OCR": {
+        # 识字工作进程空闲多久后回收（秒，有效范围 30～3600）：连续识字时保持热进程，空闲后释放内存。
+        "IdleSeconds": 300,
+    },
 }
 
 

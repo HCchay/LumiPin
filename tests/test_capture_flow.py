@@ -17,8 +17,11 @@ from capture_overlay import CaptureOverlay
 from config_manager import ConfigManager
 from pin_window import OcrResultDialog
 from pro_features import TranslateDialog
+import actions_bar
 
 APP = QApplication.instance() or QApplication([])
+# setUp 会把预热入口换成桩；先保存真实函数，供专门的测试调用。
+REAL_PREWARM_OCR_WORKER = actions_bar.prewarm_ocr_worker
 
 
 def wait_until(predicate):
@@ -38,6 +41,9 @@ class CaptureFlowTests(unittest.TestCase):
         self.dialogs = []
         self.detector = SimpleNamespace(get_region_at=lambda *a, **k: (QRect(20, 20, 200, 100), '测试窗口'))
         self.enterContext(patch('capture_overlay.set_window_virtual_geometry'))
+        # 预热会真的拉起 OCR 工作进程，测试中统一替换为桩。
+        self.prewarm = self.enterContext(patch('capture_overlay.prewarm_ocr_worker'))
+        self.button_prewarm = self.enterContext(patch('actions_bar.prewarm_ocr_worker'))
         self.controller = main.LumiPinController.__new__(main.LumiPinController)
         self.controller.config = self.config
         self.controller.dock = QWidget()
@@ -77,6 +83,51 @@ class CaptureFlowTests(unittest.TestCase):
         QTest.mousePress(overlay, Qt.LeftButton, pos=start)
         QTest.mouseMove(overlay, end)
         QTest.mouseRelease(overlay, Qt.LeftButton, pos=end)
+
+    def test_ocr_and_translate_captures_prewarm_worker_but_other_captures_do_not(self):
+        self.overlay(auto_ocr=True)
+        self.overlay(auto_ocr=False, auto_translate=True)
+        self.assertEqual(self.prewarm.call_count, 2)
+        self.overlay(auto_ocr=False)
+        self.overlay(auto_ocr=False, auto_reference=True)
+        self.assertEqual(self.prewarm.call_count, 2)
+
+    def test_only_ocr_and_translate_buttons_prewarm_on_hover(self):
+        from actions_bar import ToolButton
+        overlay = self.overlay(auto_ocr=False)
+        buttons = {b.icon_name: b for b in overlay.actions_bar.findChildren(ToolButton)}
+        for name in ('long_shot', 'record', 'undo'):
+            buttons[name].hovered.emit()
+        self.button_prewarm.assert_not_called()
+        buttons['ocr'].hovered.emit()
+        buttons['translate'].hovered.emit()
+        self.assertEqual(self.button_prewarm.call_count, 2)
+
+    def test_tool_button_hover_signal_and_prewarm_never_raises(self):
+        from PyQt5.QtCore import QEvent
+        import actions_bar
+        button = actions_bar.ToolButton('ocr', '识字')
+        seen = []
+        button.hovered.connect(lambda: seen.append(True))
+        button.enterEvent(QEvent(QEvent.Enter))
+        self.assertEqual(seen, [True])
+        button.deleteLater()
+        # 模块里的入口已被 setUp 换成桩，这里用导入时保存的真实函数，只替换底层 ocr_worker.prewarm。
+        with patch('ocr_worker.prewarm', return_value=True) as prewarm:
+            self.assertTrue(REAL_PREWARM_OCR_WORKER())
+        prewarm.assert_called_once_with()
+        with patch('ocr_worker.prewarm', side_effect=RuntimeError('boom')), \
+                self.assertLogs('actions_bar', level='WARNING'):
+            self.assertFalse(REAL_PREWARM_OCR_WORKER())
+
+    def test_controller_syncs_ocr_idle_seconds_and_tolerates_failure(self):
+        self.assertEqual(self.config.get('OCR.IdleSeconds'), 300)
+        with patch('ocr_worker.configure') as configure:
+            self.controller._configure_ocr_worker()
+        configure.assert_called_once_with(self.config)
+        with patch('ocr_worker.configure', side_effect=RuntimeError('boom')), \
+                self.assertLogs('main', level='WARNING'):
+            self.controller._configure_ocr_worker()
 
     def test_release_opens_result_and_starts_ocr_without_toolbar_or_confirmation(self):
         gate = threading.Event()

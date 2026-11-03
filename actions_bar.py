@@ -4,6 +4,7 @@ LumiPin 悬浮动作栏、二级调色板与矢量图标。
 提供标注工具切换、参数调整和图标渲染。
 """
 
+import logging
 import math
 from typing import Dict, List, Optional
 from PyQt5.QtCore import QPoint, QPointF, QRectF, Qt, pyqtSignal
@@ -52,6 +53,20 @@ from ui_theme import (
     make_font,
     paint_hud_card,
 )
+
+
+def prewarm_ocr_worker() -> bool:
+    """用户即将识字或翻译时调用：在后台提前拉起 OCR 工作进程并加载模型。
+
+    实际工作由 ocr_worker.prewarm() 在后台线程完成（自带 10 秒去抖，已热、正忙或正在退出时直接跳过），
+    这里不会阻塞界面；任何异常只记日志，不影响之后正常识字。
+    """
+    try:
+        import ocr_worker
+        return bool(ocr_worker.prewarm())
+    except Exception:
+        logging.getLogger(__name__).warning("OCR 预热未能安排", exc_info=True)
+        return False
 
 
 def paint_vector_icon(p: QPainter, icon_name: str, color_hex: str = ICON_COLOR, rect: Optional[QRectF] = None) -> None:
@@ -515,6 +530,9 @@ class ToolButton(QToolButton):
     遵循嵌套圆角契约 (外容器 R=S(12), Padding=S(5), 内部按钮 R=S(7)) 与微交互动效。
     """
 
+    # 鼠标移入时发出；识字/翻译按钮据此提前在后台预热 OCR 工作进程。
+    hovered = pyqtSignal()
+
     def __init__(
         self,
         icon_name: str,
@@ -555,6 +573,7 @@ class ToolButton(QToolButton):
         self._hovered = True
         self.update()
         super().enterEvent(event)
+        self.hovered.emit()
 
     def leaveEvent(self, event) -> None:
         self._hovered = False
@@ -1476,6 +1495,9 @@ class ActionsBar(QWidget):
             for act_name, tip in promoted_actions:
                 btn = ToolButton(act_name, tip, checkable=False, parent=self)
                 btn.clicked.connect(lambda checked=False, a=act_name: self.actionTriggered.emit(a))
+                if act_name in ("ocr", "translate"):
+                    # 鼠标移到识字/翻译按钮上就开始后台预热，点下去时少等模型加载；调用时再取模块函数，便于测试替换。
+                    btn.hovered.connect(lambda: prewarm_ocr_worker())
                 layout.addWidget(btn)
 
             # 更多高级能力与低频标注收纳菜单（100% 纯矢量 MacVectorMenu）

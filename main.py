@@ -1634,6 +1634,7 @@ class LumiPinController:
         self._action_initial_source = WindowsInput().snapshot()
         self.config = ConfigManager()
         set_theme_mode(self.config.get("System.ThemeMode", "system"))
+        self._configure_ocr_worker()
         self._last_effective_dark: bool = is_dark_mode()
 
         self.detector = UiRegionDetector()
@@ -2277,6 +2278,15 @@ class LumiPinController:
         for pin in list(self.pin_windows):
             pin.close_pin()
 
+    def _configure_ocr_worker(self) -> None:
+        """把 OCR.IdleSeconds（识字进程空闲多久后回收）同步给 OCR 工作进程；失败只记日志，不影响主程序。"""
+        try:
+            import ocr_worker
+            ocr_worker.configure(self.config)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning("同步 OCR 空闲回收时间失败", exc_info=True)
+
     def _on_settings_saved(self) -> None:
         set_theme_mode(self.config.get("System.ThemeMode", "system"))
         self._last_effective_dark = is_dark_mode()
@@ -2293,6 +2303,7 @@ class LumiPinController:
         self._rebuild_tray_menu()
         self.search.apply_settings()
         self.actions.apply_settings()
+        self._configure_ocr_worker()
 
     def open_settings(self, search_page=False, action_page=False) -> None:
         dlg = ConfigurationWindow(
