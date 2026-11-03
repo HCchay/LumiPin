@@ -112,10 +112,10 @@ class ReferenceBoardTests(unittest.TestCase):
         self.board.add_image(self.image())
         started=threading.Event()
         heartbeats=[]
-        def slow(path,layers,assets,cancel):
+        def slow(path,layers,assets,cancel,**kwargs):
             started.set()
             cancel.wait(4)
-            return export_png(path,layers,assets,cancel)
+            return export_png(path,layers,assets,cancel,**kwargs)
         timer=QTimer(self.board)
         timer.timeout.connect(lambda:heartbeats.append(1))
         timer.start(10)

@@ -958,12 +958,17 @@ class ReferenceBoard(ProHudDialog):
             self.status.setText('没有可导出的图片')
             return False
         layers = []
+        grouped = {}
         for item in items:
             rect = item.mapRectToScene(item.body)
             layers.append((item.asset,rect.x(),rect.y(),rect.width(),rect.height()))
+            if item.group_id:
+                name,bounds = grouped.get(item.group_id,(item.group_name,QRectF()))
+                grouped[item.group_id] = (name,bounds.united(rect))
+        groups = tuple((name,r.x(),r.y(),r.width(),r.height()) for name,r in grouped.values())
         assets = {item.asset:self.assets[item.asset] for item in items}
         self.status.setText('正在导出 PNG…')
-        self.export_task.start(lambda cancel: export_png(path,layers,assets,cancel))
+        self.export_task.start(lambda cancel: export_png(path,layers,assets,cancel,groups=groups))
         return True
 
     def _export_ready(self, result):

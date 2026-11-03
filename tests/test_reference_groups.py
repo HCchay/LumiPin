@@ -197,7 +197,7 @@ class GroupTests(unittest.TestCase):
         self.board.stack.undo()
         self.assertEqual(self.board.item_states(),before)
 
-    def test_export_selected_group_contains_both_images_not_frame(self):
+    def test_export_selected_group_contains_name_frame_and_original_images(self):
         a,b=self.pair()
         self.board.scene.clearSelection()
         b.setSelected(True)
@@ -207,10 +207,61 @@ class GroupTests(unittest.TestCase):
         while self.board.export_task.busy and time.monotonic()<deadline:
             QTest.qWait(10)
         output=QImage(str(path))
-        self.assertEqual((output.width(),output.height()),(345,100))
-        self.assertEqual(output.pixelColor(0,0),QColor('red'))
-        self.assertEqual(output.pixelColor(195,20),QColor('blue'))
-        self.assertEqual(output.pixelColor(170,50).alpha(),0)
+        self.assertEqual(output.width(),369)  # 图片两侧各保留 12 场景单位的组内留白。
+        title_height=output.height()-112
+        self.assertGreater(title_height,16)
+        self.assertTrue(any(output.pixelColor(x,y).alpha()
+                            for y in range(title_height) for x in range(output.width())))
+        self.assertEqual(output.pixelColor(12,title_height),QColor('red'))
+        self.assertEqual(output.pixelColor(207,title_height+20),QColor('blue'))
+        self.assertGreater(output.pixelColor(182,title_height+50).alpha(),0)
+        self.assertLess(output.pixelColor(182,title_height+50).alpha(),40)
+        self.assertGreater(output.pixelColor(0,title_height+50).alpha(),40)
+        self.assertEqual(output.pixelColor(0,0).alpha(),0)  # 圆角外仍透明。
+
+    def test_export_long_group_name_keeps_last_character_and_ignores_unselected_images(self):
+        a,b=self.pair()
+        self.board.add_image(self.image('green'),point=QPointF(10000,10000))
+        self.board.scene.clearSelection()
+        a.setSelected(True)
+        for item in (a,b):
+            item.moveBy(-600,-300)
+        outputs=[]
+        for suffix in ('A','B'):
+            self.assertTrue(self.board.rename_selected_group('中文参考图标题测试'*8+suffix))
+            before=self.board.item_states()
+            path=self.base/f'长组名{suffix}.png'
+            self.board.export_to(path,selected_only=True)
+            deadline=time.monotonic()+5
+            while self.board.export_task.busy and time.monotonic()<deadline:
+                QTest.qWait(10)
+            self.assertFalse(self.board.export_task.busy)
+            outputs.append(QImage(str(path)))
+            self.assertEqual(self.board.item_states(),before)
+        first,second=outputs
+        self.assertEqual(first.width(),369)
+        self.assertEqual(first.size(),second.size())
+        title_height=first.height()-112
+        self.assertGreater(title_height,40)  # 长组名应换行，不能只输出省略号。
+        self.assertNotEqual(first.copy(0,0,369,title_height),second.copy(0,0,369,title_height))
+        self.assertEqual(first.copy(12,title_height,345,100),second.copy(12,title_height,345,100))
+        self.assertEqual(first.pixelColor(12,title_height),QColor('red'))
+
+    def test_export_group_title_does_not_paint_over_another_image(self):
+        a,b=self.pair()
+        self.board.rename_selected_group('中文参考图标题测试'*8)
+        # 另一张图片紧邻组上方，长标题需留出空间，不能覆盖其原像素。
+        top=self.board.add_image(self.image('green'),point=QPointF(a.x(),a.y()-110))
+        path=self.base/'标题避让.png'
+        self.board.export_to(path)
+        deadline=time.monotonic()+5
+        while self.board.export_task.busy and time.monotonic()<deadline:
+            QTest.qWait(10)
+        output=QImage(str(path))
+        image_top=output.height()-222
+        self.assertGreater(image_top,0)
+        self.assertTrue(all(output.pixelColor(x,y)==QColor('green')
+                            for y in range(image_top,image_top+100) for x in range(12,172)))
 
     def test_group_creation_compacts_scattered_members_only_in_one_undo(self):
         outside=self.board.add_image(self.image(),point=QPointF(3000,3000))

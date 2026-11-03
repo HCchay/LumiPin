@@ -1,8 +1,8 @@
 """参考画布 PNG 导出：原图合成、透明背景、有界分辨率、原子写入。"""
 import math
 
-from PyQt5.QtCore import QBuffer, QIODevice, QRectF, QSaveFile, QSize, Qt
-from PyQt5.QtGui import QImage, QImageReader, QPainter
+from PyQt5.QtCore import QBuffer, QIODevice, QPointF, QRectF, QSaveFile, QSize, Qt
+from PyQt5.QtGui import QColor, QFont, QImage, QImageReader, QPainter, QPen, QTextLayout, QTextOption
 from task_control import check_cancelled
 
 MAX_PIXELS = 40_000_000
@@ -17,18 +17,21 @@ def _reader(data):
     return buffer, QImageReader(buffer)
 
 
-def export_png(path, layers, assets, cancel=None):
-    """layers 为按底到顶排序的 (图片标识, x, y, width, height)，不依赖 UI 对象。"""
+def export_png(path, layers, assets, cancel=None, *, groups=()):
+    """layers 为图片标识及矩形；groups 为组名及成员矩形，两者均是导出时的快照。"""
     if not layers:
         raise ValueError('画布里还没有可导出的图片')
     bounds = QRectF()
     density = 0.0
     metadata = {}
+    occupied = []
     for key, x, y, w, h in layers:
         check_cancelled(cancel)
         if not all(math.isfinite(v) for v in (x,y,w,h)) or min(w,h) <= 0:
             raise ValueError('图片位置或尺寸无效')
-        bounds = bounds.united(QRectF(x,y,w,h))
+        rect = QRectF(x,y,w,h)
+        bounds = bounds.united(rect)
+        occupied.append(rect)
         if key not in metadata:
             buffer, reader = _reader(assets[key])
             size = reader.size()
@@ -37,6 +40,41 @@ def export_png(path, layers, assets, cancel=None):
             metadata[key] = (size.width(),size.height())
         iw,ih = metadata[key]
         density = max(density, iw/w, ih/h)
+    # 在后台按场景尺寸排版完整组名；标题参与边界计算，不随当前视图缩放。
+    titles = []
+    frames = []
+    font = QFont('Microsoft YaHei UI')
+    font.setPixelSize(16)
+    font.setWeight(QFont.DemiBold)
+    for name,x,y,w,h in groups:
+        check_cancelled(cancel)
+        if not all(math.isfinite(v) for v in (x,y,w,h)) or min(w,h) <= 0:
+            raise ValueError('分组位置或尺寸无效')
+        layout = QTextLayout(name,font)
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(option)
+        title_width = max(20,w)
+        height = 2.0
+        layout.beginLayout()
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(title_width-4)
+            line.setPosition(QPointF(2,height))
+            height += line.height()
+        layout.endLayout()
+        title = QRectF(x,y-height-10,title_width,height+2)
+        # 长标题可能占用上一排图片的位置；只上移标题，不改图片原有排列。
+        for obstacle in sorted(occupied,key=lambda r:r.bottom(),reverse=True):
+            if title.intersects(obstacle.adjusted(0,-8,0,8)):
+                title.moveBottom(obstacle.top()-8)
+        occupied.append(title)
+        frame = QRectF(x,y,w,h).united(title).adjusted(-12,-8,12,12)
+        frames.append(frame)
+        bounds = bounds.united(frame)
+        titles.append((layout,title.topLeft()))
     original_density = density
     density = min(density, MAX_SIDE/bounds.width(), MAX_SIDE/bounds.height(),
                   math.sqrt(MAX_PIXELS/(bounds.width()*bounds.height())))
@@ -54,6 +92,18 @@ def export_png(path, layers, assets, cancel=None):
     painter = QPainter(image)
     painter.setRenderHint(QPainter.SmoothPixmapTransform)
     try:
+        # 组框先绘制到图片下方，使用固定的非选中样式，避免导出蓝色选区效果。
+        painter.save()
+        painter.scale(density,density)
+        painter.translate(-bounds.x(),-bounds.y())
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor('#8c96aa'),1))
+        painter.setBrush(QColor(139,108,245,18))
+        for frame in frames:
+            check_cancelled(cancel)
+            # 让描边完全落在导出边界内，避免最外侧边框被裁掉一半。
+            painter.drawRoundedRect(frame.adjusted(.5,.5,-.5,-.5),8,8)
+        painter.restore()
         for key,x,y,w,h in layers:
             check_cancelled(cancel)
             buffer,reader = _reader(assets[key])
@@ -66,6 +116,13 @@ def export_png(path, layers, assets, cancel=None):
                 raise ValueError('原图片数据无法读取')
             painter.drawImage(QRectF((x-bounds.x())*density,(y-bounds.y())*density,w*density,h*density),source)
             del source
+        painter.scale(density,density)
+        painter.translate(-bounds.x(),-bounds.y())
+        painter.setRenderHint(QPainter.TextAntialiasing)
+        painter.setPen(QColor('#66519b'))
+        for layout,position in titles:
+            check_cancelled(cancel)
+            layout.draw(painter,position)
     finally:
         painter.end()
     check_cancelled(cancel)
