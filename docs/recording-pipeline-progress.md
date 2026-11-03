@@ -105,3 +105,16 @@
 原始证据位于 `C:\Codex\LumiPin-folder-follow-20261023`：`probe_dda_native.py`（`--one` 最小复现）、`dda-debug.log`、`dda-system.log`、`dda-internal.log`、`display-power-probe.json`。诊断日志仅限 scratch；产品没有增加 debug 日志。
 
 依据：[FFmpeg 7.1 DDA 实现](https://github.com/FFmpeg/FFmpeg/blob/n7.1/libavfilter/vsrc_ddagrab.c)、[Microsoft 电源状态 GUID](https://learn.microsoft.com/en-us/windows/win32/power/power-setting-guids)。
+
+## 亮屏后实际采集验收（2026-11-03）
+
+用户正常亮屏后，两种显示器电源通知均从 0 变为 1；产品参数、驱动及 FFmpeg 未改。
+
+- 两屏实际 `DesktopCapture` 均选择 `dda`，没有回退。output 0、1 首帧分别 0.415/0.351 秒；320×180 选区与相同物理位置 GDI 对照，各 RGB 通道平均绝对差低于 0.00007（0–255 范围），支持输出编号及坐标映射正确。先后采集不是同一时刻，不声称所有像素绝对相同。
+- 实际桌面 1920×1080、目标 30 fps 连续运行 120.080 秒，后台自动选择 NVENC。采集/编码均为 3564 帧，队列丢弃 0，队列峰值 3 帧；准备及首帧时间计入总时长。
+- 886 次缩略预览，最大 960×540；16 ms Qt 心跳最大间隔 37.95 ms、P99 26.79 ms。预览窗口隐藏，不代表实体屏幕上的点击/拖动验收。
+- 15 秒后全部采样的父进程私有提交范围 98.43–119.51 MiB；包括 DDA 和编码子进程的采样峰值 784.15 MiB。父进程 CPU 时间 91.844 秒，其中包含验收脚本对每帧做 SHA-256 和额外像素复制，不能直接当成产品录制 CPU；子进程采样累计约 32.703 CPU 秒。
+- 压缩暂存 243,665,746 字节（约 232.4 MiB），原始 RGB 等价 22,170,931,200 字节。该实际桌面样本比合成画面占用更大，体积仍随画面内容和时长变化。
+- 停止排空及提交 68 ms；首/中/尾帧解码后，与其采集时间戳对应的原始帧 SHA-256 一致。关闭后暂存为空、无存活子进程。屏幕内容只在本地临时缓存用于验证，已清理；留下的是数值、帧号及校验结论，不包含画面文件。
+
+脚本及数值证据：`C:\Codex\LumiPin-folder-follow-20261023\benchmark_desktop_pipeline.py`、`recording-desktop-pipeline.json`、`dda-native-probe.json`。DDA 首帧在熄屏/亮屏对照中的行为已区分；不需要为此前的熄屏超时放宽产品超时或修改驱动。实体窗口的按钮/剪辑操作、跨屏实际回退仍单列验收。
