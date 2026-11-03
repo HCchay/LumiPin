@@ -9,6 +9,7 @@ from contextlib import nullcontext
 import fnmatch
 import json
 import logging
+import operator
 import os
 from pathlib import Path
 import sqlite3
@@ -49,6 +50,11 @@ _UNITY_VERSION_FILE = os.path.normcase(os.path.join(os.sep, "ProjectSettings", "
 _UNITY_MARKER_FILES = (_UNITY_VERSION_FILE,) + tuple(
     os.path.normcase(os.path.join(os.sep, "Library", name)) for name in UNITY_LIBRARY_MARKERS)
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+# allowed() 路径过滤用到的目录名（casefold 后），提到模块级，免得每个路径都重建集合。
+_CACHE_DIR_NAMES = frozenset({"library", "temp", "obj", "logs"})  # 确认是 Unity 工程后才跳过
+_SYSTEM_TOP_DIRS = frozenset({"windows", "$recycle.bin", "system volume information", "$windows.~bt"})
+_SKIPPED_DIR_NAMES = frozenset({"$recycle.bin", ".git", ".svn", "__pycache__"})
+_TEMP_TAIL = ("local", "temp")  # 紧跟在 appdata 之后的两段：…\AppData\Local\Temp 下的临时文件
 
 
 def fixed_drives():
@@ -134,6 +140,8 @@ class GlobalFileIndex:
         self._changes = {}
         self._readers = 0
         self._ignored_unity = frozenset()
+        self._root_cache = None  # (custom_roots 快照, 预先规范化的监听根表)；见 _root_table()。
+        self._ignored_cache = None  # (_ignored_unity, 加分隔符的前缀元组)；见 _ignored_prefixes()。
         self._unity_cache = {}  # 工程目录 → (是否 Unity 工程, 判定时间)；含否定结果。
         self._unity_purge = deque()  # 由“不是工程”转为“是工程”的目录；索引线程据此清理已写入的缓存目录。
         self._internal = os.path.normcase(str(self.db_path.parent.resolve()))
@@ -232,27 +240,28 @@ class GlobalFileIndex:
         key = os.path.normcase(absolute)
         if key == self._internal or key.startswith(self._internal + os.sep):
             return False
-        if any(key == prefix or key.startswith(prefix + os.sep) for prefix in self._ignored_unity):
+        ignored = self._ignored_unity
+        if ignored and (key in ignored or key.startswith(self._ignored_prefixes(ignored))):
             return False
-        name = os.path.basename(key)
-        if any(fnmatch.fnmatch(key, rule) or fnmatch.fnmatch(name, rule)
-               for rule in self.exclude_rules):
-            return False
-        for root in self.custom_roots:
-            root_key = os.path.normcase(os.path.abspath(root))
-            prefix = root_key.rstrip("\\/") + os.sep
+        if self.exclude_rules:
+            name = os.path.basename(key)
+            if any(fnmatch.fnmatch(key, rule) or fnmatch.fnmatch(name, rule)
+                   for rule in self.exclude_rules):
+                return False
+        for root, root_key, prefix, segments in self._root_table():
             if key == root_key or key.startswith(prefix):
-                parts = Path(os.path.relpath(absolute, root)).parts
+                parts = self._relative_parts(absolute, root, segments)
+                lowered = tuple(map(str.casefold, parts))
                 # Unity Library 等是可再生缓存；只在确认工程标记后跳过，
                 # 普通素材目录即使叫 Library 也照常检索。
-                cache_names = {"library", "temp", "obj", "logs"}
-                for position, part in enumerate(parts):
-                    if part.casefold() in cache_names:
-                        project = Path(root).joinpath(*parts[:position])
-                        if self._is_unity_project(project):
-                            cache = os.path.normcase(str(project / part))
-                            self._ignored_unity = self._ignored_unity | {cache}
-                            return False
+                if not _CACHE_DIR_NAMES.isdisjoint(lowered):
+                    for position, folded in enumerate(lowered):
+                        if folded in _CACHE_DIR_NAMES:
+                            project = Path(root).joinpath(*parts[:position])
+                            if self._is_unity_project(project):
+                                cache = os.path.normcase(str(project / parts[position]))
+                                self._ignored_unity = self._ignored_unity | {cache}
+                                return False
                 if self.exclude_rules:
                     parent = os.path.abspath(root)
                     for part in parts[:-1]:
@@ -261,18 +270,67 @@ class GlobalFileIndex:
                                fnmatch.fnmatch(part.casefold(), rule) for rule in self.exclude_rules):
                             return False
                 # 系统目录及临时缓存不属于日常资源；不限制资源目录层数。
-                if parts and parts[0].casefold() in {
-                        "windows", "$recycle.bin", "system volume information", "$windows.~bt"}:
+                if lowered and lowered[0] in _SYSTEM_TOP_DIRS:
                     return False
-                if any(part.casefold() in {"$recycle.bin", ".git", ".svn", "__pycache__"}
-                       for part in parts):
+                if not _SKIPPED_DIR_NAMES.isdisjoint(lowered):
                     return False
-                lowered = tuple(part.casefold() for part in parts)
-                if any(lowered[i:i+3] == ("appdata", "local", "temp")
-                       for i in range(max(0, len(lowered)-2))):
+                if "appdata" in lowered and any(lowered[i+1:i+3] == _TEMP_TAIL
+                                                for i, folded in enumerate(lowered) if folded == "appdata"):
                     return False
                 return True
         return False
+
+    def _ignored_prefixes(self, ignored):
+        """已确认的 Unity 缓存目录各加分隔符，合成可直接交给 str.startswith 的元组。
+        _ignored_unity 每次更新都换成新的 frozenset，按对象身份判断是否需要重建。"""
+        cached = getattr(self, "_ignored_cache", None)  # 兼容未经 __init__ 构造的实例
+        if cached is None or cached[0] is not ignored:
+            cached = (ignored, tuple(prefix + os.sep for prefix in ignored))
+            self._ignored_cache = cached
+        return cached[1]
+
+    def _root_table(self):
+        """监听根预先规范化为 (根, normcase 后的根, 子路径前缀, 根的分段)，供 allowed() 逐项比对。
+        通知重扫大目录时 allowed() 对每一项都要调用；原先每次都对每个根重做 abspath/normcase，
+        现按根对象的身份缓存，custom_roots 被整体替换或原地增删时自动重建。
+        相对路径的根会随当前目录变化，不缓存，每次照旧现算。"""
+        roots = self.custom_roots
+        cached = getattr(self, "_root_cache", None)  # 兼容未经 __init__ 构造的实例
+        if cached and len(cached[0]) == len(roots) and all(map(operator.is_, cached[0], roots)):
+            return cached[1]
+        table, stable = [], True
+        for root in roots:
+            root_key = os.path.normcase(os.path.abspath(root))
+            drive, separator, _ = os.path.splitroot(os.fspath(root))
+            stable = stable and bool(drive and separator)
+            # 与 os.path.relpath 取起点的方式一致；只有普通盘符路径才走快速分段。
+            start = os.path.abspath(os.path.normpath(root))
+            segments = None
+            if start[1:3] == ":\\" and ":" not in start[2:] and "/" not in start:
+                segments = tuple(os.path.normcase(name) for name in start[3:].split("\\") if name)
+            table.append((root, root_key, root_key.rstrip("\\/") + os.sep, segments))
+        table = tuple(table)
+        if stable:
+            self._root_cache = (tuple(roots), table)
+        return table
+
+    @staticmethod
+    def _relative_parts(absolute, root, segments):
+        """与 Path(os.path.relpath(absolute, root)).parts 结果一致。
+        absolute 已经 abspath 规范化：普通盘符路径直接按分隔符切分，免去 relpath 内部再做两次
+        abspath 和 Path 解析。含冒号、分段以点或空格结尾、末尾带分隔符等少见写法再次规范化时
+        可能变化，仍交给 relpath 计算。"""
+        if (segments is None or absolute[1:3] != ":\\" or absolute.find(":", 2) >= 0 or "/" in absolute
+                or ".\\" in absolute or " \\" in absolute
+                or (len(absolute) > 3 and absolute[-1] in "\\. ")):
+            return Path(os.path.relpath(absolute, root)).parts
+        names = [name for name in absolute[3:].split("\\") if name]
+        same = 0
+        for start, name in zip(segments, names):  # 与 relpath 一样逐段按 normcase 比较
+            if start != os.path.normcase(name):
+                break
+            same += 1
+        return ("..",) * (len(segments) - same) + tuple(names[same:])
 
     def _is_unity_project(self, project):
         """判断目录是否 Unity 工程；结果有界缓存，否定结论按 TTL 过期，避免每个路径都反复读盘。
