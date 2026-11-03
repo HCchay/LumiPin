@@ -37,3 +37,7 @@
 ## 2026-11-03 正常重启后的生产迁移
 
 用户确认画布、贴图和录制已处理好后，通过 `main.py --restart` 正常重启。旧 PID 18328 已退出，新 PID 58168 为唯一常驻实例，IPC 返回 OK；没有重启 Photoshop。生产 `global-v2.db` 的 `import_complete=1`、`schema_version=2`、`ready=1`；新进程打开的全局数据库句柄仅指向 v2（含 WAL/SHM）。主库 494,907,392 字节（约 472 MiB），旧库 2,471,063,552 字节（约 2.30 GiB）仍保留。测量时 WAL 另占约 5 MiB，不计入主库体积。证据：scratch 下 `optimization-restart.json`、`production-index-validation.json`。本次是生产迁移及活动句柄验证，不替代实体搜索窗口交互验收。
+
+### 迁移后常驻增量跟随实测
+
+保持同一常驻 PID 58168，创建独立临时目录及文件，连续执行创建、A→B 改名、B→A 改回、删除；不启动测试索引实例、不手工写数据库，只以只读 SQL 观察常驻进程对生产 v2 的更新。四步均通过，采样延迟分别 0.110/0.203/0.203/0.203 秒（每 100 ms 观察一次，不是精确事件耗时）。每步核实完整目录结果，旧名称没有残留；测试文件及目录已清理。证据：scratch 下 `validate_production_events.py`、`production-index-live-events.json`。此验证覆盖真实目录通知至生产数据库提交，未覆盖实体搜索窗口的结果刷新。
