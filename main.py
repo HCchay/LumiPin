@@ -2463,6 +2463,30 @@ class LumiPinController:
         board.flush_session(saved, failed)
 
 
+def _schedule_stale_recording_cleanup(delay_ms: int = 5000) -> None:
+    """启动稳定后在后台线程清理异常退出遗留的录屏临时目录。
+
+    延迟执行、不阻塞界面；只处理长时间未修改且未被占用的 LumiPin-record-* 目录，
+    清理失败只记日志，不影响程序运行。
+    """
+    import logging
+    import threading
+
+    def run() -> None:
+        try:
+            from recording_encoded import cleanup_stale_temp_dirs
+            removed = cleanup_stale_temp_dirs()
+            if removed:
+                logging.getLogger(__name__).info("已清理 %d 个遗留的录屏临时目录", removed)
+        except Exception:
+            logging.getLogger(__name__).warning("清理遗留录屏临时目录失败", exc_info=True)
+
+    def start() -> None:
+        threading.Thread(target=run, name="LumiRecordTempCleanup", daemon=True).start()
+
+    QTimer.singleShot(int(delay_ms), start)
+
+
 def main() -> None:
     install_global_excepthook()
     if "--selftest" not in sys.argv:
@@ -2505,6 +2529,8 @@ def main() -> None:
             print(f"[AutoStart] {exc}")
             QTimer.singleShot(0, lambda: controller.hud_toast.show_toast(
                 "开机自动启动未生效", "请在首选项设置中重新开启。", duration_ms=4500))
+        # 异常退出（断电、强制结束）可能留下录屏临时目录；启动稳定后在后台清理一次。
+        _schedule_stale_recording_cleanup()
 
     # 若通过 Quicker / 命令行冷启动并附带了动作指令，在事件循环启动后立即执行该动作
     init_cmd = _parse_cli_command(sys.argv)
