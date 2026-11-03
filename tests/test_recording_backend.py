@@ -1,4 +1,5 @@
 """录屏后端按真实编解码结果选择；不以编码器名称列表推断可用性。"""
+import importlib.util
 import os
 import shutil
 import tempfile
@@ -8,6 +9,15 @@ from recording_encoded import EncodedFrameStore
 
 
 class EncoderChoiceTests(unittest.TestCase):
+    def setUp(self):
+        # 兼容性缓存写到每个用例自己的临时文件，不读写正式 userdata，也不受其他用例结果影响。
+        import recording_backend
+        from unittest.mock import patch
+        folder=tempfile.TemporaryDirectory();self.addCleanup(folder.cleanup)
+        env=patch.dict(os.environ,{recording_backend.CACHE_ENV:os.path.join(folder.name,'encoder_cache.json')})
+        env.start();self.addCleanup(env.stop)
+        recording_backend._MEMORY.clear();self.addCleanup(recording_backend._MEMORY.clear)
+
     @unittest.skipUnless(shutil.which('ffmpeg'),'需要本机 FFmpeg')
     def test_invalid_program_falls_back_to_working_lossless_encoder(self):
         from recording_backend import choose_encoder
@@ -69,6 +79,7 @@ class EncoderChoiceTests(unittest.TestCase):
                 for child in children:
                     if child.poll() is None:child.kill();child.wait()
 
+    @unittest.skipUnless(importlib.util.find_spec('imageio_ffmpeg'),'需要 imageio-ffmpeg 依赖')
     def test_discovery_does_not_run_unbounded_external_version_check(self):
         from unittest.mock import patch
         from recording_backend import encoder_candidates

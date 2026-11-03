@@ -63,9 +63,19 @@ def wait_recorded_frames(dialog, count):
 
 
 class RecordingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # 编码器兼容性缓存写到临时目录，不改动正式 userdata；同一类内复用，避免每个用例重新试编码。
+        cls.encoder_cache=tempfile.TemporaryDirectory()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.encoder_cache.cleanup()
+
     def setUp(self):
         # 通用录屏回归使用合成 GDI 边界；DDA 专项显式替换采集子进程。
-        self.capture_env=patch.dict(os.environ,{'LUMIPIN_GDI_RECORDING':'1'})
+        self.capture_env=patch.dict(os.environ,{'LUMIPIN_GDI_RECORDING':'1',
+            'LUMIPIN_RECORDING_ENCODER_CACHE':str(Path(self.encoder_cache.name)/'encoder_cache.json')})
         self.capture_env.start()
         self.addCleanup(self.capture_env.stop)
 

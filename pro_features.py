@@ -36,7 +36,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 from recording_store import DiskFrameStore, FrameView, export_gif_stream
 from recording_encoded import EncodedFrameStore
-from recording_session import RecordingSession
+from recording_session import RecordingSession, queue_frames_for
 from recording_preview import RecordingDecoder
 from recording_backend import prepare_recording_store
 from recording_capture import DesktopCapture
@@ -3942,6 +3942,7 @@ class ScreenRecorderDialog(QDialog):
         self._raw_recording = os.environ.get('LUMIPIN_RAW_RECORDING') == '1'
         self.recorded_frames = DiskFrameStore() if self._raw_recording else EncodedFrameStore()
         self._record_session = None
+        self._record_source = None  # 本次录制的桌面采集源，结束时读取 DDA/GDI 统计
         self._record_stopping = False
         self._record_closing = False
         self.recordPreview.connect(self._record_preview_ready)
@@ -4379,7 +4380,7 @@ class ScreenRecorderDialog(QDialog):
                 capture, close_capture = self._record_capture_source()
                 session = RecordingSession(
                     self.recorded_frames, capture, fps=self.target_fps, close_capture=close_capture,
-                    queue_frames=max(1,min(3,32*1024*1024//max(1,self.target_rect.width()*self.target_rect.height()*4))),
+                    queue_frames=queue_frames_for(self.target_rect.width(), self.target_rect.height()),
                     notify=lambda: self.recordPreview.emit(session), finished=lambda: self.recordFinished.emit(session),
                     prepare=lambda store, cancel: prepare_recording_store(store, capture_size, cancel))
                 self._record_session = session
@@ -4431,7 +4432,11 @@ class ScreenRecorderDialog(QDialog):
     def _record_capture_source(self):
         rectangle = (self.target_rect.x(), self.target_rect.y(), self.target_rect.width(), self.target_rect.height())
         options = self._record_options
-        source = DesktopCapture(rectangle, self.target_fps, grab_screen_rect_pil)
+        store = self.recorded_frames
+        # DDA 与编码使用同一个已验证的 FFmpeg；采集在 prepare 设置好编码器之后才开始。
+        source = DesktopCapture(rectangle, self.target_fps, grab_screen_rect_pil,
+                                ffmpeg=lambda: getattr(store, 'ffmpeg', None))
+        self._record_source = source
         def capture():
             image = source()
             if image is None:
@@ -4470,8 +4475,45 @@ class ScreenRecorderDialog(QDialog):
         self.frame_times = list(session.frame_times)
         self._rec_started_at = session.started_at
         self._finish_recording_ui()
-        if session.error:
-            self.clip_info_lbl.setText(f'{session.error} · 已保留 {len(self.recorded_frames)} 帧')
+        kept = len(self.recorded_frames)
+        notes = [session.error] if session.error else []
+        if session.dropped and not session.error:
+            # 队列满时淘汰的是待编码的旧帧，按实际采集到的帧数估算比例。
+            # 出错时只显示错误本身，跳过的帧数仍在悬停说明的队列统计里。
+            ratio = session.dropped * 100.0 / max(1, kept + session.dropped)
+            notes.append(f'编码繁忙时跳过了 {session.dropped} 帧（约 {ratio:.1f}%）')
+        if notes:
+            self.clip_info_lbl.setText(' · '.join(notes) + f' · 已保留 {kept} 帧')
+        details = self._record_stats_lines(session)
+        self.clip_info_lbl.setToolTip('\n'.join(details))
+        import logging
+        logging.getLogger(__name__).info('录制结束：保留 %d 帧；%s', kept, '；'.join(details))
+
+    def _record_stats_lines(self, session):
+        """录制结束后的诊断信息，放在提示文字的悬停说明里，便于排查跳帧和回退原因。"""
+        store, source = self.recorded_frames, self._record_source
+        lines = [f'待编码队列：上限 {session.queue_frames} 帧，最多排队 {session.max_queued} 帧，'
+                 f'跳过 {session.dropped} 帧']
+        if source is not None:
+            if source.backend == 'pending':
+                # 准备编码器时就已结束（出错或停止），屏幕采集还没有开始。
+                lines.append('屏幕采集：未开始采集')
+            else:
+                backend = {'dda': 'DDA', 'gdi': 'GDI'}.get(source.backend, source.backend)
+                lines.append(f'屏幕采集：最终为 {backend}，DDA 重建 {source.dda_restarts} 次，'
+                             f'GDI 采集 {source.gdi_frames} 帧')
+            if source.fallback_reason:
+                lines.append('采集回退原因：' + source.fallback_reason)
+        codec = getattr(store, 'codec', '')
+        if codec:
+            lines.append('录制编码：' + codec)
+        reason = getattr(store, 'hardware_fallback_reason', '')
+        if reason:
+            lines.append('硬件编码改用 FFV1：' + reason)
+        resized = getattr(store, 'resized_frames', 0)
+        if resized:
+            lines.append(f'画面尺寸变化：{resized} 帧已等比缩放并补边')
+        return lines
 
     def _paint_vector_frame_overlays(self, pil_frame, need_mouse, need_key, need_cam):
         position = QCursor.pos() if need_mouse else None
@@ -4806,8 +4848,9 @@ class ScreenRecorderDialog(QDialog):
         self._export_task.close()
         self.trim_slider.set_frames([])
         self._preview_decoder.cancel()
-        if self._record_session is not None and not self._record_session.done:
-            self._record_session.cancel()
+        session = self._record_session
+        # cancel() 返回 False 表示会话恰好已收尾、不会再关闭缓存，交给下面的分支释放。
+        if session is not None and not session.done and session.cancel():
             self._frame_finalizer.detach()  # 会话工作线程负责最终关闭缓存。
         else:
             future = self._export_task.future

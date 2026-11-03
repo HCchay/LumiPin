@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from PIL import Image
-from recording_encoded import EncodedFrameStore
+from recording_encoded import EncodedFrameStore, wait_for_removals
 
 
 @unittest.skipUnless(shutil.which('ffmpeg'),'需要本机 FFmpeg')
@@ -33,6 +33,8 @@ class EncodedStoreTests(unittest.TestCase):
                 self.assertFalse(list(Path(folder).rglob('*.raw')))
             finally:
                 store.close()
+            # 编码器刚退出时文件可能还在被安全软件扫描，目录会稍后在后台删除。
+            self.assertTrue(wait_for_removals(7))
             self.assertFalse(list(Path(folder).iterdir()))
 
     def test_single_frame_segment_can_be_revisited_repeatedly(self):
@@ -60,6 +62,7 @@ class EncodedStoreTests(unittest.TestCase):
             self.assertEqual(store[0].getpixel((5,5)),(255,0,0))
             self.assertTrue(list(Path(folder).iterdir()))
             release();release()
+            self.assertTrue(wait_for_removals(7))
             self.assertFalse(list(Path(folder).iterdir()))
             store.clear()
             store.append(Image.new('RGB',(80,40),'blue'))
@@ -92,7 +95,8 @@ class EncodedStoreTests(unittest.TestCase):
         calls=[]
         def fail_second(command,**kwargs):
             calls.append(1)
-            if len(calls)==2:
+            # 双缓冲会在片段写到一半时预启动下一段；从第二个编码器起全部失败。
+            if len(calls)>=2:
                 command=[sys.executable,'-c','raise SystemExit(3)']
             return real_popen(command,**kwargs)
         with tempfile.TemporaryDirectory() as folder:
