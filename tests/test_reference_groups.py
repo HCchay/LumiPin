@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import main
-from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
-from PyQt5.QtGui import QColor, QImage, QMouseEvent, QWheelEvent
+from PyQt5.QtCore import QEvent, QMimeData, QPoint, QPointF, Qt, QUrl
+from PyQt5.QtGui import QColor, QImage, QMouseEvent, QWheelEvent, QDragEnterEvent, QDropEvent
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtTest import QTest
 from reference_board import ReferenceBoard, group_frame
@@ -282,6 +282,110 @@ class GroupTests(unittest.TestCase):
         self.assertFalse(self.board.rename_selected_group('   '))
         self.assertFalse(self.board.group_selected('a'*81))
         self.assertEqual(self.board.item_states(),before)
+
+
+    def test_drag_new_member_into_group_updates_frame_and_one_undo_restores(self):
+        a,b=self.pair()
+        c=self.board.add_image(self.image('green'),point=QPointF(450,330))
+        group_id=a.group_id
+        self.board.fit_all();APP.processEvents()
+        before=self.board.item_states();old_positions=(QPointF(a.pos()),QPointF(b.pos()))
+        count=self.board.stack.count()
+        start=self.board.view.mapFromScene(c.sceneBoundingRect().center())
+        target=self.board.view.mapFromScene(group_frame([a,b]).center())
+        self.drag(start,target-start)
+        self.assertEqual(c.group_id,group_id)
+        self.assertEqual(c.group_name,'角色参考')
+        self.assertEqual((a.pos(),b.pos()),old_positions)
+        self.assertTrue(group_frame(self.board.groups()[group_id]).contains(c.sceneBoundingRect()))
+        self.assertEqual(len(self.board.scene.selectedItems()),3)
+        after=self.board.item_states()
+        self.assertEqual(self.board.stack.count(),count+1)
+        self.board.stack.undo();self.assertEqual(self.board.item_states(),before)
+        self.board.stack.redo();self.assertEqual(self.board.item_states(),after)
+        path=self.base/'加入后.lumiref';self.board.save_to(path)
+        self.board.load_path(path);self.assertEqual(self.board.item_states(),after)
+
+
+    def test_file_drop_adds_all_imported_images_to_drop_group(self):
+        a,b=self.pair();group_id=a.group_id
+        paths=[]
+        for number,color in enumerate(('green','yellow','cyan')):
+            path=self.base/f'新图片{number}.png';self.assertTrue(self.image(color).save(str(path)))
+            paths.append(path)
+        mime=QMimeData();mime.setUrls([QUrl.fromLocalFile(str(p)) for p in paths])
+        viewport=self.board.view.viewport()
+        target=self.board.view.mapFromScene(group_frame([a,b]).center())
+        enter=QDragEnterEvent(target,Qt.CopyAction,mime,Qt.LeftButton,Qt.NoModifier)
+        APP.sendEvent(viewport,enter);self.assertTrue(enter.isAccepted())
+        drop=QDropEvent(QPointF(target),Qt.CopyAction,mime,Qt.LeftButton,Qt.NoModifier)
+        APP.sendEvent(viewport,drop);self.assertTrue(drop.isAccepted())
+        self.wait_imports()
+        self.assertEqual(len(self.board.scene.items()),5)
+        self.assertEqual(len(self.board.groups()[group_id]),5)
+        self.assertEqual({i.group_name for i in self.board.scene.items()},{'角色参考'})
+
+
+    def test_drag_multi_selection_joins_together_but_existing_group_does_not_merge(self):
+        a,b=self.pair();group_id=a.group_id
+        c=self.board.add_image(self.image('green'),point=QPointF(450,330))
+        d=self.board.add_image(self.image('yellow'),point=QPointF(650,330))
+        self.board.scene.clearSelection();c.setSelected(True);d.setSelected(True)
+        self.board.fit_all();APP.processEvents()
+        before=self.board.item_states()
+        start=self.board.view.mapFromScene(c.sceneBoundingRect().center())
+        target=self.board.view.mapFromScene(group_frame([a,b]).center())
+        self.drag(start,target-start)
+        self.assertEqual(len(self.board.groups()[group_id]),4)
+        self.board.stack.undo();self.assertEqual(self.board.item_states(),before)
+        members=[i for i in self.board.scene.items() if not i.group_id]
+        for item in members:item.setSelected(True)
+        self.board.group_selected('第二组')
+        second=members[0].group_id
+        start=self.board.view.mapFromScene(members[0].sceneBoundingRect().center())
+        self.drag(start,target-start)
+        self.assertEqual(set(self.board.groups()),{group_id,second})
+        self.assertEqual(len(self.board.groups()[second]),2)
+
+    def test_click_and_resize_over_group_do_not_accidentally_join(self):
+        a,b=self.pair()
+        c=self.board.add_image(self.image('green'),point=QPointF(450,330))
+        c.setPos(group_frame([a,b]).center()-c.body.center())
+        self.board.fit_all();APP.processEvents()
+        point=self.board.view.mapFromScene(c.sceneBoundingRect().center())
+        QTest.mouseClick(self.board.view.viewport(),Qt.LeftButton,pos=point)
+        self.assertEqual(c.group_id,'')
+        old_scale=c.scale()
+        corner=self.board.view.mapFromScene(c.mapToScene(c.body.bottomRight()))
+        self.drag(corner,QPoint(-20,-10))
+        self.assertLess(c.scale(),old_scale)
+        self.assertEqual(c.group_id,'')
+        self.assertEqual(len(self.board.groups()[a.group_id]),2)
+
+    def test_paste_into_selected_group_keeps_target_through_rename_and_selection_change(self):
+        a,b=self.pair();group_id=a.group_id
+        mime=QMimeData();mime.setImageData(self.image('green'))
+        self.board.import_mime(mime)
+        self.board.rename_selected_group('新名称')
+        self.board.scene.clearSelection()
+        self.wait_imports()
+        members=self.board.groups()[group_id]
+        self.assertEqual(len(members),3)
+        self.assertEqual({i.group_name for i in members},{'新名称'})
+        added=next(i for i in members if i.name=='剪贴板图片')
+        self.assertGreater(added.y(),max(a.sceneBoundingRect().bottom(),b.sceneBoundingRect().bottom()))
+        self.board.stack.undo();self.assertEqual(len(self.board.groups()[group_id]),2)
+        self.board.stack.redo();self.assertEqual(len(self.board.groups()[group_id]),3)
+
+    def test_async_import_does_not_resurrect_dissolved_group(self):
+        a,b=self.pair()
+        path=self.base/'稍后加入.png';self.image('green').save(str(path))
+        self.board.add_files([path],point=group_frame([a,b]).center())
+        self.board.ungroup_selected()
+        self.wait_imports()
+        self.assertEqual(len(self.board.scene.items()),3)
+        self.assertEqual(self.board.groups(),{})
+        self.assertTrue(all(not i.group_name for i in self.board.scene.items()))
 
 
 if __name__=='__main__':

@@ -55,7 +55,7 @@ class ReferenceItem(QGraphicsObject):
         if self.group_id:
             self.setToolTip(f'{self.group_name} · {self.name}\n拖动整组 · Ctrl+滚轮缩放整组 · F2 改名 · Ctrl+Shift+G 解散')
         else:
-            self.setToolTip(self.name + '\n拖动移动 · 拖右下角缩放 · Ctrl+滚轮缩放选中图片')
+            self.setToolTip(self.name + '\n拖动移动 · 拖入分组加入 · 拖右下角缩放 · Ctrl+滚轮缩放选中图片')
 
     @property
     def preview_image(self):
@@ -139,6 +139,8 @@ class ReferenceView(QGraphicsView):
         self._before = None
         self._space = False
         self._group_drag = None
+        self._drop_items = ()
+        self._drop_target = None
 
     def drawBackground(self, painter, rect):
         dark = is_dark_mode()
@@ -155,12 +157,13 @@ class ReferenceView(QGraphicsView):
             if not frame.intersects(rect):
                 continue
             selected = any(item.isSelected() for item in group)
-            painter.setPen(QPen(QColor('#8b6cf5' if selected else '#8c96aa'), 0))
-            painter.setBrush(QColor(139,108,245,24 if selected else 10))
+            dropping = group[0].group_id == self._drop_target
+            painter.setPen(QPen(QColor('#8b6cf5' if selected or dropping else '#8c96aa'), 0))
+            painter.setBrush(QColor(139,108,245,65 if dropping else (24 if selected else 10)))
             painter.drawRoundedRect(frame, 8, 8)
             label = QRectF(frame.x()+10,frame.y()+5,max(1,frame.width()-20),24)
             painter.setPen(QColor('#d2c4ff' if dark else '#66519b'))
-            text = painter.fontMetrics().elidedText(group[0].group_name, Qt.ElideRight, int(label.width()))
+            text = painter.fontMetrics().elidedText(('松开加入 · ' if dropping else '')+group[0].group_name, Qt.ElideRight, int(label.width()))
             painter.drawText(label, Qt.AlignLeft|Qt.AlignVCenter, text)
 
     def group_at_header(self, point):
@@ -202,6 +205,9 @@ class ReferenceView(QGraphicsView):
         painter.restore()
 
     def mousePressEvent(self, event):
+        self._drop_items = ()
+        self._set_drop_target(None)
+        item = None
         if event.button() == Qt.MiddleButton or (self._space and event.button() == Qt.LeftButton):
             self._pan = event.pos()
             self.setCursor(Qt.ClosedHandCursor)
@@ -225,6 +231,16 @@ class ReferenceView(QGraphicsView):
                     event.accept()
                     return
         super().mousePressEvent(event)
+        if (event.button() == Qt.LeftButton and isinstance(item, ReferenceItem)
+                and not item.group_id and item._resize_origin is None):
+            selected = self.scene().selectedItems()
+            if selected and all(not member.group_id for member in selected):
+                self._drop_items = tuple(member.uid for member in selected)
+
+    def _set_drop_target(self, group_id):
+        if group_id != self._drop_target:
+            self._drop_target = group_id
+            self.viewport().update()
 
     def mouseMoveEvent(self, event):
         if self._group_drag is not None:
@@ -243,6 +259,8 @@ class ReferenceView(QGraphicsView):
             event.accept()
             return
         super().mouseMoveEvent(event)
+        if self._drop_items:
+            self._set_drop_target(self.board.group_at(self.mapToScene(event.pos())))
         if self.board.groups():
             self.viewport().update()
 
@@ -257,8 +275,19 @@ class ReferenceView(QGraphicsView):
             event.accept()
         else:
             super().mouseReleaseEvent(event)
+        joined = False
+        if self._before is not None and self._drop_items and event.button() == Qt.LeftButton:
+            before = {item['id']:item for item in self._before}
+            members = [item for item in self.scene().items() if item.uid in self._drop_items]
+            moved = any(item.uid in before and
+                        (item.x(),item.y()) != (before[item.uid]['x'],before[item.uid]['y']) for item in members)
+            if moved:
+                joined = self.board._assign_group(members,self.board.group_at(self.mapToScene(event.pos())))
+                if joined:self.board._selection_changed()
+        self._drop_items = ()
+        self._set_drop_target(None)
         if self._before is not None:
-            self.board.record_change(self._before, '移动或缩放图片')
+            self.board.record_change(self._before, '加入分组' if joined else '移动或缩放图片')
             self._before = None
 
     def mouseDoubleClickEvent(self, event):
@@ -320,6 +349,8 @@ class ReferenceView(QGraphicsView):
         super().keyReleaseEvent(event)
 
     def focusOutEvent(self, event):
+        self._drop_items = ()
+        self._set_drop_target(None)
         self._space = False
         self._pan = None
         self._group_drag = None
@@ -331,11 +362,17 @@ class ReferenceView(QGraphicsView):
             event.acceptProposedAction()
 
     def dragMoveEvent(self, event):
+        self._set_drop_target(self.board.group_at(self.mapToScene(event.pos())))
         event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event):
+        self._set_drop_target(None)
+        super().dragLeaveEvent(event)
 
     def dropEvent(self, event):
         point = self.mapToScene(event.pos())
         self.board.import_mime(event.mimeData(), point)
+        self._set_drop_target(None)
         event.acceptProposedAction()
 
 
@@ -490,6 +527,28 @@ class ReferenceBoard(ProHudDialog):
             if item.group_id:
                 groups.setdefault(item.group_id,[]).append(item)
         return groups
+
+    def group_at(self, point):
+        """按放开位置找接收组；重叠时优先较小的组框，不依赖图片遮挡。"""
+        candidates = []
+        for group_id,members in self.groups().items():
+            frame = group_frame(members)
+            if frame.contains(point):
+                candidates.append((frame.width()*frame.height(),-max(i.zValue() for i in members),group_id))
+        return min(candidates)[2] if candidates else None
+
+    def _assign_group(self, items, group_id):
+        members = self.groups().get(group_id)
+        if not members:
+            return False
+        name = members[0].group_name
+        changed = False
+        for item in items:
+            if not item.group_id:
+                item.group_id,item.group_name = group_id,name
+                item.refresh_tooltip()
+                changed = True
+        return changed
 
     def layout_units(self, items):
         units = {}
@@ -662,14 +721,25 @@ class ReferenceBoard(ProHudDialog):
         title = self.file_path.stem if self.file_path else '参考画布'
         self.hud_title_lbl.setText(title + (' · 已修改' if not self.stack.isClean() else ''))
 
+    def _import_destination(self, point):
+        # 在入队时绑定目标，不让异步解码期间的选择变化把图片送到另一个组。
+        if point is not None:
+            return QPointF(point),self.group_at(point)
+        group_id = self.selected_group_id()
+        if group_id:
+            bounds = item_bounds(self.groups()[group_id])
+            return QPointF(bounds.left()+2,bounds.bottom()+16),group_id
+        return self.view.mapToScene(self.view.viewport().rect().center()),None
+
     def add_image(self, image, name='截图', point=None):
         self.ensure_loaded()
         if len(self.scene.items()) >= 1000:
             raise ValueError('画布最多容纳 1000 张图片')
         data = encode_image(image)
-        return self._add_prepared(data, hashlib.sha256(data).hexdigest(), decode_image(data), name, point)
+        position,group_id = self._import_destination(point)
+        return self._add_prepared(data, hashlib.sha256(data).hexdigest(), decode_image(data), name, position, group_id)
 
-    def _add_prepared(self, data, key, preview, name, point):
+    def _add_prepared(self, data, key, preview, name, point, group_id=None):
         if len(self.scene.items()) >= 1000:
             raise ValueError('画布最多容纳 1000 张图片')
         if key not in self.assets and sum(map(len, self.assets.values()))+len(data) > 512*1024*1024:
@@ -685,6 +755,7 @@ class ReferenceBoard(ProHudDialog):
         item = ReferenceItem(dict(id=uuid.uuid4().hex, asset=key, name=name, x=point.x(), y=point.y(), scale=1, z=len(before)), preview, self.preview_for)
         self.scene.clearSelection()
         self.scene.addItem(item)
+        self._assign_group([item],group_id)
         item.setSelected(True)
         if not before:
             self.view.centerOn(item.sceneBoundingRect().center())
@@ -701,7 +772,7 @@ class ReferenceBoard(ProHudDialog):
             raise ValueError('待处理图片已达内存上限，请稍后再加入')
         # QImage 隐式共享提供调用时快照，后续剪贴板或截图内容变化不会改动它。
         snapshot = QImage(image)
-        position = QPointF(point) if point is not None else self.view.mapToScene(self.view.viewport().rect().center())
+        position,group_id = self._import_destination(point)
         self._queued_image_bytes += size
         def prepare(cancel):
             data = encode_image(snapshot)
@@ -709,7 +780,7 @@ class ReferenceBoard(ProHudDialog):
             return data, hashlib.sha256(data).hexdigest(), decode_image(data)
         def ready(prepared):
             # 即使交付因画布容量失败，也只扣除一次排队内存。
-            self._add_prepared(*prepared, name, position)
+            self._add_prepared(*prepared, name, position, group_id)
             self._queued_image_bytes -= size
         def failed(message):
             self._queued_image_bytes -= size
@@ -718,7 +789,7 @@ class ReferenceBoard(ProHudDialog):
 
     def add_files(self, paths, point=None):
         self.ensure_loaded()
-        point = QPointF(point) if point is not None else self.view.mapToScene(self.view.viewport().rect().center())
+        point,group_id = self._import_destination(point)
         for index, value in enumerate(paths):
             path = Path(value)
             position = point + QPointF(index*36, index*36)
@@ -738,7 +809,7 @@ class ReferenceBoard(ProHudDialog):
                 return data, hashlib.sha256(data).hexdigest(), decode_image(data)
             self.import_jobs.submit(
                 prepare,
-                lambda prepared, name=path.name, pos=position: self._add_prepared(*prepared, name, pos),
+                lambda prepared, name=path.name, pos=position: self._add_prepared(*prepared, name, pos, group_id),
                 lambda message, name=path.name: self.status.setText(f'{name}：{message}'),
             )
 
