@@ -126,6 +126,8 @@ class SearchWindow(ProHudDialog):
         self.resize(S(730), S(620))
         self.token = 0
         self._display_token = -1
+        self._query_token = 0  # 只随查询文本、范围或模式变化递增；索引刷新不改变它
+        self._display_query = -1  # 当前列表所属的查询版本
         self.folder_mode = False
         self._pending_restore = ""
         self._menu_open = False
@@ -284,6 +286,7 @@ class SearchWindow(ProHudDialog):
 
     def _query_changed(self):
         self.token += 1  # 立即失效旧结果，不能等防抖结束后才失效。
+        self._query_token += 1
         self._pending_restore = ""
         self.open_btn.setEnabled(False)
         self.pin_btn.setEnabled(False)
@@ -295,6 +298,7 @@ class SearchWindow(ProHudDialog):
         self._refresh_context = False
 
     def refresh(self):
+        # 索引变化只更换请求序号丢弃过期回包；查询文本未变时，当前列表仍可回车、贴图和打开菜单。
         if self.isVisible():
             current = self.current()
             self._pending_restore = current.path if current else ""
@@ -308,6 +312,11 @@ class SearchWindow(ProHudDialog):
             self._deferred_results = (token, items)
             return
         self._display_token = token
+        # 同一查询的刷新回包以此刻的选中项为准（等待期间用户可能又移动了选择）；新查询沿用之前记下的项。
+        current = self.current()
+        same_query = self._display_query == self._query_token
+        restore = (current.path if current else "") if same_query else self._pending_restore
+        self._display_query = self._query_token
         scope = self.scope.currentData()
         self.results.empty_title = "没有找到匹配项" if self.query.text().strip() else (
             "还没有截图记录" if scope == "history" else "开始查找")
@@ -326,7 +335,7 @@ class SearchWindow(ProHudDialog):
             if item.path in self._icons:
                 row.setIcon(self._icons[item.path])
             self.results.addItem(row)
-            if item.path == self._pending_restore:
+            if item.path == restore:
                 selected = index
             if index < 30 and item.action_type in ("open_path", "switch_folder", "history_pin"):
                 self._request_icon(item.path)
@@ -344,6 +353,10 @@ class SearchWindow(ProHudDialog):
         item = self.results.currentItem()
         return item.data(Qt.UserRole) if item else None
 
+    def _actionable(self):
+        """当前列表是否属于输入框里的查询；后台刷新期间仍返回 True。"""
+        return self._display_query == self._query_token
+
     @staticmethod
     def is_image(item):
         return bool(item and not item.is_dir and Path(item.path).suffix.lower() in
@@ -351,8 +364,8 @@ class SearchWindow(ProHudDialog):
 
     def _selection_changed(self, *_):
         item = self.current()
-        self.open_btn.setEnabled(item is not None and self._display_token == self.token)
-        self.pin_btn.setEnabled(self._display_token == self.token)
+        self.open_btn.setEnabled(item is not None and self._actionable())
+        self.pin_btn.setEnabled(self._actionable())
         self.pin_btn.setVisible(not self.folder_mode and self.is_image(item))
         if not self.folder_mode:
             action = item.action_type if item else ""
@@ -365,7 +378,7 @@ class SearchWindow(ProHudDialog):
             self._request_preview()
 
     def execute_selected(self):
-        if self._display_token != self.token:
+        if not self._actionable():
             return
         item = self.current()
         if not item:
@@ -402,7 +415,7 @@ class SearchWindow(ProHudDialog):
             self.status.setText("打开失败，文件可能已移动或暂不可访问。")
 
     def pin_selected(self):
-        if self._display_token != self.token:
+        if not self._actionable():
             return
         item = self.current()
         if self.is_image(item):
@@ -413,7 +426,7 @@ class SearchWindow(ProHudDialog):
                 self.status.setText("无法读取这张图片。")
 
     def show_actions(self, point=None):
-        if self.folder_mode or self._display_token != self.token:
+        if self.folder_mode or not self._actionable():
             return
         if point is not None:
             row = self.results.itemAt(point)

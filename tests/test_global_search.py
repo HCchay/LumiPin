@@ -38,8 +38,13 @@ class GlobalSearchTests(unittest.TestCase):
         index = index or self.index
         with closing(index._connect()) as db:
             index._prepare(db)
-            while row := db.execute("SELECT path,recursive FROM pending_dirs ORDER BY rowid LIMIT 1").fetchone():
-                index._scan_directory(db, row[0], bool(row[1]))
+            # 已完成的索引启动时不再递归补扫；这里让延迟的离线变化校验立即到期，模拟“启动并空闲到追平”。
+            index._catchup_due = 0
+            while True:
+                while row := db.execute("SELECT path,recursive FROM pending_dirs ORDER BY rowid LIMIT 1").fetchone():
+                    index._scan_directory(db, row[0], bool(row[1]))
+                if index._verify_due_step(db) is None:
+                    break
             index.count = db.execute("SELECT count(*) FROM files").fetchone()[0]
 
     def search(self, query, **kwargs):

@@ -5,11 +5,32 @@ from pathlib import Path
 import sqlite3
 import time
 
-from .global_index import GlobalFileIndex, _like, _lower_priority
+from .global_index import GlobalFileIndex, MAINTENANCE_DIRS_PER_STEP, _like, _lower_priority
 from .engine import index_connection
 
 
+# name_terms 的索引内容表达式；建表与清空后重建触发器共用同一原文。
+def _search_name(prefix):
+    return (f"{prefix}.name_lower || CASE WHEN instr({prefix}.name_lower,{prefix}.full_pinyin)>0 "
+            f"THEN '' ELSE char(10)||{prefix}.full_pinyin END || "
+            f"CASE WHEN instr({prefix}.name_lower,{prefix}.initials)>0 THEN '' ELSE char(10)||{prefix}.initials END")
+
+
+# 逐行同步全文索引的删除触发器；整库清空时临时去掉，清空后按原文重建。
+_DELETE_TRIGGERS = (f'''CREATE TRIGGER IF NOT EXISTS names_delete AFTER DELETE ON entries BEGIN
+                    INSERT INTO name_terms(name_terms,rowid,search_name) VALUES('delete',old.id,{_search_name('old')});
+                END''', '''CREATE TRIGGER IF NOT EXISTS dirs_delete AFTER DELETE ON directories BEGIN
+                    INSERT INTO directory_terms(directory_terms,rowid,path_lower) VALUES('delete',old.id,old.path_lower);
+                END''')
+
+
+def _phrase(text):
+    return '"' + text.replace('"', '""') + '"'
+
+
 class CompactGlobalFileIndex(GlobalFileIndex):
+    _fts_tables = ('name_terms', 'directory_terms')  # 导入或重建后空闲时分步合并
+
     def _init_db(self):
         _lower_priority()
         if self._startup_cancel and self._startup_cancel.is_set():
@@ -19,7 +40,7 @@ class CompactGlobalFileIndex(GlobalFileIndex):
             db.set_progress_handler(lambda: self.stop_event.is_set() or bool(
                 self._startup_cancel and self._startup_cancel.is_set()),2000)
             db.execute('PRAGMA journal_mode=WAL')
-            db.executescript('''
+            db.executescript(f'''
                 CREATE TABLE IF NOT EXISTS directories(
                     id INTEGER PRIMARY KEY, path TEXT UNIQUE COLLATE NOCASE, path_lower TEXT);
                 CREATE TABLE IF NOT EXISTS entries(
@@ -31,9 +52,7 @@ class CompactGlobalFileIndex(GlobalFileIndex):
                 CREATE TRIGGER IF NOT EXISTS dirs_insert AFTER INSERT ON directories BEGIN
                     INSERT INTO directory_terms(rowid,path_lower) VALUES(new.id,new.path_lower);
                 END;
-                CREATE TRIGGER IF NOT EXISTS dirs_delete AFTER DELETE ON directories BEGIN
-                    INSERT INTO directory_terms(directory_terms,rowid,path_lower) VALUES('delete',old.id,old.path_lower);
-                END;
+                {_DELETE_TRIGGERS[1]};
                 CREATE TABLE IF NOT EXISTS pending_dirs(path TEXT PRIMARY KEY COLLATE NOCASE,recursive INTEGER);
                 CREATE TABLE IF NOT EXISTS directory_state(path TEXT PRIMARY KEY COLLATE NOCASE,mtime_ns INTEGER);
                 CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY,value TEXT);
@@ -46,10 +65,7 @@ class CompactGlobalFileIndex(GlobalFileIndex):
                 {lower_path} || char(10) || e.full_pinyin || char(10) || e.initials AS search_text,e.generation
                 FROM entries e JOIN directories d ON d.id=e.dir_id''')
             # 英文文件名往往已包含完整拼音键/首字母键；重复索引相同字符没有收益。
-            def search_name(prefix):
-                return (f"{prefix}.name_lower || CASE WHEN instr({prefix}.name_lower,{prefix}.full_pinyin)>0 "
-                        f"THEN '' ELSE char(10)||{prefix}.full_pinyin END || "
-                        f"CASE WHEN instr({prefix}.name_lower,{prefix}.initials)>0 THEN '' ELSE char(10)||{prefix}.initials END")
+            search_name = _search_name
             db.execute(f'CREATE VIEW IF NOT EXISTS name_content AS SELECT id AS rowid,{search_name("entries")} AS search_name FROM entries')
             db.executescript(f'''
                 CREATE VIRTUAL TABLE IF NOT EXISTS name_terms USING fts5(
@@ -57,9 +73,7 @@ class CompactGlobalFileIndex(GlobalFileIndex):
                 CREATE TRIGGER IF NOT EXISTS names_insert AFTER INSERT ON entries BEGIN
                     INSERT INTO name_terms(rowid,search_name) VALUES(new.id,{search_name('new')});
                 END;
-                CREATE TRIGGER IF NOT EXISTS names_delete AFTER DELETE ON entries BEGIN
-                    INSERT INTO name_terms(name_terms,rowid,search_name) VALUES('delete',old.id,{search_name('old')});
-                END;
+                {_DELETE_TRIGGERS[0]};
                 CREATE TRIGGER IF NOT EXISTS names_update AFTER UPDATE OF name_lower,full_pinyin,initials ON entries
                 WHEN old.name_lower!=new.name_lower OR old.full_pinyin!=new.full_pinyin OR old.initials!=new.initials BEGIN
                     INSERT INTO name_terms(name_terms,rowid,search_name) VALUES('delete',old.id,{search_name('old')});
@@ -72,14 +86,23 @@ class CompactGlobalFileIndex(GlobalFileIndex):
             ''')
             self.count = db.execute('SELECT count(*) FROM entries').fetchone()[0]
 
-    def _new_generation(self):
-        return time.time_ns()
+    def _new_generation(self, db=None, directory=None):
+        # Windows 上 time_ns 的分辨率可能不足；同一目录两次扫描若取到相同值就认不出已删除的子项。
+        # 进程内严格递增，并高于该目录现有子项的最大值（时钟回拨后也不会撞上旧值）。
+        floor = 0
+        if db is not None and directory is not None:
+            floor = (db.execute('SELECT max(e.generation) FROM entries e JOIN directories d ON d.id=e.dir_id '
+                                'WHERE d.path=?', (directory,)).fetchone()[0] or 0) + 1
+        self._generation = max(time.time_ns(), self._generation + 1, floor)
+        return self._generation
 
     def _upsert_children(self, db, children):
         if not children:
             return
         parents = {row[1] for row in children}
-        db.executemany('INSERT OR IGNORE INTO directories(path,path_lower) VALUES(?,?)',
+        # 目录仅改大小写时更新显示名；path_lower 不随大小写变化，全文索引无需同步。
+        db.executemany('INSERT INTO directories(path,path_lower) VALUES(?,?) ON CONFLICT(path) DO UPDATE '
+                       'SET path=excluded.path WHERE path!=excluded.path COLLATE BINARY',
                        ((path,path.casefold()) for path in parents))
         ids = {path:db.execute('SELECT id FROM directories WHERE path=?',(path,)).fetchone()[0] for path in parents}
         db.executemany('''INSERT INTO entries(dir_id,name,name_lower,full_pinyin,initials,is_dir,generation)
@@ -98,26 +121,75 @@ class CompactGlobalFileIndex(GlobalFileIndex):
         deleted += db.execute("DELETE FROM entries WHERE dir_id IN (SELECT id FROM directories WHERE path=? OR path LIKE ? ESCAPE '\\')",
                               (path,pattern)).rowcount
         self.count -= deleted
+        self._dirty = self._dirty or deleted > 0
         for table in ('directories','pending_dirs','directory_state'):
             db.execute(f"DELETE FROM {table} WHERE path=? OR path LIKE ? ESCAPE '\\'",(path,pattern))
 
-    def _query_source(self, names, long_terms):
+    def _clear_all(self, db):
+        # 不走视图的 INSTEAD OF 触发器逐行删除（慢且留下孤儿目录与全文条目）：在调用方的同一事务内
+        # 先去掉逐行同步全文索引的删除触发器，直接清空底层表，再 delete-all 清空全文索引并按原文重建触发器。
+        removed = db.execute('SELECT count(*) FROM entries').fetchone()[0]
+        db.execute('DELETE FROM directory_state')  # 先执行 DML，确保后续 DDL 处于同一事务
+        db.execute('DROP TRIGGER IF EXISTS names_delete')
+        db.execute('DROP TRIGGER IF EXISTS dirs_delete')
+        db.execute('DELETE FROM entries')
+        db.execute('DELETE FROM directories')
+        for table in ('name_terms', 'directory_terms'):
+            db.execute(f"INSERT INTO {table}({table}) VALUES('delete-all')")
+        for sql in _DELETE_TRIGGERS:
+            db.execute(sql)
+        self._dirty = self._dirty or removed > 0
+
+    def _rename_case(self, db, old_path, new_path):
+        """目录仅改大小写：按 NOCASE 前缀区间同步目录表、校验状态与队列中自身及子孙的路径大小写。"""
+        prefix = old_path.rstrip('\\/') + os.sep
+        upper = prefix[:-1] + chr(ord(os.sep) + 1)
+        for table in ('directories', 'directory_state', 'pending_dirs'):
+            db.execute(f'UPDATE {table} SET path=?||substr(path,?) WHERE path=? OR (path>=? AND path<?)',
+                       (new_path, len(old_path) + 1, old_path, prefix, upper))
+
+    def _gc_step(self, db):
+        """分段回收已没有任何子项的目录记录（触发器同步删除 directory_terms），每步只看一段 id。"""
+        started = time.monotonic()
+        low, high = self._gc_cursor, self._gc_cursor + MAINTENANCE_DIRS_PER_STEP
+        with db:
+            db.execute('DELETE FROM directories WHERE id>? AND id<=? AND NOT EXISTS('
+                       'SELECT 1 FROM entries WHERE dir_id=directories.id)', (low, high))
+        top = db.execute('SELECT max(id) FROM directories').fetchone()[0] or 0
+        self._gc_cursor = None if high >= top else high
+        return time.monotonic() - started
+
+    def _query_source(self, names, long_terms, fragments=()):
         if names or not long_terms:
-            return super()._query_source(names,long_terms)
-        clauses, parameters = [], []
-        for term in long_terms:
-            quoted = '"'+term.replace('"','""')+'"'
-            # 跨“目录/文件名”的片段不能靠单侧全文索引匹配；用目录部分收窄，再由原 LIKE 精确验证。
-            prefix = term.rsplit(os.sep,1)[0] if os.sep in term else term
-            if len(prefix)<3 or '\n' in term:
-                continue  # 短路径片段由原有有时限查询处理，绝不截掉合法候选。
-            path_query = '"'+prefix.replace('"','""')+'"'
-            clauses.append('''f.rowid IN (
-                SELECT rowid FROM name_terms WHERE name_terms MATCH ?
-                UNION SELECT id FROM entries WHERE dir_id IN (
-                    SELECT rowid FROM directory_terms WHERE directory_terms MATCH ?))''')
-            parameters.extend((quoted,path_query))
-        return 'files f',clauses,parameters
+            source, clauses, parameters = super()._query_source(names,long_terms)
+        else:
+            source, clauses, parameters = 'files f', [], []
+            for term in long_terms:
+                if '\n' in term:
+                    continue
+                term = term.casefold()  # 与索引文本及 LIKE 校验一致（如 ß→ss），再拆分目录与末段
+                # 跨“目录/文件名”的片段不能靠单侧全文索引匹配；用目录部分收窄，再由原 LIKE 精确验证。
+                head, separator, tail = term.rpartition(os.sep)
+                prefix = head if separator else term
+                if len(prefix)>=3:
+                    name_query, path_query = _phrase(term), _phrase(prefix)
+                elif separator and len(tail)>=3:
+                    # 目录前缀太短时改用末段：末段必然落在文件名或某一级目录名之内，只收窄不截掉候选。
+                    name_query = path_query = _phrase(tail)
+                else:
+                    continue  # 短路径片段由原有有时限查询处理，绝不截掉合法候选。
+                clauses.append('''f.rowid IN (
+                    SELECT rowid FROM name_terms WHERE name_terms MATCH ?
+                    UNION SELECT id FROM entries WHERE dir_id IN (
+                        SELECT rowid FROM directory_terms WHERE directory_terms MATCH ?))''')
+                parameters.extend((name_query,path_query))
+        usable = [fragment for fragment in fragments if len(fragment)>=3]
+        if usable and not clauses:
+            # 没有其它全文条件时，用最长的目录片段经 directory_terms 收窄；f.parent LIKE 仍逐条精确验证。
+            clauses.append('''f.rowid IN (SELECT id FROM entries WHERE dir_id IN (
+                SELECT rowid FROM directory_terms WHERE directory_terms MATCH ?))''')
+            parameters.append(_phrase(max(usable, key=len)))
+        return source,clauses,parameters
 
     def import_legacy(self, source, progress=None):
         """从一致性只读快照导入，旧库继续服务；调用方须在快照前开启目录通知并在切换前追赶。"""
@@ -130,10 +202,8 @@ class CompactGlobalFileIndex(GlobalFileIndex):
             old.set_progress_handler(cancelled,2000)
             old.execute('BEGIN')
             with db:
-                db.execute('DELETE FROM entries')
-                db.execute('DELETE FROM directories')
                 db.execute('DELETE FROM pending_dirs')
-                db.execute('DELETE FROM directory_state')
+                self._clear_all(db)  # 上次中断的半成品直接清空底层表与全文索引，不逐行删除
                 db.execute("DELETE FROM state WHERE key!='schema_version'")
             rows = old.execute('SELECT path,parent,name,name_lower,full_pinyin,initials,is_dir,search_text,0 FROM files ORDER BY rowid')
             self.count = 0
@@ -152,5 +222,9 @@ class CompactGlobalFileIndex(GlobalFileIndex):
                         db.executemany(f'INSERT OR REPLACE INTO {table} VALUES(?,?)',batch)
                 db.execute("INSERT OR REPLACE INTO state VALUES('schema_version','2')")
                 db.execute("INSERT OR REPLACE INTO state VALUES('import_complete','1')")
+                # 快照与监听之间可能漏掉离线变化：首轮立即做 mtime 校验，校验完成才算就绪；
+                # 导入产生大量全文段，空闲后再分步合并。
+                db.execute("INSERT OR REPLACE INTO state VALUES('catchup_due','now')")
+                db.execute("DELETE FROM state WHERE key IN ('fts_optimized','verify_cursor')")
             old.rollback()
             db.execute('PRAGMA wal_checkpoint(TRUNCATE)')

@@ -39,7 +39,7 @@ class SearchHub(QObject):
         self.window.rejected.connect(self._cancel_save)
         self._pending_image = None
         self._saved_callback = None
-        self._revision = 0
+        self._revision = None
         self._closed = False
         self.command.connect(self._handle_command)
         self.hook = DoubleCtrlHookListener(
@@ -112,10 +112,13 @@ class SearchHub(QObject):
     def _poll(self):
         if self._closed:
             return
-        live = self.service.live
-        if live and live.revision != self._revision:
-            self._revision = live.revision
-            self.window.refresh()
+        # 实时索引与全盘索引的修订一起比较，全局通知失败时也能靠轮询刷新。
+        live, index = self.service.live, self.service.global_index
+        current = (getattr(live, 'revision', None), getattr(index, 'revision', None))
+        if current != self._revision:
+            self._revision = current
+            if live or index:
+                self.window.refresh()
 
     def apply_settings(self):
         settings = self.controller.config.get("Search")

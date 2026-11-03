@@ -164,7 +164,9 @@ class SearchService(QObject):
                 self.global_index = GlobalFileIndex(
                     self.engine.db_path.parent / "global.db", exclude_rules=settings["exclude_rules"],
                     status=lambda text: None if self.closed.is_set() else self.statusChanged.emit(text),
-                    changed=lambda: None if self.closed.is_set() else self.indexChanged.emit(), cancel=self.closed)
+                    changed=lambda: None if self.closed.is_set() else self.indexChanged.emit(), cancel=self.closed,
+                    # 全盘索引的变化通知失败时同样回退到修订轮询，避免结果停在旧状态。
+                    notification_failed=lambda: None if self.closed.is_set() else self.liveNotificationFailed.emit())
                 self.global_index.start()
                 if self.closed.is_set():
                     self.global_index.stop()

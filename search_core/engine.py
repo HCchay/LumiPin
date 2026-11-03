@@ -61,6 +61,16 @@ def index_connection(*args, **kwargs):
     finally:
         conn.close()
 
+
+def is_utf8_encodable(text: str) -> bool:
+    """SQLite 绑定参数必须是合法 UTF-8；含孤立代理（lone surrogate）的文件名无法写入，需在入库前跳过。"""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 try:
     from pypinyin import Style, lazy_pinyin
     HAS_PYPINYIN = True
@@ -1260,6 +1270,7 @@ class FileSearchEngine:
         t0 = time.perf_counter()
         new_entries: List[IndexEntry] = []
         seen_paths = set()
+        unencodable: List[str] = []  # 无法写入 SQLite 的路径（含孤立代理），重建结束后汇总记一条日志
 
         def _scan_dir(root_path: Path, max_depth: int, is_start_menu: bool) -> None:
             stack: List[Tuple[str, int]] = [(str(root_path), 0)]
@@ -1274,6 +1285,10 @@ class FileSearchEngine:
                             if name.startswith("."):
                                 continue
                             full_path = entry.path
+                            if not is_utf8_encodable(full_path):
+                                # 跳过该条目（目录也不再深入），其余照常收录，不让一个名称拖垮整次重建。
+                                unencodable.append(full_path)
+                                continue
                             if not self.is_indexable_path(full_path):
                                 continue
                             if full_path in seen_paths:
@@ -1349,6 +1364,9 @@ class FileSearchEngine:
         for root in self.custom_roots:
             is_sm = "start menu" in str(root).lower()
             _scan_dir(root, max_depth=5 if is_sm else 4, is_start_menu=is_sm)
+        if unencodable:
+            logging.warning("索引重建跳过 %d 个无法用 UTF-8 编码的名称（含孤立代理），示例：%r",
+                            len(unencodable), unencodable[0])
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if self.cancel_event.is_set():

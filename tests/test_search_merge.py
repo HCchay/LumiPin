@@ -398,6 +398,20 @@ class InteractionTests(unittest.TestCase):
         self.window._received(self.window.token, items)
         self.assertEqual(self.window.current().path, chosen)
 
+    def test_refresh_keeps_selection_moved_while_waiting(self):
+        self.window.show()
+        items = self.feed("素材")
+        QTest.keyClick(self.window.query, Qt.Key_Down)
+        before = self.window.current().path
+        self.window.refresh()  # 索引变化：记下此刻的选中项并重新查询
+        self.window.debounce.stop()
+        for _ in range(3):  # 回包到达前用户继续移动选择
+            QTest.keyClick(self.window.query, Qt.Key_Down)
+        chosen = self.window.current().path
+        self.assertNotEqual(chosen, before)
+        self.window._received(self.window.token, items)
+        self.assertEqual(self.window.current().path, chosen)  # 保留用户新选的项，不跳回刷新前的位置
+
     def test_stale_query_and_menu_updates(self):
         old = self.feed("素材")
         token = self.window.token
@@ -416,6 +430,24 @@ class InteractionTests(unittest.TestCase):
     def test_search_image_pins_selected_file(self):
         self.feed("参考图")
         self.window.pin_selected()
+        self.assertEqual(self.pins, [str(self.image_path)])
+
+    def test_background_refresh_keeps_current_results_actionable(self):
+        self.window.show()
+        self.feed("参考图")
+        self.window.refresh()  # 全盘索引变化：只更换请求序号，新回包到达前当前列表仍可操作
+        self.window.debounce.stop()
+        self.assertNotEqual(self.window.token, self.window._display_token)
+        self.assertTrue(self.window.pin_btn.isEnabled())
+        self.window.pin_selected()
+        self.assertEqual(self.pins, [str(self.image_path)])
+        self.window.query.setText("素材")  # 查询文本变化后，旧列表不能再执行
+        self.window.debounce.stop()
+        self.assertFalse(self.window.pin_btn.isEnabled())
+        with patch("search_ui.ShellInterop.execute_item", return_value=True) as execute:
+            self.window.pin_selected()
+            self.window.execute_selected()
+        execute.assert_not_called()
         self.assertEqual(self.pins, [str(self.image_path)])
 
     def show_scope(self, scope, query=""):

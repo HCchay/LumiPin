@@ -47,7 +47,7 @@ def _is_ready(path):
 
 
 class MigratingGlobalIndex:
-    def __init__(self,db_path,roots=None,exclude_rules=(),status=None,changed=None,cancel=None):
+    def __init__(self,db_path,roots=None,exclude_rules=(),status=None,changed=None,cancel=None,notification_failed=None):
         self.legacy_path=Path(db_path)
         self.compact_path=self.legacy_path.with_name(self.legacy_path.stem+'-v2.db')
         self.stop_event=threading.Event()
@@ -56,10 +56,13 @@ class MigratingGlobalIndex:
         self._migration_thread=None
         self._pending=None
         self._inflight={}
+        self._switches=0  # 切换到新库的次数；与当前索引的 revision 组成轮询比较值
         self.migration_error=None
         self._status=status or (lambda text:None)
         self._changed=changed or (lambda:None)
-        self._arguments=dict(roots=roots,exclude_rules=exclude_rules,status=status,changed=changed,cancel=self.stop_event)
+        self._notification_failed=notification_failed
+        self._arguments=dict(roots=roots,exclude_rules=exclude_rules,status=status,changed=changed,cancel=self.stop_event,
+                             notification_failed=notification_failed)
         legacy_mode=os.environ.get('LUMIPIN_LEGACY_INDEX')=='1'
         use_compact=not legacy_mode and (_is_ready(self.compact_path) or not self.legacy_path.exists())
         self._active=(_ReadyIndex(self.compact_path,**self._arguments) if use_compact
@@ -69,6 +72,11 @@ class MigratingGlobalIndex:
     @property
     def schema_version(self):
         return 2 if isinstance(self._active,CompactGlobalFileIndex) else 1
+
+    @property
+    def revision(self):
+        # 切换新库后计数也要变化，避免新旧索引恰好同号时轮询回退认不出结果已变。
+        return (self._switches,self._active.revision)
 
     def __getattr__(self,name):
         # 旧查询界面的状态字段继续来自当前服务查询的索引。
@@ -141,13 +149,23 @@ class MigratingGlobalIndex:
                 if self._cancelled():
                     return
                 old,self._active=self._active,new
+                self._switches+=1
                 self._pending=None
             # 已经开始的旧查询先交付完毕，不能因切换把它取消为空结果。
             while self._inflight.get(old,0) and not self._cancelled():
                 self.stop_event.wait(.02)
             old.stop()
             self._status(new.status_text+' · 精简索引已启用，旧库保留')
-            self._changed()
+            try:
+                self._changed()
+            except Exception:
+                # 切换已经完成；通知失败只影响界面刷新，交给调用方改用轮询，不能误报为迁移失败。
+                log.warning('精简索引已启用，但结果刷新通知失败',exc_info=True)
+                if self._notification_failed:
+                    try:
+                        self._notification_failed()
+                    except Exception:
+                        log.exception('无法启用索引通知回退')
         except Exception as exc:
             if not self._cancelled():
                 self.migration_error=str(exc)
