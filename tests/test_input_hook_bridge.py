@@ -99,6 +99,21 @@ class PureLogicTests(unittest.TestCase):
         self.assertEqual(input_hook_host.hooks_look_removed(wrap, wrap - 100, (wrap - 5000) & 0xFFFFFFFF,
                                                            (wrap - 6000) & 0xFFFFFFFF, False), "input_missed")
 
+    def test_input_hidden_from_hooks_follows_integrity_levels(self):
+        medium, high = 0x2000, 0x3000
+        hidden = input_hook_host.input_hidden_from_hooks
+        self.assertTrue(hidden(medium, high))      # 以管理员身份运行的窗口
+        self.assertTrue(hidden(medium, None))      # 读不到级别（受保护进程等）
+        self.assertFalse(hidden(medium, medium))
+        self.assertFalse(hidden(medium, 0x1000))   # 低完整性（沙盒进程）的输入照样经过钩子
+        self.assertFalse(hidden(high, high))       # 本进程也以管理员身份运行
+        self.assertTrue(hidden(high, 0x4000))
+
+    def test_newer_tick_handles_wraparound(self):
+        self.assertEqual(input_hook_host.newer_tick(10_000, 9_000, 4_000), 9_000)
+        self.assertEqual(input_hook_host.newer_tick(5, 0xFFFFFFF0, 2), 2)
+        self.assertEqual(input_hook_host.newer_tick(5, 0xFFFFFFE0, 0xFFFFFFF0), 0xFFFFFFF0)
+
     def test_host_never_imports_qt(self):
         code = "import sys; import input_hook_host; print('PyQt5' in sys.modules, 'numpy' in sys.modules)"
         out = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), capture_output=True, text=True, timeout=30)
@@ -170,6 +185,66 @@ class HostCallbackTests(unittest.TestCase):
             self.host.emit(("n", i))
         self.assertEqual(self.host.dropped, 44)
         self.assertEqual(self.drain()[-1], ("n", 299))
+
+    def test_process_integrity_and_exe_of_current_process(self):
+        level = input_hook_host.process_integrity(os.getpid())
+        self.assertIsInstance(level, int)
+        self.assertGreaterEqual(level, 0x1000)
+        self.assertIsNone(input_hook_host.process_integrity(0))
+        self.assertTrue(input_hook_host.process_exe(os.getpid()).endswith(".exe"))
+        self.assertEqual(input_hook_host.process_exe(0), "")
+
+    def test_input_hidden_checks_foreground_then_cursor(self):
+        levels = {11: (100, 0x2000), 22: (200, 0x3000), 33: (300, None)}
+        self.host.own_level = 0x2000
+        self.host._window_level = lambda hwnd: levels[hwnd]
+        user32 = input_hook_host.user32
+
+        def run(foreground, under):
+            with patch.object(user32, "GetForegroundWindow", return_value=foreground), \
+                    patch.object(user32, "GetCursorPos", return_value=True), \
+                    patch.object(user32, "WindowFromPoint", return_value=under):
+                return self.host._input_hidden()
+
+        self.assertIsNone(run(11, 11))
+        self.assertEqual(run(22, 11), ("前台", 200, 0x3000))     # 键盘输入发往管理员窗口
+        self.assertEqual(run(11, 22), ("光标下", 200, 0x3000))   # 鼠标输入发往管理员窗口
+        self.assertEqual(run(33, 11), ("前台", 300, None))
+        self.assertEqual(run(0, 11), ("前台", 0, None))          # 锁屏 / UAC 安全桌面
+        self.assertIsNone(run(11, 0))                            # 光标下取不到窗口时只看前台
+        self.assertFalse(self.host._hidden_failed)
+
+    def test_removal_reason_skips_input_hidden_from_hooks(self):
+        now = 100_000
+        self.host.kb_tick = self.host.mouse_tick = now - 6000
+        hidden = [("前台", 200, 0x3000)]
+        self.host._input_hidden = lambda: hidden[0]
+        with patch.object(input_hook_host, "process_exe", return_value="game.exe"):
+            # 输入发往管理员窗口：钩子本来看不到，不判定失效，同一进程只记一次日志。
+            with self.assertLogs("lumipin.input_hook_host", "INFO") as logs:
+                self.assertEqual(self.host._removal_reason(now, now - 100, False), "")
+            self.assertIn("game.exe", logs.output[0])
+            with self.assertNoLogs("lumipin.input_hook_host", "INFO"):
+                self.assertEqual(self.host._removal_reason(now + 500, now + 400, True), "")
+        # 刚切回普通窗口：离开前的输入（如 Alt+Tab）同样没经过钩子，仍不判定。
+        hidden[0] = None
+        self.assertEqual(self.host._removal_reason(now + 1500, now + 1000, False), "")
+        # 离开 3 秒以上后的新输入仍没被钩子看到：照常判定失效。
+        self.assertEqual(self.host._removal_reason(now + 7000, now + 6500, False), "input_missed")
+        # 从未遇到这类窗口时，与 hooks_look_removed 一致。
+        self.host._hidden_tick = None
+        self.assertEqual(self.host._removal_reason(now, now - 100, False), "input_missed")
+        # 记录超过保留时长后清除。
+        self.host._hidden_tick = now
+        self.assertEqual(self.host._removal_reason(now + 70_000, now + 69_900, False), "input_missed")
+        self.assertIsNone(self.host._hidden_tick)
+
+    def test_uninstall_reports_handles_that_could_not_be_removed(self):
+        self.host.kb_hook, self.host.mouse_hook = 1, 2
+        with patch.object(input_hook_host.user32, "UnhookWindowsHookEx", side_effect=lambda hook: hook == 1):
+            self.assertEqual(self.host._uninstall(), ["鼠标"])
+        self.assertIsNone(self.host.kb_hook)
+        self.assertIsNone(self.host.mouse_hook)
 
 
 class BridgeTests(unittest.TestCase):

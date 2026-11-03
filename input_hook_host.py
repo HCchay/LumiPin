@@ -5,6 +5,7 @@
 - 发送线程把事件、心跳（回调耗时 P50 / P99 / 最大值、丢弃数、重装次数）写入命名管道；
 - 主线程接收主进程同步过来的状态（动作台是否可用 / 是否可见 / 侧键配置等）；
 - watchdog 检测"进程还活着，但钩子已被系统静默移除"的情况并自动重装；
+  前台或光标下是更高权限（UIPI）窗口、锁屏等情况，输入本来就不经过钩子，不据此判定；
 - 父进程退出时立即自行退出。
 
 启动方式（由 input_hook_client 负责）：
@@ -31,9 +32,16 @@ log = logging.getLogger("lumipin.input_hook_host")
 WH_KEYBOARD_LL, WH_MOUSE_LL = 13, 14
 WM_QUIT = 0x0012
 LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED = 0x1, 0x2
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TOKEN_QUERY = 0x0008
+TOKEN_INTEGRITY_LEVEL = 25  # TOKEN_INFORMATION_CLASS.TokenIntegrityLevel
+MEDIUM_INTEGRITY = 0x2000
+# 离开更高权限窗口后，按"离开时刻"重新计算输入是否被钩子看到；超过该时长后清除记录。
+HIDDEN_MEMORY_MS = 60_000
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
 HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
@@ -112,6 +120,14 @@ def _bind():
     ):
         fn = getattr(kernel32, name)
         fn.argtypes, fn.restype = args, result
+    for name, args, result in (
+        ("OpenProcessToken", [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)], wintypes.BOOL),
+        ("GetTokenInformation", [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
+        ("GetSidSubAuthorityCount", [ctypes.c_void_p], ctypes.POINTER(ctypes.c_ubyte)),
+        ("GetSidSubAuthority", [ctypes.c_void_p, wintypes.DWORD], ctypes.POINTER(wintypes.DWORD)),
+    ):
+        fn = getattr(advapi32, name)
+        fn.argtypes, fn.restype = args, result
 
 
 def tick_age(now, then):
@@ -133,6 +149,60 @@ def hooks_look_removed(now, last_input, kb_tick, mouse_tick, cursor_moved, grace
     if cursor_moved and input_age + grace_ms < mouse_age:
         return "mouse_missed"
     return ""
+
+
+def newer_tick(now, *ticks):
+    """返回距 now 最近的一个 GetTickCount 值（按回绕后的毫秒差比较）。"""
+    return min(ticks, key=lambda tick: tick_age(now, tick))
+
+
+def input_hidden_from_hooks(own_level, level):
+    """UIPI：普通权限进程的低级钩子看不到发往更高完整性级别窗口的输入（纯函数，便于测试）。
+
+    读不到级别（如受保护进程）时按"看不到"处理：宁可少判一次，也不在用户操作时反复重装。
+    """
+    return level is None or level > own_level
+
+
+def process_integrity(pid):
+    """读取进程令牌的完整性级别 RID（低 0x1000 / 中 0x2000 / 高 0x3000 / 系统 0x4000），失败返回 None。"""
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(handle, TOKEN_QUERY, ctypes.byref(token)):
+            return None
+        try:
+            raw = (ctypes.c_byte * 256)()
+            need = wintypes.DWORD()
+            if not advapi32.GetTokenInformation(token, TOKEN_INTEGRITY_LEVEL, raw, ctypes.sizeof(raw),
+                                                ctypes.byref(need)):
+                return None
+            # TOKEN_MANDATORY_LABEL 开头是指向同一缓冲区内 SID 的指针，SID 的最后一个子授权就是级别。
+            sid = ctypes.cast(raw, ctypes.POINTER(ctypes.c_void_p))[0]
+            count = advapi32.GetSidSubAuthorityCount(sid)[0]
+            if not count:
+                return None
+            return int(advapi32.GetSidSubAuthority(sid, count - 1)[0])
+        finally:
+            kernel32.CloseHandle(token)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def process_exe(pid):
+    """返回进程映像文件名（小写），失败返回空串。"""
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        buffer, size = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+            return os.path.basename(buffer.value).casefold()
+        return ""
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 class HookHost:
@@ -166,6 +236,12 @@ class HookHost:
         self.conn = None
         self._stall_ms = int(os.environ.get("LUMIPIN_HOOK_TEST_STALL_MS", "0") or 0)
         self._stall_after = time.monotonic() + 1.0
+        # 权限隔离（UIPI）：用于排除"输入发往更高权限窗口、本来就不经过钩子"的情况，仅 watchdog 线程使用。
+        self.own_level = None
+        self._level_memo = {}
+        self._hidden_tick = None
+        self._hidden_logged = set()
+        self._hidden_failed = False
         self._kb_proc = HOOKPROC(self._keyboard_guarded)
         self._mouse_proc = HOOKPROC(self._mouse_guarded)
 
@@ -193,15 +269,7 @@ class HookHost:
         pid = pid.value
         identity, exe = self._exe_cache
         if identity != (hwnd, pid):
-            exe = ""
-            handle = kernel32.OpenProcess(0x1000, False, pid)
-            if handle:
-                try:
-                    buffer, size = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
-                    if kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
-                        exe = os.path.basename(buffer.value).casefold()
-                finally:
-                    kernel32.CloseHandle(handle)
+            exe = process_exe(pid)
             self._exe_cache = ((hwnd, pid), exe)
         title = ctypes.create_unicode_buffer(512)
         user32.GetWindowTextW(hwnd, title, 512)
@@ -315,12 +383,16 @@ class HookHost:
             log.error("鼠标钩子注册失败：%s", ctypes.WinError(ctypes.get_last_error()))
 
     def _uninstall(self):
-        for attr in ("kb_hook", "mouse_hook"):
+        """卸载两个钩子，返回卸载失败的钩子名称（便于在日志里区分"真被移除"与"其实仍有效"）。"""
+        failed = []
+        for attr, label in (("kb_hook", "键盘"), ("mouse_hook", "鼠标")):
             hook = getattr(self, attr)
             if hook:
                 # 已被系统移除的句柄卸载会失败，忽略即可。
-                user32.UnhookWindowsHookEx(hook)
+                if not user32.UnhookWindowsHookEx(hook):
+                    failed.append(label)
             setattr(self, attr, None)
+        return failed
 
     def command(self, name):
         """向钩子线程下达指令（reinstall / test_drop / quit）。
@@ -343,7 +415,7 @@ class HookHost:
                 user32.UnhookWindowsHookEx(self.mouse_hook)
                 log.info("测试：已模拟鼠标钩子被系统静默移除")
             elif name == "reinstall":
-                self._uninstall()
+                failed = self._uninstall()
                 self._install()
                 now = kernel32.GetTickCount()
                 self.kb_tick = self.mouse_tick = now
@@ -351,7 +423,8 @@ class HookHost:
                 if user32.GetCursorPos(ctypes.byref(point)):
                     self.mouse_point = (point.x, point.y)
                 self.reinstalls += 1
-                log.warning("检测到输入钩子可能被系统移除，已重新注册（第 %d 次）", self.reinstalls)
+                log.warning("检测到输入钩子可能被系统移除，已重新注册（第 %d 次；旧句柄卸载失败：%s）",
+                            self.reinstalls, "、".join(failed) or "无")
         return True
 
     def hook_thread(self):
@@ -382,6 +455,87 @@ class HookHost:
                 self.replay_right()
             self.gesture.right = None
 
+    # ------------------------------------------------------------------ 权限隔离（UIPI）
+    def _own_level(self):
+        if self.own_level is None:
+            self.own_level = process_integrity(os.getpid()) or MEDIUM_INTEGRITY
+        return self.own_level
+
+    def _window_level(self, hwnd):
+        """返回 (PID, 完整性级别)；按 (窗口, PID) 缓存，避免每秒重复打开进程。"""
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        key = (int(hwnd), pid.value)
+        if key not in self._level_memo:
+            if len(self._level_memo) >= 64:
+                self._level_memo.clear()
+            self._level_memo[key] = process_integrity(pid.value) if pid.value else None
+        return pid.value, self._level_memo[key]
+
+    def _input_hidden(self):
+        """当前输入是否可能不经过本进程的钩子；是则返回 (位置, PID, 级别)，否则返回 None。
+
+        - 前台为空：锁屏、UAC 安全桌面等，输入发生在别的桌面上；
+        - 前台窗口（键盘输入）或光标下窗口（鼠标输入）属于更高完整性级别的进程，
+          如以管理员身份运行的游戏、任务管理器：UIPI 不把这部分输入交给普通权限进程的
+          低级钩子，但 GetLastInputInfo 照样会更新。
+        """
+        try:
+            own = self._own_level()
+            hwnd = user32.GetForegroundWindow() or 0
+            if not hwnd:
+                return ("前台", 0, None)
+            pid, level = self._window_level(hwnd)
+            if input_hidden_from_hooks(own, level):
+                return ("前台", pid, level)
+            point = wintypes.POINT()
+            if user32.GetCursorPos(ctypes.byref(point)):
+                under = user32.WindowFromPoint(point) or 0
+                if under:
+                    pid, level = self._window_level(under)
+                    if input_hidden_from_hooks(own, level):
+                        return ("光标下", pid, level)
+        except Exception:
+            if not self._hidden_failed:
+                self._hidden_failed = True
+                log.exception("读取窗口完整性级别失败，按原规则判断钩子状态")
+        return None
+
+    def _removal_reason(self, now, last_input, moved):
+        """在 hooks_look_removed 的基础上，排除"输入本来就不经过钩子"的情况，返回判定原因。
+
+        不排除的话，用户在管理员权限窗口里操作时，watchdog 会每 10 秒误判一次并重装钩子。
+        """
+        hidden = self._input_hidden()
+        if hidden:
+            self._hidden_tick = now
+            if hooks_look_removed(now, last_input, self.kb_tick, self.mouse_tick, moved):
+                self._log_hidden(hidden)
+            return ""
+        kb_tick, mouse_tick = self.kb_tick, self.mouse_tick
+        if self._hidden_tick is not None:
+            if tick_age(now, self._hidden_tick) > HIDDEN_MEMORY_MS:
+                self._hidden_tick = None
+            else:
+                # 刚离开这类窗口：离开前的输入（含切换窗口的按键）同样没经过钩子，只按离开之后的输入判断。
+                kb_tick = newer_tick(now, kb_tick, self._hidden_tick)
+                mouse_tick = newer_tick(now, mouse_tick, self._hidden_tick)
+        return hooks_look_removed(now, last_input, kb_tick, mouse_tick, moved)
+
+    def _log_hidden(self, hidden):
+        """同一进程只记录一次，避免长时间停留在这类窗口时刷屏。"""
+        where, pid, level = hidden
+        if pid in self._hidden_logged:
+            return
+        if len(self._hidden_logged) >= 64:
+            self._hidden_logged.clear()
+        self._hidden_logged.add(pid)
+        if not pid:
+            log.info("前台窗口为空（锁屏或安全桌面），这段时间的输入不经过钩子，暂不判定钩子失效")
+            return
+        log.info("%s窗口所属进程 %s（PID %d，完整性级别 %s）权限高于本进程（%#x），其输入不经过钩子，暂不判定钩子失效",
+                 where, process_exe(pid) or "未知", pid, "未知" if level is None else hex(level), self._own_level())
+
     # ------------------------------------------------------------------ 监视线程
     def watchdog(self):
         last_reinstall = 0.0
@@ -399,7 +553,7 @@ class HookHost:
             if not user32.GetLastInputInfo(ctypes.byref(info)):
                 continue
             moved = bool(user32.GetCursorPos(ctypes.byref(point))) and (point.x, point.y) != self.mouse_point
-            reason = hooks_look_removed(kernel32.GetTickCount(), info.dwTime, self.kb_tick, self.mouse_tick, moved)
+            reason = self._removal_reason(kernel32.GetTickCount(), info.dwTime, moved)
             missing = not self.kb_hook or not self.mouse_hook
             # 连续两次判定才重装，避免"输入刚发生、回调还没来得及执行"的瞬间误判。
             suspect = suspect + 1 if (reason or missing) else 0
