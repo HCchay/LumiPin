@@ -36,8 +36,6 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
 TOKEN_INTEGRITY_LEVEL = 25  # TOKEN_INFORMATION_CLASS.TokenIntegrityLevel
 MEDIUM_INTEGRITY = 0x2000
-# 离开更高权限窗口后，按"离开时刻"重新计算输入是否被钩子看到；超过该时长后清除记录。
-HIDDEN_MEMORY_MS = 60_000
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -239,7 +237,11 @@ class HookHost:
         # 权限隔离（UIPI）：用于排除"输入发往更高权限窗口、本来就不经过钩子"的情况，仅 watchdog 线程使用。
         self.own_level = None
         self._level_memo = {}
+        # 离开这类窗口后的判定基准：基准时刻、当时的光标位置、上一次采样是否仍处于隐藏状态。
+        # 一直保留到鼠标钩子在基准之后看到输入为止（之后基准不再影响判定）。
         self._hidden_tick = None
+        self._hidden_point = None
+        self._hidden_active = False
         self._hidden_logged = set()
         self._hidden_failed = False
         self._kb_proc = HOOKPROC(self._keyboard_guarded)
@@ -501,25 +503,41 @@ class HookHost:
                 log.exception("读取窗口完整性级别失败，按原规则判断钩子状态")
         return None
 
-    def _removal_reason(self, now, last_input, moved):
+    def _removal_reason(self, now, last_input, moved, point=None):
         """在 hooks_look_removed 的基础上，排除"输入本来就不经过钩子"的情况，返回判定原因。
 
         不排除的话，用户在管理员权限窗口里操作时，watchdog 会每 10 秒误判一次并重装钩子。
+        point 为本次采样的光标位置（watchdog 传入，省略时沿用传入的 moved）。
         """
         hidden = self._input_hidden()
         if hidden:
-            self._hidden_tick = now
+            # 这段时间的输入不经过钩子：把本次采样记为基准，离开后只按基准之后的输入判断。
+            self._hidden_tick, self._hidden_active = now, True
+            if point is not None:
+                self._hidden_point = point
             if hooks_look_removed(now, last_input, self.kb_tick, self.mouse_tick, moved):
                 self._log_hidden(hidden)
             return ""
+        if self._hidden_active:
+            # 刚离开：上一次采样到真正离开之间的输入（含切换窗口的按键、鼠标移动）同样没经过钩子，
+            # 基准顺延到离开后的第一次采样。
+            self._hidden_tick, self._hidden_active = now, False
+            if point is not None:
+                self._hidden_point = point
         kb_tick, mouse_tick = self.kb_tick, self.mouse_tick
         if self._hidden_tick is not None:
-            if tick_age(now, self._hidden_tick) > HIDDEN_MEMORY_MS:
-                self._hidden_tick = None
+            if newer_tick(now, mouse_tick, self._hidden_tick) != self._hidden_tick:
+                # 鼠标钩子在基准之后已看到输入：基准不再影响判定（键盘一侧也已被更新的鼠标时刻覆盖），清除。
+                # 不按时长清除：离开后长时间无操作时，GetLastInputInfo 仍停留在隐藏期间的输入上，
+                # 改回旧的钩子时刻比较会误判为"输入被漏看"。
+                self._hidden_tick = self._hidden_point = None
             else:
-                # 刚离开这类窗口：离开前的输入（含切换窗口的按键）同样没经过钩子，只按离开之后的输入判断。
                 kb_tick = newer_tick(now, kb_tick, self._hidden_tick)
-                mouse_tick = newer_tick(now, mouse_tick, self._hidden_tick)
+                mouse_tick = self._hidden_tick
+                if point is not None and self._hidden_point is not None:
+                    # 鼠标钩子在基准之后还没看到输入：光标是否移动以基准时的位置为准，
+                    # 避免把隐藏期间（钩子看不到）的移动，算成离开后只用键盘时鼠标钩子漏看。
+                    moved = point != self._hidden_point
         return hooks_look_removed(now, last_input, kb_tick, mouse_tick, moved)
 
     def _log_hidden(self, hidden):
@@ -552,8 +570,9 @@ class HookHost:
                 self.command("test_drop")
             if not user32.GetLastInputInfo(ctypes.byref(info)):
                 continue
-            moved = bool(user32.GetCursorPos(ctypes.byref(point))) and (point.x, point.y) != self.mouse_point
-            reason = self._removal_reason(kernel32.GetTickCount(), info.dwTime, moved)
+            cursor = (point.x, point.y) if user32.GetCursorPos(ctypes.byref(point)) else None
+            moved = cursor is not None and cursor != self.mouse_point
+            reason = self._removal_reason(kernel32.GetTickCount(), info.dwTime, moved, cursor)
             missing = not self.kb_hook or not self.mouse_hook
             # 连续两次判定才重装，避免"输入刚发生、回调还没来得及执行"的瞬间误判。
             suspect = suspect + 1 if (reason or missing) else 0

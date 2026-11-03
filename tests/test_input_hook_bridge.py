@@ -234,10 +234,40 @@ class HostCallbackTests(unittest.TestCase):
         # 从未遇到这类窗口时，与 hooks_look_removed 一致。
         self.host._hidden_tick = None
         self.assertEqual(self.host._removal_reason(now, now - 100, False), "input_missed")
-        # 记录超过保留时长后清除。
+        # 离开后长时间无操作：GetLastInputInfo 仍停留在隐藏期间的输入上，不能因时间久了就判定失效。
         self.host._hidden_tick = now
+        self.assertEqual(self.host._removal_reason(now + 70_000, now - 500, False), "")
+        # 基准之后的新输入仍没被钩子看到：照常判定失效，基准保留。
+        self.assertEqual(self.host._removal_reason(now + 70_000, now + 69_900, False), "input_missed")
+        self.assertEqual(self.host._hidden_tick, now)
+        # 鼠标钩子在基准之后已看到输入：基准不再影响判定，清除。
+        self.host.mouse_tick = now + 1000
         self.assertEqual(self.host._removal_reason(now + 70_000, now + 69_900, False), "input_missed")
         self.assertIsNone(self.host._hidden_tick)
+
+    def test_removal_reason_uses_cursor_at_leave_time_until_mouse_hook_sees_input(self):
+        now = 100_000
+        self.host.kb_tick = self.host.mouse_tick = now - 6000
+        self.host.mouse_point = (10, 10)
+        hidden = [("前台", 200, 0x3000)]
+        self.host._input_hidden = lambda: hidden[0]
+        self.host._log_hidden = lambda info: None
+        # 在管理员窗口里移动鼠标：钩子看不到，mouse_point 仍是进入前的位置。
+        self.assertEqual(self.host._removal_reason(now, now - 100, True, (480, 290)), "")
+        hidden[0] = None
+        # 离开后的第一次采样：光标停在 (500, 300)，以这一刻为基准（覆盖上次采样到离开之间的移动）。
+        self.assertEqual(self.host._removal_reason(now + 1000, now + 900, True, (500, 300)), "")
+        self.assertEqual((self.host._hidden_tick, self.host._hidden_point), (now + 1000, (500, 300)))
+        # 切回普通窗口后只用键盘：键盘钩子看到了输入，光标没再动，不算鼠标钩子漏看。
+        self.host.kb_tick = now + 9000
+        self.assertEqual(self.host._removal_reason(now + 9000, now + 9000, True, (500, 300)), "")
+        # 离开之后光标又动了、鼠标钩子却没看到：照常判定鼠标钩子失效。
+        self.assertEqual(self.host._removal_reason(now + 9000, now + 9000, True, (520, 300)), "mouse_missed")
+        # 鼠标钩子看到新输入后清除基准，回到按 mouse_point 判断。
+        self.host.mouse_tick, self.host.mouse_point = now + 9500, (520, 300)
+        self.assertEqual(self.host._removal_reason(now + 9600, now + 9500, False, (520, 300)), "")
+        self.assertIsNone(self.host._hidden_tick)
+        self.assertIsNone(self.host._hidden_point)
 
     def test_uninstall_reports_handles_that_could_not_be_removed(self):
         self.host.kb_hook, self.host.mouse_hook = 1, 2
