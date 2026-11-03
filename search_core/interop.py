@@ -1409,6 +1409,11 @@ class FileDialogAutoSwitchMonitor:
         # 系统事件等待器；在监控线程上创建，None 表示固定间隔轮询
         self._waiter: Optional[_WinEventWaiter] = None
         self._burst_until: float = 0.0
+        # 标题事件订阅失败只影响「Explorer 内切换目录」这一项：记录失败的进程与重试时间，
+        # 前台切换、对话框出现等其他事件订阅照常保留。
+        self._name_failed_pid: int = 0
+        self._name_retry_after: float = 0.0
+        self._explorer_untracked: bool = False
 
     def start(self) -> None:
         if self._running:
@@ -1431,6 +1436,10 @@ class FileDialogAutoSwitchMonitor:
     # 事件唤醒后再高频跟随一小段时间：对话框刚显示时子控件可能还没建好，
     # 第一轮可能识别不到，短时间内多看几轮更稳妥。
     EVENT_BURST_S = 1.2
+    # 前台是 Explorer、但标题事件订阅失败时，用较短间隔兜底感知目录切换。
+    EXPLORER_UNTRACKED_INTERVAL_S = 0.5
+    # 同一 Explorer 进程订阅失败后，隔一段时间再重试，避免每轮都调用 SetWinEventHook。
+    NAME_HOOK_RETRY_S = 30.0
 
     def _setup_waiter(self) -> None:
         """在监控线程上安装 WinEvent 钩子；设置 LUMIPIN_POLLING=1 或安装失败时回到固定轮询。"""
@@ -1466,8 +1475,13 @@ class FileDialogAutoSwitchMonitor:
         logging.warning("对话框跟随：%s，回到固定 150 ms 轮询", reason)
 
     def _track_foreground_explorer(self, fg_hwnd: int, fg_cls: str) -> None:
-        """前台是 Explorer 时订阅其进程的标题变化（切换目录 / 标签页），否则取消订阅。"""
+        """前台是 Explorer 时订阅其进程的标题变化（切换目录 / 标签页），否则取消订阅。
+
+        订阅失败时只放弃这一项：前台切换与对话框出现事件继续生效，
+        前台停留在该 Explorer 期间改用较短间隔兜底；冷却后再重试订阅。
+        """
         waiter = self._waiter
+        self._explorer_untracked = False
         if waiter is None:
             return
         process_id = 0
@@ -1475,10 +1489,24 @@ class FileDialogAutoSwitchMonitor:
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(wintypes.HWND(fg_hwnd), ctypes.byref(pid))
             process_id = int(pid.value)
+        if (process_id and process_id == self._name_failed_pid
+                and time.monotonic() < self._name_retry_after):
+            # 冷却期内不重复订阅；同时释放可能残留的其他进程订阅。
+            self._explorer_untracked = True
+            process_id = 0
         try:
             waiter.track_explorer(process_id)
         except OSError:
-            self._fallback_to_polling("Explorer 标题事件订阅失败")
+            self._name_failed_pid = process_id
+            self._name_retry_after = time.monotonic() + self.NAME_HOOK_RETRY_S
+            self._explorer_untracked = True
+            logging.warning(
+                "对话框跟随：Explorer 标题事件订阅失败，仅这一项改为 %.1f 秒检查，%d 秒后重试",
+                self.EXPLORER_UNTRACKED_INTERVAL_S, int(self.NAME_HOOK_RETRY_S),
+            )
+            return
+        if process_id and process_id == self._name_failed_pid:
+            self._name_failed_pid = 0
 
     def _wait(self, active: bool) -> None:
         waiter = self._waiter
@@ -1487,8 +1515,14 @@ class FileDialogAutoSwitchMonitor:
             return
         if not active and time.monotonic() < self._burst_until:
             active = True
+        if active:
+            timeout = self.ACTIVE_INTERVAL_S
+        elif self._explorer_untracked:
+            timeout = self.EXPLORER_UNTRACKED_INTERVAL_S
+        else:
+            timeout = self.IDLE_INTERVAL_S
         try:
-            if waiter.wait(self.ACTIVE_INTERVAL_S if active else self.IDLE_INTERVAL_S):
+            if waiter.wait(timeout):
                 self._burst_until = time.monotonic() + self.EVENT_BURST_S
         except OSError:
             self._fallback_to_polling("系统事件等待失败")

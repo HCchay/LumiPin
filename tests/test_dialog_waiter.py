@@ -90,18 +90,48 @@ class MonitorWaitTests(unittest.TestCase):
         self.assertIsNone(self.monitor._waiter)
         self.assertEqual([c.args for c in sleep.call_args_list], [(0.15,), (0.15,)])
 
-    def test_title_subscription_failure_falls_back_without_stopping_monitor(self):
+    def test_title_subscription_failure_keeps_other_events(self):
+        # 只放弃标题事件：等待器保留，前台停在该 Explorer 时用 0.5 秒兜底，不退回 150 ms 轮询。
         waiter = Mock()
         waiter.track_explorer.side_effect = OSError('hook failed')
+        waiter.wait.return_value = False
         self.monitor._waiter = waiter
         self.monitor._running = True
-        with patch.object(i, 'user32', Mock()), patch.object(i.time, 'sleep') as sleep:
+        fake_user32 = Mock()
+        fake_user32.GetWindowThreadProcessId.side_effect = lambda _h, ref: setattr(ref._obj, 'value', 77)
+        with patch.object(i, 'user32', fake_user32), patch.object(i.time, 'sleep') as sleep, \
+                self.assertLogs(level='WARNING'):
             self.monitor._track_foreground_explorer(10, 'CabinetWClass')
-            self.monitor._wait(True)
-        waiter.close.assert_called_once()
+            self.monitor._wait(False)
+        waiter.close.assert_not_called()
+        sleep.assert_not_called()
         self.assertTrue(self.monitor._running)
-        self.assertIsNone(self.monitor._waiter)
-        sleep.assert_called_once_with(0.15)
+        self.assertIs(self.monitor._waiter, waiter)
+        waiter.wait.assert_called_once_with(0.5)
+
+    def test_failed_title_subscription_retries_after_cooldown(self):
+        waiter = Mock()
+        waiter.track_explorer.side_effect = [OSError('hook failed'), None, None, None]
+        waiter.wait.return_value = False
+        self.monitor._waiter = waiter
+        clock = [100.0]
+        fake_user32 = Mock()
+        fake_user32.GetWindowThreadProcessId.side_effect = lambda _h, ref: setattr(ref._obj, 'value', 77)
+        with patch.object(i, 'user32', fake_user32), \
+                patch.object(i.time, 'monotonic', side_effect=lambda: clock[0]), \
+                self.assertLogs(level='WARNING'):
+            self.monitor._track_foreground_explorer(10, 'CabinetWClass')  # 失败
+            self.monitor._track_foreground_explorer(10, 'CabinetWClass')  # 冷却期内不重复订阅
+            self.assertTrue(self.monitor._explorer_untracked)
+            self.monitor._track_foreground_explorer(20, 'Notepad')  # 前台离开 Explorer
+            self.assertFalse(self.monitor._explorer_untracked)
+            clock[0] += 31
+            self.monitor._track_foreground_explorer(10, 'CabinetWClass')  # 冷却后重试成功
+        self.assertEqual([c.args for c in waiter.track_explorer.call_args_list], [(77,), (0,), (0,), (77,)])
+        self.assertFalse(self.monitor._explorer_untracked)
+        self.assertEqual(self.monitor._name_failed_pid, 0)
+        self.monitor._wait(False)
+        waiter.wait.assert_called_once_with(2.0)
 
     def test_cleanup_error_does_not_break_polling_fallback(self):
         waiter = Mock()
