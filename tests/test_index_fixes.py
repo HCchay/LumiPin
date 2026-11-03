@@ -1,4 +1,5 @@
-"""全盘索引修复回归：启动不补扫、mtime 校验、节流、按需通知、退避重试与 v2 维护。"""
+"""全盘索引修复回归：启动不补扫、mtime 校验、节流、按需通知、退避重试、v2 维护，
+以及复制中的 Unity 工程识别与重扫只写变化行。"""
 from contextlib import closing, nullcontext
 import ctypes
 import os
@@ -332,8 +333,11 @@ class IndexFixTests(unittest.TestCase):
         with closing(index._connect()) as db:
             index._prepare(db)
             for elapsed, queued, expected in ((.2, True, .2 * gi.SCAN_THROTTLE_FACTOR),
-                                              (5.0, True, gi.SCAN_THROTTLE_MAX_S),
-                                              (.1, False, .1 * gi.VERIFY_THROTTLE_FACTOR)):
+                                              (5.0, True, gi.SCAN_THROTTLE_MAX_S * gi.SCAN_THROTTLE_FACTOR),
+                                              (.1, False, .1 * gi.VERIFY_THROTTLE_FACTOR),
+                                              # 单步超过 0.25 秒的校验：上限随系数放大，仍按 1:4 休息
+                                              (.5, False, .5 * gi.VERIFY_THROTTLE_FACTOR),
+                                              (5.0, False, gi.SCAN_THROTTLE_MAX_S * gi.VERIFY_THROTTLE_FACTOR)):
                 with self.subTest(elapsed=elapsed, queued=queued):
                     with db:
                         db.execute("DELETE FROM pending_dirs")
@@ -468,12 +472,14 @@ class IndexFixTests(unittest.TestCase):
 
         with patch.object(Path, "is_file", spy):
             self.assertTrue(index.allowed(path))
+            first = len(calls)  # 一次完整判断读取的标记文件数
+            self.assertGreaterEqual(first, 1)
             self.assertTrue(index.allowed(path))
-            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(calls), first)  # 有效期内命中缓存，不再读盘
             later = time.monotonic() + gi.UNITY_NEGATIVE_TTL_S + 1
             with patch.object(gi.time, "monotonic", return_value=later):
                 self.assertTrue(index.allowed(path))
-            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls), 2 * first)
 
     def test_new_unity_marker_drops_cached_negative_result(self):
         index = self.make()
@@ -496,6 +502,65 @@ class IndexFixTests(unittest.TestCase):
                 self.assertTrue(index.allowed(cache))  # 否定结论仍在有效期内
                 self.assertFalse(index.is_internal_notification(str(project / last), 1))
                 self.assertFalse(index.allowed(cache))  # 收到标记新增通知后立即重新判断
+
+    def test_library_markers_identify_project_still_being_copied(self):
+        # 按字母顺序复制工程：Assets、Library 已到，ProjectSettings 还没写入
+        project = self.root / "Copying"
+        (project / "Assets").mkdir(parents=True)
+        for marker in gi.UNITY_LIBRARY_MARKERS:
+            with self.subTest(marker=marker):
+                path = self.touch("Copying", "Library", marker)
+                index = self.make()
+                self.assertFalse(index.allowed(str(project / "Library" / "Artifacts" / "aa" / "Blob.bin")))
+                self.assertFalse(index.allowed(str(project / "Temp" / "Scratch.tmp")))
+                self.assertTrue(index.allowed(str(project / "Assets" / "Hero.png")))
+                path.unlink()
+        self.assertTrue(self.make().allowed(str(project / "Library" / "Artifacts" / "aa" / "Blob.bin")))
+
+    def test_unity_markers_arriving_later_purge_indexed_cache(self):
+        asset = self.touch("Proj", "Assets", "HeroAsset.png")
+        blob = self.touch("Proj", "Library", "Artifacts", "aa", "ArtifactBlob.bin")
+        index = self.make()
+        self.build(index)  # 还没有任何工程标记：Library 按普通目录写入索引
+        self.assertEqual(self.indexed(index, "ArtifactBlob.bin"), {str(blob)})
+        marker = self.touch("Proj", "Library", "ArtifactDB")
+        self.assertTrue(index.is_internal_notification(str(marker), 1))  # 认出工程后不再接收 Library 的通知
+        index._take_unity_purges()
+        with closing(index._connect()) as db:
+            while index._verify_due_step(db) is not None:
+                self.drain(index, db)
+            total = db.execute("SELECT count(*) FROM files").fetchone()[0]
+        self.assertFalse(self.indexed(index, "ArtifactBlob.bin"))  # 之前写入的缓存条目已清理
+        self.assertFalse(self.indexed(index, "Library"))
+        self.assertEqual(self.indexed(index, "HeroAsset.png"), {str(asset)})
+        self.assertTrue(blob.exists())  # 只删索引，不动文件
+        self.assertEqual(index.count, total)
+
+    def test_rescan_rewrites_only_changed_rows(self):
+        keep = self.touch("Bulk", "KeepFile.txt")
+        gone = self.touch("Bulk", "GoneFile.txt")
+        upper = self.touch("Bulk", "CaseFile.txt")
+        umlaut = self.touch("Bulk", "Äpfel.txt")
+        index = self.make()
+        self.build(index)
+        folder = str(self.root / "Bulk")
+        generation = lambda db: db.execute("SELECT generation FROM files WHERE path=?", (str(keep),)).fetchone()[0]
+        with closing(index._connect()) as db:
+            before = generation(db)
+            time.sleep(TICK)
+            gone.unlink()
+            added = self.touch("Bulk", "AddedFile.txt")
+            lower = upper.rename(upper.with_name("casefile.txt"))  # ASCII 大小写：同一行改写为新名
+            small = umlaut.rename(umlaut.with_name("äpfel.txt"))  # 非 ASCII 大小写：库里是另一行，旧行须删掉
+            index._scan_directory(db, folder, recursive=False)
+            self.assertEqual(generation(db), before)  # 没变的子项不再改写
+            total = db.execute("SELECT count(*) FROM files").fetchone()[0]
+        self.assertEqual(self.indexed(index, "AddedFile.txt"), {str(added)})
+        self.assertFalse(self.indexed(index, "GoneFile.txt"))
+        self.assertEqual(self.paths(index, "casefile"), {str(lower)})
+        self.assertEqual(self.indexed(index, "äpfel.txt"), {str(small)})
+        self.assertFalse(self.indexed(index, "Äpfel.txt"))
+        self.assertEqual(index.count, total)
 
     def test_started_index_reuses_reader_and_closes_on_stop(self):
         self.touch("XrayFile.txt")
@@ -685,7 +750,7 @@ class IndexFixTests(unittest.TestCase):
 class CompactIndexFixTests(IndexFixTests):
     index_class = CompactGlobalFileIndex
 
-    def test_generation_unique_with_coarse_clock(self):
+    def test_deleted_child_detected_with_coarse_clock(self):
         keep, gone = self.touch("Oscar.txt"), self.touch("Papa.txt")
         with patch("search_core.compact_index.time.time_ns", return_value=1_000):
             index = self.make()
@@ -698,7 +763,7 @@ class CompactIndexFixTests(IndexFixTests):
             gone.write_bytes(b"x")
             with closing(index._connect()) as db:
                 index._scan_directory(db, str(self.root), recursive=False)
-            fresh = self.make()  # 新实例的计数从 0 开始：须高于该目录现有子项的最大值
+            fresh = self.make()  # 新实例的计数从 0 开始，会与库中旧值相同：删除检测不依赖 generation
             gone.unlink()
             with closing(fresh._connect()) as db:
                 fresh._scan_directory(db, str(self.root), recursive=False)

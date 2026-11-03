@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from functools import lru_cache
+from collections import deque
 from contextlib import nullcontext
 import fnmatch
 import json
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import string
 import threading
 import time
 import uuid
@@ -29,18 +31,24 @@ OVERFLOW_DELAY_S = 30              # 通知缓冲区溢出或监听重建后，�
 BATCH_BUDGET_S = .05               # 单个写事务的时间预算，到点即提交并让出
 SCAN_THROTTLE_FACTOR = 1           # 建库/通知队列：每批后休息“本批耗时 × 系数”
 VERIFY_THROTTLE_FACTOR = 4         # 校验/维护：约 ≤20% 单核
-SCAN_THROTTLE_MAX_S = 1.0          # 单次休息上限
+SCAN_THROTTLE_MAX_S = 1.0          # 单次休息上限；按节流系数放大（校验/维护为 4 秒），长步骤后也保持预算
 VERIFY_BATCH_ROWS = 256            # 校验每次读取的目录数
 CHANGE_NOTIFY_INTERVAL_S = 3       # 结果刷新通知的最短间隔（仅在确有增删改时发送）
 INDEX_RETRY_MAX_S = 60             # 后台线程异常后的退避上限
 POISON_RETRY_LIMIT = 3             # 同一目录连续出错这么多次后，本次运行内跳过（不写库，重启后再试）
 UNITY_CACHE_LIMIT = 4096           # Unity 工程判断缓存上限
 UNITY_NEGATIVE_TTL_S = 30          # “不是 Unity 工程”结论的有效期；新建工程后很快就能识别
+# Library 下 Unity 专有的数据库与版本文件。按字母顺序复制或拉取整个工程时，它们往往早于
+# ProjectSettings 写入；据此提前认出工程，避免把复制中的大量缓存文件写进索引。
+UNITY_LIBRARY_MARKERS = ("ArtifactDB", "SourceAssetDB", "LibraryFormatVersion.txt")
 MAINTENANCE_DIRS_PER_STEP = 4000   # 回收无引用目录时每步检查的 id 区间
 FTS_MERGE_PAGES = 256              # FTS 合并每步写入的页数
 _LINK_TAGS = (0xA000000C, 0xA0000003)  # 符号链接、junction；云盘占位目录不算链接
 # Unity 工程标记文件（normcase 后的路径后缀）；收到它的新增通知时撤销该工程的缓存结论。
 _UNITY_VERSION_FILE = os.path.normcase(os.path.join(os.sep, "ProjectSettings", "ProjectVersion.txt"))
+_UNITY_MARKER_FILES = (_UNITY_VERSION_FILE,) + tuple(
+    os.path.normcase(os.path.join(os.sep, "Library", name)) for name in UNITY_LIBRARY_MARKERS)
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 
 def fixed_drives():
@@ -66,6 +74,12 @@ def _encodable(text):
     except UnicodeEncodeError:
         return False
     return True
+
+
+def _sql_nocase(text):
+    """与 SQLite 的 NOCASE 规则一致：只折叠 ASCII 大小写（Ä 与 ä 在库里算两行）。
+    比对已有子项时用它建键，和 upsert 判断“是否同一行”的规则保持一致。"""
+    return text.translate(_ASCII_LOWER)
 
 
 @lru_cache(maxsize=8192)
@@ -121,6 +135,7 @@ class GlobalFileIndex:
         self._readers = 0
         self._ignored_unity = frozenset()
         self._unity_cache = {}  # 工程目录 → (是否 Unity 工程, 判定时间)；含否定结果。
+        self._unity_purge = deque()  # 由“不是工程”转为“是工程”的目录；索引线程据此清理已写入的缓存目录。
         self._internal = os.path.normcase(str(self.db_path.parent.resolve()))
         self._last_status = 0.0
         self._last_change = float("-inf")  # 上次发出“结果已变化”的时刻；首次变化立即通知。
@@ -260,16 +275,23 @@ class GlobalFileIndex:
         return False
 
     def _is_unity_project(self, project):
-        """判断目录是否 Unity 工程；结果有界缓存，否定结论按 TTL 过期，避免每个路径都读两次磁盘。"""
+        """判断目录是否 Unity 工程；结果有界缓存，否定结论按 TTL 过期，避免每个路径都反复读盘。
+        复制或拉取中的工程可能还没有 ProjectSettings，因此 Library 下的 Unity 专有文件也算标记。
+        由“不是工程”转为“是工程”时登记该目录，由索引线程清理之前按普通目录写入的缓存。"""
         key = os.path.normcase(str(project))
         now = time.monotonic()
         cached = self._unity_cache.get(key)
         if cached and (cached[0] or now - cached[1] < UNITY_NEGATIVE_TTL_S):
             return cached[0]
-        result = (project / "ProjectSettings/ProjectVersion.txt").is_file() and (project / "Assets").is_dir()
+        result = (((project / "ProjectSettings/ProjectVersion.txt").is_file() and (project / "Assets").is_dir())
+                  or any((project / "Library" / name).is_file() for name in UNITY_LIBRARY_MARKERS))
         if len(self._unity_cache) >= UNITY_CACHE_LIMIT:
             self._unity_cache.clear()
         self._unity_cache[key] = (result, now)
+        if result and cached:
+            # 可能在通知线程中、且持有 _guard（enqueue_changes）调用：这里只登记，不直接 mark_dirty。
+            self._unity_purge.append(str(project))
+            self._wake.set()
         return result
 
     def is_internal_notification(self, path, action):
@@ -280,12 +302,18 @@ class GlobalFileIndex:
         return action == 3 or not self.allowed(path)
 
     def _forget_unity_result(self, path):
-        """新出现 Unity 工程标记时撤销该工程的缓存结论，下次判断重新读盘，不必等否定结论过期。"""
+        """新出现 Unity 工程标记时让该工程的否定结论立即过期，下次判断重新读盘，不必等 TTL。
+        只标为过期而不删除：重新判断为工程时，据此清理之前已写进索引的缓存目录。"""
         key = os.path.normcase(os.path.abspath(path))
-        if key.endswith(_UNITY_VERSION_FILE):
-            self._unity_cache.pop(os.path.dirname(os.path.dirname(key)), None)
+        if key.endswith(_UNITY_MARKER_FILES):
+            project = os.path.dirname(os.path.dirname(key))
         elif os.path.basename(key) == "assets":
-            self._unity_cache.pop(os.path.dirname(key), None)
+            project = os.path.dirname(key)
+        else:
+            return
+        cached = self._unity_cache.get(project)
+        if cached and not cached[0]:
+            self._unity_cache[project] = (False, float("-inf"))
 
     def start(self):
         if self.thread:
@@ -313,6 +341,11 @@ class GlobalFileIndex:
             # 反复溢出不推迟已安排的校验。
             self._dirty_roots[key] = (str(root), min(old[1], due) if old else due)
         self._wake.set()
+
+    def _take_unity_purges(self):
+        """新认出的 Unity 工程：立即按脏根校验其子孙目录，清掉之前写入的 Library 等缓存（只删索引，不动文件）。"""
+        while self._unity_purge:
+            self.mark_dirty(self._unity_purge.popleft(), delay=0)
 
     def enqueue_changes(self, paths):
         with self._guard:
@@ -465,10 +498,11 @@ class GlobalFileIndex:
                     db.execute("DELETE FROM pending_dirs WHERE path=?", (directory,))
                 return
             # 已有子项只在目录确有变化（或首次扫描）时读取；mtime 未变的目录不再读取文件行。
-            known_entries = {os.path.normcase(path): (path, is_dir) for path, is_dir in db.execute(
-                "SELECT path,is_dir FROM files WHERE parent=?", (directory,))}
-            known_dirs = {key for key, (_, is_dir) in known_entries.items() if is_dir} if not recursive else set()
-            generation = self._new_generation(db, directory)
+            # 按 SQLite NOCASE 规则建键，与 upsert 判断“是否同一行”的规则一致。
+            known_entries = {_sql_nocase(path): (path, is_dir, search_text) for path, is_dir, search_text in
+                             db.execute("SELECT path,is_dir,search_text FROM files WHERE parent=?", (directory,))}
+            known_dirs = {key for key, (_, is_dir, _) in known_entries.items() if is_dir} if not recursive else set()
+            seen = set()  # 本次枚举到、仍应留在索引中的子项
             with os.scandir(directory) as entries:
                 for entry in entries:
                     if self.stop_event.is_set():
@@ -485,9 +519,14 @@ class GlobalFileIndex:
                     name = entry.name
                     full, initials = _keys(name)
                     text = f"{entry.path.casefold()}\n{full}\n{initials}"
-                    children.append((entry.path, directory, name, name.casefold(), full,
-                                     initials, int(is_dir), text, generation))
-                    if is_dir and (recursive or os.path.normcase(entry.path) not in known_dirs):
+                    key = _sql_nocase(entry.path)
+                    seen.add(key)
+                    # 名称、大小写、类型与检索文本都没变的子项不再写库：大目录里新增一个文件时，
+                    # 不必把其余成千上万行连同索引页重写一遍。
+                    if known_entries.get(key) != (entry.path, int(is_dir), text):
+                        children.append((entry.path, directory, name, name.casefold(), full,
+                                         initials, int(is_dir), text))
+                    if is_dir and (recursive or key not in known_dirs):
                         directories.append((entry.path,))
         except FileNotFoundError:
             with (db if commit else nullcontext()):
@@ -510,11 +549,14 @@ class GlobalFileIndex:
                 db.execute("INSERT OR REPLACE INTO directory_state VALUES(?,-1)", (directory,))
             return
         with (db if commit else nullcontext()):
-            # 未改变的名称和路径不会再次写入 FTS，启动后的补扫只更新目录清单。
+            # 只写入新增或确有变化的子项；未改变的名称和路径既不改写行也不写 FTS，补扫只更新目录清单。
+            if children:
+                generation = self._new_generation(db, directory)
+                children = [child + (generation,) for child in children]
             self._upsert_children(db, children)
             added = 0
             for child in children:
-                known = known_entries.get(os.path.normcase(child[0]))
+                known = known_entries.get(_sql_nocase(child[0]))
                 if known is None:
                     added += 1
                 elif known[0] != child[0] or known[1] != child[6]:
@@ -522,8 +564,8 @@ class GlobalFileIndex:
                     if known[1] and child[6]:
                         self._rename_case(db, known[0], child[0])
             self.count += added
-            removed = list(db.execute("SELECT path,is_dir FROM files WHERE parent=? AND generation!=?",
-                                      (directory, generation)))
+            # 本次没有枚举到的旧子项（已删除、改名、变成链接或不再允许检索）才清理，不依赖 generation。
+            removed = [(path, is_dir) for key, (path, is_dir, _) in known_entries.items() if key not in seen]
             for old_path, was_dir in removed:
                 if was_dir:
                     self._remove_tree(db, old_path)
@@ -660,6 +702,7 @@ class GlobalFileIndex:
             if self._readers:
                 self.stop_event.wait(.02)
                 continue
+            self._take_unity_purges()
             with self._guard:
                 changes, self._changes = self._changes, {}
             if changes:
@@ -698,8 +741,9 @@ class GlobalFileIndex:
                 self.errors.pop("index", None)
                 self._failure = (None, 0)  # 队列又能推进：之前出错的目录已恢复或已移出队列，重新计数。
             self._notify(db)
-            # 按 CPU 预算节流：本批耗时 × 系数，随时响应停止。
-            if self.stop_event.wait(min(SCAN_THROTTLE_MAX_S, max(.010, elapsed * factor))):
+            # 按 CPU 预算节流：本批耗时 × 系数，随时响应停止。上限也乘以系数，
+            # 否则单步超过 0.25 秒的校验只休息 1 秒，占用会远超约 20% 单核的目标。
+            if self.stop_event.wait(min(SCAN_THROTTLE_MAX_S * factor, max(.010, elapsed * factor))):
                 break
 
     def _scan_batch(self, db, rows):

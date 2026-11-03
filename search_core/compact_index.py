@@ -87,13 +87,9 @@ class CompactGlobalFileIndex(GlobalFileIndex):
             self.count = db.execute('SELECT count(*) FROM entries').fetchone()[0]
 
     def _new_generation(self, db=None, directory=None):
-        # Windows 上 time_ns 的分辨率可能不足；同一目录两次扫描若取到相同值就认不出已删除的子项。
-        # 进程内严格递增，并高于该目录现有子项的最大值（时钟回拨后也不会撞上旧值）。
-        floor = 0
-        if db is not None and directory is not None:
-            floor = (db.execute('SELECT max(e.generation) FROM entries e JOIN directories d ON d.id=e.dir_id '
-                                'WHERE d.path=?', (directory,)).fetchone()[0] or 0) + 1
-        self._generation = max(time.time_ns(), self._generation + 1, floor)
+        # 删除检测已改为比对本次枚举到的名称，不再依赖 generation；这里只保证进程内严格递增
+        # （Windows 上 time_ns 的分辨率可能不足），不必再为求目录内最大值把全部子项读一遍。
+        self._generation = max(time.time_ns(), self._generation + 1)
         return self._generation
 
     def _upsert_children(self, db, children):
