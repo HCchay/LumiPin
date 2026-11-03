@@ -116,6 +116,55 @@ class PhotoshopPngTests(unittest.TestCase):
         self.assertIn('.saveDlg(', ps.PNG_DESTINATION_SCRIPT)
         self.assertIn('File.saveDialog(', ps.PNG_DESTINATION_SCRIPT)
 
+    def test_parent_named_temporary_is_reported_used_and_removed(self):
+        name = '.lumipin-png-' + 'd' * 32 + '.png'
+        seen, used = [], []
+        self.fake_export(after=used.append)
+        message = ps._export_png(self.app, self.window, self.native, self.cancel,
+                                 temporary_name=name, on_temporary=seen.append)
+        self.assertIn(str(self.destination), message)
+        self.assertEqual(seen, [self.folder / name])
+        self.assertEqual(used, [self.folder / name])
+        self.assertEqual(list(self.folder.glob('.lumipin-png-*')), [])
+
+    def test_invalid_or_existing_temporary_name_never_exports(self):
+        for name in ('../.lumipin-png-x.png', 'evil.png', 'sub/.lumipin-png-x.png'):
+            with self.subTest(name=name):
+                self.fake_export()
+                with self.assertRaisesRegex(ValueError, '临时文件名无效'):
+                    ps._export_png(self.app, self.window, self.native, self.cancel, temporary_name=name)
+                self.assertEqual(list(self.folder.iterdir()), [])
+        existing = self.folder / ('.lumipin-png-' + 'e' * 32 + '.png')
+        existing.write_bytes(b'old')
+        self.fake_export()
+        with self.assertRaises(FileExistsError):
+            ps._export_png(self.app, self.window, self.native, self.cancel, temporary_name=existing.name)
+        self.assertEqual(existing.read_bytes(), b'old')
+        self.assertFalse(self.destination.exists())
+
+    def test_wrapper_forwards_temporary_options_only_when_given(self):
+        callback = Mock()
+        with patch('win32com.client.GetActiveObject',return_value=self.app), patch('pythoncom.CoInitialize'), patch('pythoncom.CoUninitialize'), patch.object(ps,'_export_png',return_value='exported') as export:
+            ps.run_photoshop_action('export_png', self.window, self.native, self.cancel,
+                                    temporary_name='n.png', on_temporary=callback)
+        export.assert_called_once_with(self.app, self.window, self.native, self.cancel,
+                                       temporary_name='n.png', on_temporary=callback)
+
+    def test_probe_only_reads_version_and_releases_com(self):
+        import pythoncom
+        app = Mock(Version='26.1')
+        with patch('win32com.client.GetActiveObject', return_value=app), patch('pythoncom.CoInitialize'), \
+                patch('pythoncom.CoUninitialize') as release:
+            self.assertEqual(ps.probe_photoshop(), '26.1')
+        app.DoJavaScript.assert_not_called()
+        release.assert_called_once()
+        error = pythoncom.com_error(-2147221021, 'Operation unavailable', None, None)
+        with patch('win32com.client.GetActiveObject', side_effect=error), patch('pythoncom.CoInitialize'), \
+                patch('pythoncom.CoUninitialize') as release:
+            with self.assertRaisesRegex(ValueError, '暂时无法响应'):
+                ps.probe_photoshop()
+        release.assert_called_once()
+
 
 if __name__=='__main__':
     unittest.main(verbosity=2)

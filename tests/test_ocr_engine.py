@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -90,9 +91,72 @@ class ModelOutputTests(unittest.TestCase):
     def test_failed_winrt_cleans_up_and_preserves_empty_result_contract(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(engine.tempfile, 'tempdir', directory), \
-                    patch.object(engine.subprocess, 'run', side_effect=subprocess.TimeoutExpired('powershell', 12)):
+                    patch.object(engine.subprocess, 'run', side_effect=subprocess.TimeoutExpired('powershell', 12)), \
+                    patch.object(engine.traceback, 'print_exc') as printed:
                 self.assertEqual(engine.OcrEngine.recognize_with_layout(self.image, 'ja'), ('', []))
                 self.assertEqual(list(Path(directory).iterdir()), [])
+            printed.assert_called_once()  # 失败原因写入工作进程 stderr 日志，界面仍按空结果处理。
+
+
+class RapidLoadRetryTests(unittest.TestCase):
+    """RapidOCR 加载失败只在短时间内跳过；预热只推理一次极小白图。"""
+
+    def setUp(self):
+        for name, value in (('_rapid_ocr_engine', None), ('_rapid_ocr_failed', False),
+                            ('_rapid_ocr_failed_at', None), ('_warm', False)):
+            patcher = patch.object(engine.OcrEngine, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.calls = []
+        calls = self.calls
+
+        class FakeRapid:
+            def __init__(self):
+                calls.append('load')
+
+            def __call__(self, pixels):
+                calls.append(pixels.shape)
+                return [], None
+
+        self.module = types.ModuleType('rapidocr_onnxruntime')
+        self.module.RapidOCR = FakeRapid
+
+    def test_failed_load_is_skipped_briefly_then_retried(self):
+        with patch.dict(sys.modules, {'rapidocr_onnxruntime': None}), \
+                patch.object(engine.traceback, 'print_exc') as printed:
+            self.assertIsNone(engine.OcrEngine._get_rapid_ocr())
+        printed.assert_called_once()  # 失败原因写到工作进程 stderr，再进入限长日志。
+        with patch.dict(sys.modules, {'rapidocr_onnxruntime': self.module}):
+            self.assertIsNone(engine.OcrEngine._get_rapid_ocr())
+            self.assertFalse(engine.OcrEngine.warmup())
+            self.assertEqual(self.calls, [])
+            engine.OcrEngine._rapid_ocr_failed_at -= engine.OcrEngine.RAPID_RETRY_SECONDS + 1
+            self.assertIsNotNone(engine.OcrEngine._get_rapid_ocr())
+        self.assertEqual(self.calls, ['load'])
+        self.assertFalse(engine.OcrEngine._rapid_ocr_failed)
+        self.assertIsNone(engine.OcrEngine._rapid_ocr_failed_at)
+
+    def test_warmup_runs_tiny_inference_once(self):
+        with patch.dict(sys.modules, {'rapidocr_onnxruntime': self.module}):
+            self.assertFalse(engine.OcrEngine.is_warm())
+            self.assertTrue(engine.OcrEngine.warmup())
+            self.assertTrue(engine.OcrEngine.warmup())
+        self.assertEqual(self.calls, ['load', (32, 32, 3)])
+        self.assertTrue(engine.OcrEngine.is_warm())
+
+    def test_real_recognition_also_marks_engine_warm(self):
+        with patch.dict(sys.modules, {'rapidocr_onnxruntime': self.module}):
+            engine.OcrEngine._get_rapid_ocr()
+        self.assertFalse(engine.OcrEngine.is_warm())
+        self.assertEqual(engine.OcrEngine.recognize_with_layout_rapidocr(Image.new('RGB', (40, 20), 'white')), ('', []))
+        self.assertTrue(engine.OcrEngine.is_warm())
+        self.assertTrue(engine.OcrEngine.warmup())
+        self.assertEqual(self.calls.count('load'), 1)
+        self.assertEqual(len(self.calls), 2)  # 已热时预热不再推理。
+
+    def test_bytearray_pixels_are_accepted(self):
+        image = engine.image_from_pixels(bytearray([1, 2, 3, 255]), 1, 1, 4)
+        self.assertEqual(image.getpixel((0, 0)), (1, 2, 3, 255))
 
 
 if __name__ == '__main__':

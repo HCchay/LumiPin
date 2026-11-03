@@ -8,6 +8,8 @@ import os
 import re
 import subprocess
 import tempfile
+import time
+import traceback
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -35,24 +37,48 @@ class OcrEngine:
     """
 
     EMPTY_HINT = "（未检测到可识别的文字，请确保选区包含清晰文本）"
+    RAPID_RETRY_SECONDS = 60
     _rapid_ocr_engine = None
     _rapid_ocr_failed = False
+    _rapid_ocr_failed_at = None
+    _warm = False
 
     @classmethod
     def _get_rapid_ocr(cls):
         """获取进程内单例 RapidOCR (PP-OCRv4 ONNX) 高精度离线识别引擎"""
         if cls._rapid_ocr_engine is not None:
             return cls._rapid_ocr_engine
-        if cls._rapid_ocr_failed:
+        # 加载失败只在短时间内跳过，避免偶发的文件占用或内存不足让本进程永久退回 Windows OCR。
+        if cls._rapid_ocr_failed and cls._rapid_ocr_failed_at is not None \
+                and time.monotonic() - cls._rapid_ocr_failed_at < cls.RAPID_RETRY_SECONDS:
             return None
         try:
             from rapidocr_onnxruntime import RapidOCR
 
             cls._rapid_ocr_engine = RapidOCR()
+            cls._rapid_ocr_failed = False
+            cls._rapid_ocr_failed_at = None
             return cls._rapid_ocr_engine
         except Exception:
+            traceback.print_exc()  # 工作进程的 stderr 会写入限长日志，便于排查。
             cls._rapid_ocr_failed = True
+            cls._rapid_ocr_failed_at = time.monotonic()
             return None
+
+    @classmethod
+    def warmup(cls) -> bool:
+        """提前加载 RapidOCR 并用极小白图推理一次，让首次真实识别不再等待模型初始化。"""
+        engine = cls._get_rapid_ocr()
+        if engine is None:
+            return False
+        if not cls._warm:
+            engine(np.full((32, 32, 3), 255, dtype=np.uint8))
+            cls._warm = True
+        return True
+
+    @classmethod
+    def is_warm(cls) -> bool:
+        return cls._rapid_ocr_engine is not None and cls._warm
 
     @staticmethod
     def is_error_or_empty_text(text: str) -> bool:
@@ -161,6 +187,7 @@ class OcrEngine:
             padded_pil, pad, scale = OcrEngine.preprocess_for_ocr(image)
             img_np = np.array(padded_pil)
             res, _ = ocr_engine(img_np)
+            OcrEngine._warm = True  # 真实推理同样完成了首次初始化，后续预热可直接跳过。
             if not res:
                 return "", []
 
@@ -235,6 +262,7 @@ class OcrEngine:
 
             return "\n".join(full_lines), blocks
         except Exception:
+            traceback.print_exc()  # 仍按原逻辑回退，但把原因留给工作进程日志。
             return "", []
 
     @staticmethod
@@ -497,6 +525,7 @@ ConvertTo-Json -InputObject $linesOut -Depth 4 -Compress
                         )
             return "\n".join(full_lines), blocks
         except Exception:
+            traceback.print_exc()  # 仍按原逻辑回退，但把原因留给工作进程日志。
             return "", []
         finally:
             try:

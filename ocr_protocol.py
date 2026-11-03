@@ -17,7 +17,7 @@ def validate_pixels(pixels, width, height, stride, pixel_format):
         raise ValueError("OCR 图像尺寸与行跨度必须为整数")
     if width <= 0 or height <= 0 or stride < width * channels:
         raise ValueError("OCR 图像尺寸或行跨度无效")
-    if not isinstance(pixels, bytes) or len(pixels) != stride * height:
+    if not isinstance(pixels, (bytes, bytearray)) or len(pixels) != stride * height:
         raise ValueError("OCR 像素长度与尺寸不符")
     if len(pixels) > MAX_PIXELS_BYTES:
         raise ValueError("截图过大，请缩小选区后识别（像素数据上限 256 MiB）")
@@ -25,13 +25,26 @@ def validate_pixels(pixels, width, height, stride, pixel_format):
 
 
 def read_exact(stream, length):
-    data = bytearray()
-    while len(data) < length:
-        part = stream.read(length - len(data))
-        if not part:
+    """读满 length 字节：预分配缓冲并用 readinto 原地填充，省去分段拼接与整块复制。"""
+    data = bytearray(length)
+    view = memoryview(data)
+    readinto = getattr(stream, "readinto", None)
+    filled = 0
+    while filled < length:
+        if readinto is not None:
+            count = readinto(view[filled:])
+        else:
+            part = stream.read(length - filled)
+            count = None if part is None else len(part)
+            if count:
+                view[filled:filled + count] = part
+        if count is None:
+            # 非阻塞流暂时无数据；本协议只用阻塞管道，出现即视为管道状态异常。
+            raise BlockingIOError("OCR 工作进程管道暂无数据")
+        if not count:
             raise EOFError("OCR 工作进程管道已关闭")
-        data.extend(part)
-    return bytes(data)
+        filled += count
+    return data
 
 
 def read_frame(stream, limit):

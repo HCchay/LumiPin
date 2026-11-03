@@ -2,6 +2,7 @@
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from photoshop_worker import PhotoshopWorker, run_photoshop_action, UNCERTAIN
+from photoshop_protocol import BUSY_MESSAGE, temporary_name
 from task_control import TaskCancelled
 from ocr_protocol import encode_json, read_json, write_frame, MAX_HEADER_BYTES
 
@@ -29,9 +31,20 @@ if mode=='startup': time.sleep(60)
 write_frame(sys.stdout.buffer,encode_json({'ready':1,'pid':os.getpid()}))
 if mode=='not-reading': time.sleep(60)
 r=read_json(sys.stdin.buffer,MAX_HEADER_BYTES)
+with (base/'actions').open('a') as f: f.write(r['action']+'\n')
 (base/'entered').touch()
 def send(**v): write_frame(sys.stdout.buffer,encode_json(dict(id=r['id'],**v)))
 if mode=='crash': os._exit(9)
+if r['action']=='probe' and mode in ('probe-hang','probe-error'):
+ send(type='phase',phase='executing')
+ if mode=='probe-hang': time.sleep(60)
+ send(type='result',ok=False,message='Photoshop 暂时无法响应'); sys.exit(0)
+if mode in ('export-hang','export-bad'):
+ out=base/'out'; out.mkdir(exist_ok=True)
+ tmp=out/('.lumipin-png-'+r['temporary']+'.png') if mode=='export-hang' else out/'final.png'
+ if mode=='export-hang': tmp.write_bytes(b'partial')
+ send(type='phase',phase='selecting'); send(type='temporary',path=str(tmp)); send(type='phase',phase='executing')
+ time.sleep(60)
 if mode=='partial':
  sys.stdout.buffer.write(b'\x64\x00\x00\x00{'); sys.stdout.buffer.flush(); time.sleep(60)
 if mode in ('selection','select-hang'):
@@ -40,6 +53,7 @@ if mode in ('selection','select-hang'):
 send(type='phase',phase='executing')
 if mode=='duplicate': send(type='phase',phase='executing')
 if mode=='hang': time.sleep(60)
+if mode=='slow-exec' and r['action']!='probe': time.sleep(.5)
 if mode=='bad-id':
  write_frame(sys.stdout.buffer,encode_json({'id':'wrong','type':'result','ok':True,'message':'bad'}))
 else:
@@ -98,7 +112,8 @@ class PhotoshopWorkerTests(unittest.TestCase):
         for mode in ('startup', 'not-reading', 'partial', 'hang', 'select-hang', 'crash', 'bad-id', 'duplicate'):
             with self.subTest(mode=mode):
                 self.mode(mode)
-                worker = self.worker(startup_timeout=.5, execution_timeout=.2, selection_timeout=.2)
+                worker = self.worker(startup_timeout=.5, execution_timeout=.2, selection_timeout=.2,
+                                     heavy_execution_timeout=.2)
                 before = len((self.base/'starts').read_text().splitlines()) if (self.base/'starts').exists() else 0
                 start = time.monotonic()
                 with self.assertRaisesRegex((TimeoutError, RuntimeError), '执行状态未确认'):
@@ -227,6 +242,153 @@ while True:
                 worker.run('clear_guides',WINDOW)
         self.assertTrue(worker.run('clear_guides',WINDOW).isdigit())
 
+    def actions(self):
+        path = self.base/'actions'
+        return path.read_text().splitlines() if path.exists() else []
+
+    def timed_out(self, worker, action='place_psd'):
+        with self.assertRaisesRegex((TimeoutError, RuntimeError), '执行状态未确认'):
+            worker.run(action, WINDOW)
+        self.assertTrue(worker.unconfirmed)
+
+    def test_unconfirmed_result_probes_before_next_write_and_never_replays(self):
+        self.mode('hang')
+        worker = self.worker(execution_timeout=.2, heavy_execution_timeout=.2)
+        self.timed_out(worker)
+        self.mode('normal')
+        worker.run('clear_guides', WINDOW)
+        self.assertFalse(worker.unconfirmed)
+        worker.run('clear_guides', WINDOW)
+        # 只探测一次；上一次的 place_psd 绝不会被自动重放。
+        self.assertEqual(self.actions(), ['place_psd', 'probe', 'clear_guides', 'clear_guides'])
+
+    def test_failed_probe_rejects_with_busy_message_until_photoshop_responds(self):
+        self.mode('hang')
+        worker = self.worker(execution_timeout=.2, heavy_execution_timeout=.2, probe_timeout=.3)
+        self.timed_out(worker)
+        for mode in ('probe-hang', 'probe-error', 'crash'):
+            with self.subTest(mode=mode):
+                self.mode(mode)
+                start = time.monotonic()
+                with self.assertRaisesRegex(RuntimeError, re.escape(BUSY_MESSAGE)):
+                    worker.run('clear_guides', WINDOW)
+                self.assertLess(time.monotonic() - start, 3)
+                self.assertTrue(worker.unconfirmed)
+                self.assertIsNone(worker.pid)
+        self.assertEqual(self.actions(), ['place_psd', 'probe', 'probe', 'probe'])
+        self.mode('normal')
+        self.assertTrue(worker.run('export_png', WINDOW).isdigit())
+        self.assertEqual(self.actions()[-2:], ['probe', 'export_png'])
+
+    def test_cancel_during_probe_keeps_waiting_state(self):
+        self.mode('hang')
+        worker = self.worker(execution_timeout=.2, heavy_execution_timeout=.2)
+        self.timed_out(worker)
+        self.mode('probe-hang')
+        (self.base/'entered').unlink()
+        cancel = threading.Event()
+        results = []
+        thread = threading.Thread(target=lambda: results.append(self.capture(worker, cancel)))
+        thread.start()
+        self.addCleanup(thread.join, 4)
+        wait_for(lambda: (self.base/'entered').exists())
+        cancel.set()
+        thread.join(3)
+        self.assertIsInstance(results[0], TaskCancelled)
+        self.assertTrue(worker.unconfirmed)
+        self.assertEqual(self.actions(), ['place_psd', 'probe'])
+
+    def capture(self, worker, cancel):
+        try:
+            return worker.run('clear_guides', WINDOW, cancel)
+        except Exception as exc:
+            return exc
+
+    def test_execution_budget_depends_on_action(self):
+        defaults = PhotoshopWorker(command=['unused'])
+        self.assertEqual([defaults._execution_limit(a) for a in ('clear_guides', 'export_png', 'place_psd', 'probe')],
+                         [60, 180, 180, 4])
+        for bad in (dict(heavy_execution_timeout=0), dict(probe_timeout=float('nan'))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                PhotoshopWorker(command=['unused'], **bad)
+        self.mode('slow-exec')
+        worker = self.worker(execution_timeout=.2, heavy_execution_timeout=3)
+        self.assertTrue(worker.run('place_psd', WINDOW).isdigit())
+        self.timed_out(worker, 'clear_guides')
+
+    def test_unconfirmed_export_temporary_is_cleaned_later_and_others_are_kept(self):
+        out = self.base/'out'
+        out.mkdir()
+        final = out/'final.png'
+        final.write_bytes(b'user')
+        untracked = out/temporary_name('b'*32)
+        untracked.write_bytes(b'other')
+        self.mode('export-hang')
+        worker = self.worker(heavy_execution_timeout=.3, cleanup_delays=(1,) + (.3,)*5, quiet_seconds=0)
+        self.timed_out(worker, 'export_png')
+        temporary = [p for p in out.iterdir() if p not in (final, untracked)]
+        self.assertEqual(len(temporary), 1)
+        wait_for(lambda: not temporary[0].exists())
+        self.assertEqual(final.read_bytes(), b'user')
+        self.assertEqual(untracked.read_bytes(), b'other')
+        self.assertTrue(worker.unconfirmed)  # 清理文件不代表 Photoshop 已空闲，仍要先探测。
+
+    def test_successful_probe_and_close_sweep_temporaries(self):
+        for finish in ('probe', 'close'):
+            with self.subTest(finish=finish):
+                self.mode('export-hang')
+                worker = self.worker(heavy_execution_timeout=.3, cleanup_delays=(60,), quiet_seconds=0)
+                self.timed_out(worker, 'export_png')
+                temporary = list((self.base/'out').glob('.lumipin-png-*.png'))
+                self.assertEqual(len(temporary), 1)
+                self.assertTrue(temporary[0].exists())
+                if finish == 'probe':
+                    self.mode('normal')
+                    worker.run('clear_guides', WINDOW)
+                else:
+                    worker.close()
+                self.assertFalse(temporary[0].exists())
+
+    def test_cleanup_skips_locked_or_growing_files(self):
+        out = self.base/'out'
+        out.mkdir()
+        worker = self.worker(cleanup_delays=(.2,)*30, quiet_seconds=.4)
+        growing = out/temporary_name('c'*32)
+        locked = out/temporary_name('d'*32)
+        growing.write_bytes(b'1')
+        locked.write_bytes(b'1')
+        handle = locked.open('rb')  # 模拟 Photoshop 仍占用文件。
+        self.addCleanup(handle.close)
+        worker._mark_unconfirmed(growing)
+        worker._mark_unconfirmed(locked)
+        end = time.monotonic() + 1.2
+        appended = 0
+        while time.monotonic() < end:
+            with growing.open('ab') as stream:
+                stream.write(b'x')
+            appended += 1
+            time.sleep(.05)
+        # 写入期间从未被删除（否则追加会重建文件，长度对不上）。
+        self.assertEqual(growing.stat().st_size, 1 + appended)
+        wait_for(lambda: not growing.exists())  # 停止写入并安静一段时间后才清理。
+        self.assertTrue(locked.exists())
+        handle.close()
+        wait_for(lambda: not locked.exists())
+
+    def test_bad_temporary_message_is_rejected_and_never_tracked(self):
+        out = self.base/'out'
+        out.mkdir()
+        final = out/'final.png'
+        final.write_bytes(b'user')
+        self.mode('export-bad')
+        worker = self.worker(cleanup_delays=(.1,), quiet_seconds=0)
+        with self.assertRaisesRegex(RuntimeError, '消息异常'):
+            worker.run('export_png', WINDOW)
+        self.assertTrue(worker.unconfirmed)
+        self.assertEqual(worker._temporaries, {})
+        time.sleep(.3)
+        self.assertEqual(final.read_bytes(), b'user')
+
 
 class PhotoshopHostTests(unittest.TestCase):
     def test_script_proxy_distinguishes_file_picker_from_mutation(self):
@@ -262,6 +424,109 @@ class PhotoshopHostTests(unittest.TestCase):
         self.assertIn('2 条',response['message'])
         release.assert_called_once()
         app.DoJavaScript.assert_called_once_with(actions.CLEAR_GUIDES_SCRIPT)
+        native.close.assert_called_once()
+
+    def serve(self, request):
+        import photoshop_worker_host as host
+        source, output = io.BytesIO(), io.BytesIO()
+        write_frame(source, encode_json(request))
+        source.seek(0)
+        host.serve(source, output)
+        end = output.tell()
+        output.seek(0)
+        messages = []
+        while output.tell() < end:
+            messages.append(read_json(output, MAX_HEADER_BYTES))
+        return messages[1:]  # 去掉握手帧
+
+    def test_probe_is_read_only_and_reports_version(self):
+        import photoshop_worker_host as host
+        import pythoncom
+        app = Mock(Version='25.0')
+        native = Mock()
+        request = dict(version=1, id='p', action='probe', window=vars(WINDOW))
+        with patch.object(host, 'TargetWindow', return_value=native), patch('pythoncom.CoInitialize'), \
+                patch('pythoncom.CoUninitialize') as release, patch('win32com.client.GetActiveObject', return_value=app):
+            phase, result = self.serve(request)
+        self.assertEqual(phase['phase'], 'executing')
+        self.assertEqual((result['ok'], result['message']), (True, '25.0'))
+        app.DoJavaScript.assert_not_called()
+        release.assert_called_once()
+        native.close.assert_called_once()
+        error = pythoncom.com_error(-2147221021, 'Operation unavailable', None, None)
+        with patch.object(host, 'TargetWindow', return_value=Mock()), patch('pythoncom.CoInitialize'), \
+                patch('pythoncom.CoUninitialize'), patch('win32com.client.GetActiveObject', side_effect=error):
+            _, result = self.serve(request)
+        # 探测本身不改文档，失败时不附带“执行状态未确认”。
+        self.assertEqual((result['ok'], result['message']), (False, 'Photoshop 暂时无法响应'))
+
+    def test_export_forwards_parent_named_temporary(self):
+        import photoshop_worker_host as host
+        token = 'c' * 32
+        folder = Path(tempfile.gettempdir())
+
+        def fake_run(action, window, native, cancel, progress=None, temporary_name=None, on_temporary=None):
+            progress('selecting')
+            on_temporary(folder / temporary_name)
+            progress('executing')
+            return 'exported'
+
+        request = dict(version=1, id='e', action='export_png', window=vars(WINDOW), temporary=token)
+        with patch.object(host, 'TargetWindow', return_value=Mock()), \
+                patch('photoshop_actions.run_photoshop_action', side_effect=fake_run) as run:
+            messages = self.serve(request)
+        self.assertEqual(run.call_args.kwargs['temporary_name'], temporary_name(token))
+        self.assertEqual([m.get('phase') or m['type'] for m in messages], ['selecting', 'temporary', 'executing', 'result'])
+        self.assertEqual(messages[1]['path'], str(folder / temporary_name(token)))
+        self.assertTrue(messages[3]['ok'])
+
+    def test_malformed_temporary_token_is_rejected_before_touching_desktop(self):
+        import photoshop_worker_host as host
+        request = dict(version=1, id='e', action='export_png', window=vars(WINDOW), temporary='../evil')
+        with patch.object(host, 'TargetWindow') as target:
+            with self.assertRaisesRegex(ValueError, '请求无效'):
+                self.serve(request)
+        target.assert_not_called()
+
+    def fake_dlls(self, open_result=77, bind_ok=True):
+        user, kernel = Mock(), Mock()
+        user.OpenDesktopW.return_value = open_result
+        user.GetThreadDesktop.return_value = 55
+        user.SetThreadDesktop.side_effect = [bind_ok, True]
+        user.CloseDesktop.return_value = True
+        kernel.GetCurrentThreadId.return_value = 9
+        return user, kernel, (lambda name, **_: user if name == 'user32' else kernel)
+
+    def test_target_window_restores_original_desktop_and_closes_handle(self):
+        import photoshop_worker_host as host
+        user, kernel, loader = self.fake_dlls()
+        with patch.object(host.ctypes, 'WinDLL', side_effect=loader):
+            native = host.TargetWindow()
+            native.close()
+            native.close()
+        user.GetThreadDesktop.assert_called_once_with(9)
+        self.assertEqual([c.args for c in user.SetThreadDesktop.call_args_list], [(77,), (55,)])
+        user.CloseDesktop.assert_called_once_with(77)
+
+    def test_target_window_closes_handle_when_binding_fails(self):
+        import photoshop_worker_host as host
+        user, _, loader = self.fake_dlls(bind_ok=False)
+        with patch.object(host.ctypes, 'WinDLL', side_effect=loader):
+            with self.assertRaisesRegex(RuntimeError, '无法连接当前桌面'):
+                host.TargetWindow()
+        user.CloseDesktop.assert_called_once_with(77)
+        user, _, loader = self.fake_dlls(open_result=None)
+        with patch.object(host.ctypes, 'WinDLL', side_effect=loader):
+            with self.assertRaises(RuntimeError):
+                host.TargetWindow()
+        user.CloseDesktop.assert_not_called()
+
+    def test_host_import_does_not_load_parent_supervisor(self):
+        result = subprocess.run([sys.executable, '-B', '-c',
+            "import photoshop_worker_host,sys; loaded=[k for k in ('photoshop_worker','worker_process','task_control') if k in sys.modules]; "
+            "assert not loaded, loaded; assert not any(k=='PyQt5' or k.startswith('PyQt5.') for k in sys.modules)"],
+            cwd=ROOT, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_inprocess_switch_is_explicit_and_invalid_focus_never_starts(self):
         native = Mock()

@@ -75,7 +75,7 @@ def _publish_png(temporary, destination):
     return destination
 
 
-def _export_png(app, window, native, cancel):
+def _export_png(app, window, native, cancel, temporary_name=None, on_temporary=None):
     result = str(app.DoJavaScript(PNG_DESTINATION_SCRIPT))
     if result == 'no_document':
         raise ValueError('Photoshop 没有打开文档')
@@ -94,10 +94,19 @@ def _export_png(app, window, native, cancel):
     check_cancelled(cancel)
     if not native.valid(window) or native.foreground() != window.hwnd:
         raise ValueError('窗口已切换，未导出 PNG；请回到 Photoshop 重新唤出轮盘')
-    fd, filename = tempfile.mkstemp(prefix='.lumipin-png-', suffix='.png', dir=destination.parent)
+    if temporary_name is None:
+        fd, filename = tempfile.mkstemp(prefix='.lumipin-png-', suffix='.png', dir=destination.parent)
+    else:
+        # 临时文件名由父进程指定：执行状态未确认时，父进程据此延迟清理残留文件。
+        if Path(temporary_name).name != temporary_name or not temporary_name.startswith('.lumipin-png-'):
+            raise ValueError('PNG 临时文件名无效')
+        filename = str(destination.parent / temporary_name)
+        fd = os.open(filename, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_BINARY', 0), 0o600)
     os.close(fd)
     temporary = Path(filename)
     try:
+        if on_temporary is not None:
+            on_temporary(temporary)
         result = str(app.DoJavaScript(_png_export_script(document_id, temporary)))
         if result in ('no_document', 'document_changed'):
             raise ValueError('当前文档已切换，未导出 PNG；请重新唤出轮盘')
@@ -204,7 +213,7 @@ class _ProgressApp:
         return self.app.DoJavaScript(script)
 
 
-def run_photoshop_action(action, window, native, cancel, progress=None):
+def run_photoshop_action(action, window, native, cancel, progress=None, temporary_name=None, on_temporary=None):
     if action not in ("clear_guides", "export_png", "place_psd"):
         raise ValueError("未注册的 Photoshop 动作")
     if window.executable != "photoshop.exe" or not native.valid(window):
@@ -226,7 +235,10 @@ def run_photoshop_action(action, window, native, cancel, progress=None):
         if not native.valid(window) or native.foreground() != window.hwnd:
             raise ValueError("窗口已切换，未执行动作；请回到 Photoshop 重新唤出轮盘")
         if action == 'export_png':
-            return _export_png(app, window, native, cancel)
+            # 仅在调用方提供时才传临时文件参数，保持原有四参数调用不变。
+            extra = {key: value for key, value in (('temporary_name', temporary_name), ('on_temporary', on_temporary))
+                     if value is not None}
+            return _export_png(app, window, native, cancel, **extra)
         if action == 'place_psd':
             return _place_psd(app, window, native, cancel)
         result = str(app.DoJavaScript(CLEAR_GUIDES_SCRIPT))
@@ -242,3 +254,25 @@ def run_photoshop_action(action, window, native, cancel, progress=None):
     if result.startswith("cleared:") and result[8:].isdigit():
         return f"已清除 {result[8:]} 条参考线 · 可在 Photoshop 中撤销"
     raise ValueError("Photoshop 未返回执行结果，请检查当前文档")
+
+
+def probe_photoshop():
+    """只读探测：连接已运行的 Photoshop 并读取版本号，不执行脚本、不改文档。
+
+    Photoshop 仍在执行脚本或停在对话框时，这次 COM 调用会被拒绝或一直等待，由父进程的短时限兜底。
+    """
+    try:
+        import pythoncom
+        import win32com.client
+    except ImportError as exc:
+        raise ValueError("Photoshop 动作需要安装 pywin32，请更新 LumiPin 依赖") from exc
+    pythoncom.CoInitialize()
+    app = None
+    try:
+        app = win32com.client.GetActiveObject("Photoshop.Application")
+        return str(app.Version)
+    except pythoncom.com_error as exc:
+        raise ValueError("Photoshop 暂时无法响应") from exc
+    finally:
+        app = None
+        pythoncom.CoUninitialize()

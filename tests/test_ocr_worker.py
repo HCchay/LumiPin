@@ -12,13 +12,14 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from ocr_worker import OcrWorker
 from task_control import TaskCancelled
 import ocr_protocol as protocol
+import worker_process
 
 
 HOST = r'''
@@ -37,7 +38,14 @@ while True:
   request = read_json(sys.stdin.buffer, MAX_HEADER_BYTES)
   pixels = read_frame(sys.stdin.buffer, MAX_PIXELS_BYTES)
  except EOFError: break
- (directory / 'entered').write_text(request['language'])
+ lang = request.get('language', request.get('operation', ''))
+ (directory / 'entered').write_text(lang)
+ if request.get('operation') == 'warmup':
+  write_frame(sys.stdout.buffer, encode_json({'id':request['id'], 'ok':True, 'text':'', 'blocks':[], 'warm':True}))
+  continue
+ if lang == 'error':
+  write_frame(sys.stdout.buffer, encode_json({'id':request['id'], 'ok':False, 'error':'识别失败测试'}))
+  continue
  if request['language'] == 'crash' or (request['language']=='crash-once' and not (directory / 'crashed').exists()):
   (directory / 'crashed').touch()
   os._exit(7)
@@ -50,6 +58,7 @@ while True:
   time.sleep(60)
  if request['language'] in ('hang','tree'): time.sleep(60)
  if request['language'] == 'slow': time.sleep(.4)
+ if request['language'] == 'slow1': time.sleep(1)
  write_frame(sys.stdout.buffer, encode_json({'id':request['id'], 'ok':True, 'text':str(os.getpid()), 'blocks':[]}))
 '''
 
@@ -87,8 +96,8 @@ class OcrWorkerTests(unittest.TestCase):
         self.host = self.base / 'host.py'
         self.host.write_text(HOST, encoding='utf-8')
 
-    def worker(self, timeout=3, idle=30, mode='normal'):
-        worker = OcrWorker(timeout, idle, [sys.executable, '-B', str(self.host), str(ROOT), str(self.base), mode])
+    def worker(self, timeout=3, idle=30, mode='normal', **kwargs):
+        worker = OcrWorker(timeout, idle, [sys.executable, '-B', str(self.host), str(ROOT), str(self.base), mode], **kwargs)
         self.addCleanup(worker.close)
         return worker
 
@@ -223,6 +232,257 @@ class OcrWorkerTests(unittest.TestCase):
         pid = int((self.base/'starts').read_text().strip())
         wait_for(lambda: not alive(pid))
 
+    def test_pre_cancel_with_free_lock_keeps_hot_worker(self):
+        worker = self.worker()
+        first = self.recognize(worker)[0]
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(TaskCancelled):
+            self.recognize(worker, cancel=cancel)
+        self.assertEqual(str(worker.pid), first)
+        self.assertTrue(alive(worker.pid))
+        self.assertEqual(self.recognize(worker)[0], first)
+
+    def test_queue_wait_does_not_count_against_recognition_timeout(self):
+        worker = self.worker(timeout=1.6)
+        first = self.recognize(worker)[0]  # 先拉起进程，排除启动耗时的干扰
+        a, first_result = self.background(worker, 'slow1')
+        wait_for(lambda: worker.busy)
+        b, second_result = self.background(worker, 'slow1')
+        a.join(4)
+        b.join(4)
+        # 第二个请求排队约 1 秒、执行约 1 秒；时限从拿到执行权后才开始算，所以两个都能完成。
+        self.assertEqual(first_result, [(first, [])])
+        self.assertEqual(second_result, [(first, [])])
+
+    def test_queue_limit_rejects_without_touching_active_request(self):
+        worker = self.worker(queue_timeout=.2)
+        cancel = threading.Event()
+        thread, _ = self.background(worker, 'hang', cancel)
+        wait_for(lambda: (self.base/'entered').exists())
+        pid = worker.pid
+        start = time.monotonic()
+        with self.assertRaisesRegex(TimeoutError, '排队'):
+            self.recognize(worker)
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertEqual(worker.pid, pid)
+        self.assertTrue(alive(pid))
+        cancel.set()
+        thread.join(3)
+
+    def test_host_reported_failure_keeps_hot_worker(self):
+        worker = self.worker()
+        first = self.recognize(worker)[0]
+        with self.assertRaisesRegex(RuntimeError, '识别失败测试'):
+            self.recognize(worker, 'error')
+        self.assertEqual(str(worker.pid), first)
+        self.assertEqual(self.recognize(worker)[0], first)
+        self.assertEqual(len((self.base/'starts').read_text().splitlines()), 1)
+
+    def test_warmup_starts_process_once_and_skips_when_warm_busy_or_closed(self):
+        worker = self.worker()
+        self.assertFalse(worker.warm)
+        self.assertTrue(worker.warmup())
+        self.assertTrue(worker.warm)
+        pid = worker.pid
+        self.assertFalse(worker.warmup())  # 已热：不重复预热。
+        self.assertEqual(self.recognize(worker)[0], str(pid))  # 预热好的进程直接用于识别。
+        self.assertEqual(len((self.base/'starts').read_text().splitlines()), 1)
+        cancel = threading.Event()
+        thread, _ = self.background(worker, 'hang', cancel)
+        wait_for(lambda: (self.base/'entered').read_text() == 'hang')
+        self.assertFalse(worker.warmup())  # 正忙：直接返回，不排队。
+        cancel.set()
+        thread.join(3)
+        worker.close()
+        self.assertFalse(worker.warmup())
+
+    def test_idle_seconds_change_reschedules_waiting_idle_timer(self):
+        worker = self.worker(idle=30)
+        self.recognize(worker)
+        child = worker._child
+        worker.set_idle_seconds(.2)
+        wait_for(lambda: worker.pid is None)
+        self.assertIsNotNone(child.proc.poll())
+        with self.assertRaises(ValueError):
+            worker.set_idle_seconds(0)
+
+    def test_close_returns_quickly_even_if_cleanup_is_slow(self):
+        worker = self.worker()
+        self.recognize(worker)
+        pid, child = worker.pid, worker._child
+        real_close = worker_process.WorkerProcess.close
+
+        def slow_close(target, timeout=3):
+            time.sleep(1.5)
+            real_close(target, timeout)
+
+        with patch.object(worker_process.WorkerProcess, 'close', slow_close):
+            start = time.monotonic()
+            worker.close()
+            self.assertLess(time.monotonic() - start, .8)
+            wait_for(lambda: not alive(pid))  # Job 已关闭，进程树立即结束。
+            wait_for(lambda: not Path(child.directory.name).exists(), timeout=6)
+
+
+class FakeWorker:
+    def __init__(self, busy=False, warm=False):
+        self.busy, self.warm = busy, warm
+        self.calls = 0
+
+    def warmup(self):
+        self.calls += 1
+        return True
+
+
+class ModuleSettingsTests(unittest.TestCase):
+    """模块级预热与空闲回收配置；只用假工作进程，日志写到临时目录。"""
+
+    def setUp(self):
+        import ocr_worker
+        self.module = ocr_worker
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.log = Path(self.temp.name) / 'ocr_worker.log'
+        for name, value in (('_prewarm_thread', None), ('_prewarm_last', None), ('_shutting_down', False),
+                            ('_shared', None), ('_idle_seconds', ocr_worker.DEFAULT_IDLE_SECONDS),
+                            ('LOG_PATH', self.log)):
+            patcher = patch.object(ocr_worker, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch.dict(os.environ, {'LUMIPIN_INPROC_WORKER': '0'})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def prewarm(self, fake):
+        with patch.object(self.module, 'shared_worker', return_value=fake):
+            started = self.module.prewarm()
+        if started:
+            self.module._prewarm_thread.join(5)
+        return started
+
+    def test_idle_seconds_are_clamped_and_invalid_values_use_default(self):
+        for value, expected in ((True, 300), ('abc', 300), (None, 300), (float('nan'), 300),
+                                (float('inf'), 300), ([], 300), (10, 30), (99999, 3600),
+                                ('120', 120), (600, 600)):
+            with self.subTest(value=value):
+                self.assertEqual(self.module.idle_seconds_from(value), expected)
+
+    def test_configure_reads_setting_and_updates_existing_worker(self):
+        config = Mock()
+        config.get.return_value = 10
+        shared = Mock()
+        self.module._shared = shared
+        self.assertEqual(self.module.configure(config), 30)
+        config.get.assert_called_once_with('OCR.IdleSeconds', 300)
+        shared.set_idle_seconds.assert_called_once_with(30)
+        self.assertEqual(self.module._idle_seconds, 30)
+        config.get.side_effect = RuntimeError('配置损坏')
+        self.assertEqual(self.module.configure(config), 300)
+        self.assertEqual(self.module.configure(idle_seconds=45), 45)
+        self.assertEqual(self.module.configure(), 300)
+
+    def test_shared_worker_uses_configured_idle_seconds_and_log_path(self):
+        self.module.configure(idle_seconds=45)
+        worker = self.module.shared_worker()
+        self.addCleanup(worker.close)
+        self.assertEqual(worker.idle_seconds, 45)
+        self.assertEqual(worker.log_path, self.log)
+        self.assertIs(self.module.shared_worker(), worker)
+
+    def test_prewarm_runs_in_background_and_debounces(self):
+        fake = FakeWorker()
+        self.assertTrue(self.prewarm(fake))
+        self.assertEqual(fake.calls, 1)
+        self.assertFalse(self.prewarm(fake))  # 10 秒去抖窗口内不重复安排。
+        self.module._prewarm_last -= self.module.PREWARM_DEBOUNCE_SECONDS + 1
+        self.assertTrue(self.prewarm(fake))
+        self.assertEqual(fake.calls, 2)
+
+    def test_prewarm_skips_busy_warm_shutdown_and_inprocess_mode(self):
+        for fake in (FakeWorker(busy=True), FakeWorker(warm=True)):
+            self.assertFalse(self.prewarm(fake))
+            self.assertEqual(fake.calls, 0)
+        self.module._shutting_down = True
+        self.assertFalse(self.prewarm(FakeWorker()))
+        self.module._shutting_down = False
+        with patch.object(self.module, 'shared_worker', side_effect=TaskCancelled()):
+            self.assertFalse(self.module.prewarm())
+        with patch.dict(os.environ, {'LUMIPIN_INPROC_WORKER': '1'}), \
+                patch.object(self.module, 'shared_worker') as shared:
+            self.assertFalse(self.module.prewarm())
+            shared.assert_not_called()
+
+    def test_prewarm_never_blocks_caller_and_logs_failures(self):
+        gate = threading.Event()
+
+        class SlowFailing(FakeWorker):
+            def warmup(self):
+                gate.wait(5)
+                raise RuntimeError('模型加载失败')
+
+        with patch.object(self.module, 'shared_worker', return_value=SlowFailing()):
+            start = time.monotonic()
+            self.assertTrue(self.module.prewarm())
+            self.assertLess(time.monotonic() - start, .5)
+            self.assertFalse(self.module.prewarm())  # 上一次预热仍在后台进行。
+        gate.set()
+        self.module._prewarm_thread.join(5)
+        text = self.log.read_text('utf-8')
+        self.assertIn('OCR 预热失败', text)
+        self.assertIn('模型加载失败', text)
+
+
+class HostServeTests(unittest.TestCase):
+    """直接驱动工作进程的 serve 循环；识别与模型加载均为替身。"""
+
+    GOOD = dict(version=1, id='ok', width=1, height=1, stride=4, format='RGBA', language='auto')
+
+    def serve(self, *requests):
+        import ocr_worker_host as host
+        source, output = io.BytesIO(), io.BytesIO()
+        for header, pixels in requests:
+            protocol.write_frame(source, protocol.encode_json(header))
+            protocol.write_frame(source, pixels)
+        source.seek(0)
+        host.serve(source, output)
+        end = output.tell()
+        output.seek(0)
+        self.assertEqual(protocol.read_json(output, protocol.MAX_HEADER_BYTES)['ready'], protocol.VERSION)
+        responses = []
+        while output.tell() < end:
+            responses.append(protocol.read_json(output, protocol.MAX_RESULT_BYTES))
+        return responses
+
+    def test_bad_requests_get_errors_and_service_continues(self):
+        missing_id = {k: v for k, v in self.GOOD.items() if k != 'id'}
+        with patch('ocr_engine.recognize', return_value=('hi', [])) as recognize, \
+                patch('ocr_engine.OcrEngine.is_warm', return_value=False):
+            responses = self.serve((dict(version=99, id='old'), b''), (missing_id, b'\xff' * 4),
+                                   ([1, 2], b'xyz'), (self.GOOD, b'\x01\x02\x03\xff'))
+        self.assertEqual([r['id'] for r in responses], ['old', None, None, 'ok'])
+        self.assertIn('版本', responses[0]['error'])
+        self.assertIn('编号', responses[1]['error'])
+        self.assertIn('版本', responses[2]['error'])
+        self.assertEqual(responses[3], {'id': 'ok', 'ok': True, 'text': 'hi', 'blocks': [], 'warm': False})
+        recognize.assert_called_once()
+        self.assertEqual(recognize.call_args.args, (b'\x01\x02\x03\xff', 1, 1, 4, 'RGBA', 'auto'))
+
+    def test_warmup_loads_model_without_pixels(self):
+        with patch('ocr_engine.OcrEngine.warmup', return_value=True) as warmup, \
+                patch('ocr_engine.OcrEngine.is_warm', return_value=True), \
+                patch('ocr_engine.recognize') as recognize:
+            responses = self.serve((dict(version=1, id='w', operation='warmup'), b''))
+        warmup.assert_called_once()
+        recognize.assert_not_called()
+        self.assertEqual(responses, [{'id': 'w', 'ok': True, 'text': '', 'blocks': [], 'warm': True}])
+        with patch('ocr_engine.OcrEngine.warmup', return_value=False), \
+                patch('ocr_engine.OcrEngine.is_warm', return_value=False):
+            response, = self.serve((dict(version=1, id='w2', operation='warmup'), b''))
+        self.assertFalse(response['ok'])
+        self.assertIn('RapidOCR', response['error'])
+        self.assertFalse(response['warm'])
+
 
 class ProtocolTests(unittest.TestCase):
     def test_partial_writes_round_trip(self):
@@ -237,6 +497,62 @@ class ProtocolTests(unittest.TestCase):
     def test_rejects_oversized_frame_before_reading_body(self):
         with self.assertRaises(ValueError):
             protocol.read_frame(io.BytesIO(struct.pack('<I', 1000)), 100)
+
+    def test_read_exact_fills_buffer_from_short_reads(self):
+        class Trickle(io.RawIOBase):
+            def __init__(self, data):
+                self.data, self.pos = data, 0
+
+            def readable(self):
+                return True
+
+            def readinto(self, buffer):
+                count = min(3, len(buffer), len(self.data) - self.pos)
+                buffer[:count] = self.data[self.pos:self.pos + count]
+                self.pos += count
+                return count
+
+        result = protocol.read_frame(Trickle(struct.pack('<I', 11) + b'hello world'), 100)
+        self.assertEqual(result, b'hello world')
+        self.assertIsInstance(result, bytearray)
+        with self.assertRaises(EOFError):
+            protocol.read_exact(Trickle(b'abc'), 5)
+
+    def test_read_exact_without_readinto_and_non_blocking_stream(self):
+        class ReadOnly:
+            def __init__(self, data):
+                self.data = data
+
+            def read(self, size):
+                part, self.data = self.data[:min(2, size)], self.data[min(2, size):]
+                return part
+
+        class NonBlocking(io.RawIOBase):
+            def readable(self):
+                return True
+
+            def readinto(self, buffer):
+                return None
+
+        self.assertEqual(protocol.read_exact(ReadOnly(b'abcdef'), 5), b'abcde')
+        with self.assertRaises(EOFError):
+            protocol.read_exact(ReadOnly(b'ab'), 5)
+        with self.assertRaises(BlockingIOError):
+            protocol.read_exact(NonBlocking(), 4)
+
+    def test_validate_pixels_accepts_bytearray_only_as_extra_type(self):
+        self.assertEqual(protocol.validate_pixels(bytearray(4), 1, 1, 4, 'RGBA'), 'RGBA')
+        with self.assertRaises(ValueError):
+            protocol.validate_pixels(memoryview(bytes(4)), 1, 1, 4, 'RGBA')
+
+    def test_host_import_chain_does_not_load_qt(self):
+        script = ("import ocr_worker_host, ocr_engine, ocr_protocol, sys; "
+                  "loaded = [n for n in sys.modules if n == 'PyQt5' or n.startswith('PyQt5.')]; "
+                  "assert not loaded, loaded")
+        env = dict(os.environ, OPENBLAS_NUM_THREADS='1')
+        result = subprocess.run([sys.executable, '-B', '-c', script], cwd=ROOT, env=env,
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_main_import_does_not_load_onnx(self):
         env = dict(os.environ, LUMIPIN_INPROC_WORKER='0', OPENBLAS_NUM_THREADS='1')
