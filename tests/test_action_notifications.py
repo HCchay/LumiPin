@@ -146,3 +146,37 @@ class FakeWinEvents:
         return True
     def notify(self,hwnd):
         self.callback(self.handle,3,hwnd,0,0,0,0)
+
+class ForegroundEventsCleanupTests(unittest.TestCase):
+    def start_events(self,api):
+        from unittest.mock import patch
+        from foreground_events import ForegroundEvents
+        events=ForegroundEvents()
+        with patch('foreground_events.ctypes.WinDLL',return_value=api):
+            self.assertTrue(events.start())
+        return events
+
+    def test_destroyed_without_close_still_unhooks(self):
+        from PyQt5 import sip
+        api=FakeWinEvents()
+        events=self.start_events(api)
+        sip.delete(events)
+        self.assertEqual(api.removed,[api.handle])
+
+    def test_close_from_other_thread_retains_callback_instead_of_unhooking(self):
+        import threading
+        import foreground_events
+        api=FakeWinEvents()
+        events=self.start_events(api)
+        retained=len(foreground_events._retained_callbacks)
+        with self.assertLogs('foreground_events',level='WARNING'):
+            worker=threading.Thread(target=events.close);worker.start();worker.join()
+        # 非订阅线程不调用 UnhookWinEvent，改为保留回调并停用通知。
+        self.assertEqual(api.removed,[])
+        self.assertEqual(len(foreground_events._retained_callbacks),retained+1)
+        received=[]
+        events.changed.connect(lambda:received.append(1))
+        api.notify(101);APP.processEvents()
+        self.assertEqual(received,[])
+        events.close()
+        self.assertEqual(api.removed,[])
