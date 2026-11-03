@@ -199,6 +199,46 @@ def install_global_excepthook() -> None:
     sys.excepthook = _excepthook
 
 
+MAIN_LOG_MAX_BYTES = 1 << 20  # 单个日志文件约 1 MiB
+MAIN_LOG_BACKUPS = 2          # 另保留 2 份旧日志，合计不超过约 3 MiB
+
+
+def _configure_file_logging(log_dir: Optional[str] = None) -> Optional[str]:
+    """把 logging 的 INFO 及以上写入 userdata/lumipin.log，按大小滚动。
+
+    pythonw 运行时没有控制台，录屏后端选择、硬件编码回退、DDA 重建、索引与钩子等模块的日志原本看不到；
+    写入文件后，用户反馈卡顿或异常时可以据此判断当时走的是哪条路径。
+    只在常驻实例里调用（--selftest 等临时进程不写，避免两个进程同时滚动同一个文件）；
+    重复调用不会重复添加。返回日志文件路径，无法创建时返回 None，不影响启动。
+    """
+    import logging
+    import logging.handlers
+
+    root = logging.getLogger()
+    for handler in root.handlers:
+        if getattr(handler, "_lumipin_main_log", False):
+            return handler.baseFilename
+    log_dir = log_dir or os.path.join(_APP_DIR, "userdata")
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        # delay=True：第一次真正写日志时才打开文件。
+        handler = logging.handlers.RotatingFileHandler(
+            os.path.join(log_dir, "lumipin.log"), maxBytes=MAIN_LOG_MAX_BYTES,
+            backupCount=MAIN_LOG_BACKUPS, encoding="utf-8", delay=True)
+    except OSError:
+        return None
+    handler._lumipin_main_log = True
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s [%(threadName)s] %(message)s"))
+    root.addHandler(handler)
+    if root.level == logging.NOTSET or root.level > logging.INFO:
+        root.setLevel(logging.INFO)
+    # 第三方库的 INFO 较多且对排查帮助不大，只保留警告及以上。
+    for name in ("comtypes", "PIL", "urllib3"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+    return handler.baseFilename
+
+
 def create_lumipin_app_icon() -> QIcon:
     """返回支持小尺寸光学校正与高清导出的自有品牌图标。"""
     from brand_icon import create_brand_icon
@@ -2425,6 +2465,8 @@ class LumiPinController:
 
 def main() -> None:
     install_global_excepthook()
+    if "--selftest" not in sys.argv:
+        _configure_file_logging()
     # 绑定独立 Windows AppUserModelID，避免任务栏与系统将进程识别为通用 python.exe
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LumiPin.Desktop.Capture.2.5")
