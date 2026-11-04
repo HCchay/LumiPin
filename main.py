@@ -28,6 +28,63 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
+
+def _prepare_host_stdio() -> None:
+    """子进程宿主的标准输入输出准备。
+
+    打包版的内嵌解释器不会像 python.exe 那样把 0/1/2 号句柄切到二进制模式；OCR / PS 协议是二进制帧，
+    文本模式下换行符会被改写，这里显式切换。stderr 写入工作进程日志，统一为 UTF-8，
+    与源码版 PYTHONIOENCODING=utf-8 的效果一致。源码版重复设置没有副作用。
+    """
+    if sys.platform == "win32":
+        import msvcrt
+
+        for fd in (0, 1, 2):
+            try:
+                msvcrt.setmode(fd, os.O_BINARY)
+            except OSError:
+                pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+def _run_host(args: List[str]) -> int:
+    """打包版子进程入口：LumiPin.exe --host <input_hook|ocr|photoshop> [参数...]。
+
+    打包版没有独立的 python.exe 与 .py 宿主脚本，输入钩子、OCR、PS 子进程都由主程序带参数启动。
+    各分支显式导入，便于 PyInstaller 静态收集依赖；三个宿主都不导入 Qt。
+    """
+    name = args[0] if args else ""
+    _prepare_host_stdio()
+    if name == "input_hook":
+        import input_hook_host
+
+        return input_hook_host.main(list(args[1:]))
+    if name == "ocr":
+        import ocr_worker_host
+
+        return ocr_worker_host.main()
+    if name == "photoshop":
+        import photoshop_worker_host
+
+        return photoshop_worker_host.main()
+    print(f"未知的子进程类型：{name!r}", file=sys.stderr)
+    return 2
+
+
+# 子进程分派必须放在单实例 IPC 转发之前，否则 "--host ocr" 会被当作 ocr 指令转发给已运行的实例。
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--host":
+    try:
+        _host_code = _run_host(sys.argv[2:])
+    except Exception:
+        # 打包版是窗口程序，未处理的异常会弹出对话框；后台子进程只把堆栈写入 stderr（工作进程日志）后退出。
+        traceback.print_exc()
+        _host_code = 1
+    sys.exit(_host_code)
+
 LUMIPIN_IPC_PORT = 47892
 
 

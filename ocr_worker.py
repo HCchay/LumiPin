@@ -3,7 +3,6 @@ import atexit
 import math
 import os
 from pathlib import Path
-import sys
 import threading
 import time
 import traceback
@@ -38,10 +37,8 @@ class OcrWorker:
                  queue_timeout=None, log_path=None):
         if timeout <= 0 or idle_seconds <= 0:
             raise ValueError("OCR 超时和空闲回收时间必须大于零")
-        python = Path(sys.executable)
-        if python.name.lower() == "pythonw.exe":
-            python = python.with_name("python.exe")
-        self.command = command or [str(python), "-B", str(HOST_SCRIPT)]
+        # 源码版为 python.exe -B 宿主脚本；打包版为 LumiPin.exe --host ocr。
+        self.command = command or app_paths.host_command("ocr", HOST_SCRIPT)
         self.timeout = timeout
         self.idle_seconds = idle_seconds
         # 排队只受取消、关闭和这个宽松上限约束；识别时限从拿到执行权后才开始计算。

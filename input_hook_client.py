@@ -39,7 +39,8 @@ def enable_out_of_process():
     global _enabled
     if os.environ.get("LUMIPIN_INPROC_HOOKS") == "1" or sys.platform != "win32":
         return False
-    if not os.path.exists(HOST_SCRIPT):
+    # 打包版没有 .py 宿主脚本，由 LumiPin.exe --host input_hook 启动，不检查脚本文件。
+    if not app_paths.is_frozen() and not os.path.exists(HOST_SCRIPT):
         return False
     _enabled = True
     atexit.register(shutdown)
@@ -195,11 +196,16 @@ class InputHookBridge:
         env = dict(os.environ)
         env["LUMIPIN_HOOK_KEY"] = authkey.hex()
         env["PYTHONIOENCODING"] = "utf-8"
-        args = [self.python, self.host_script, "--parent", str(os.getpid()),
-                "--address", address, "--log", self.log_path]
+        if app_paths.is_frozen():
+            # 打包版没有独立的 python.exe 与 .py 宿主脚本，由主程序带参数启动，见 main.py 的 --host 分派。
+            command = [sys.executable, "--host", "input_hook"]
+        else:
+            command = [self.python, self.host_script]
+        args = command + ["--parent", str(os.getpid()), "--address", address, "--log", self.log_path]
         self.proc = subprocess.Popen(args, env=env, cwd=os.path.dirname(self.host_script),
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, creationflags=0x08000000)
+                                     stderr=subprocess.DEVNULL, creationflags=0x08000000,
+                                     startupinfo=app_paths.child_startupinfo())
         return address, authkey
 
     def _connect(self, address, authkey):

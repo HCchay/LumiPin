@@ -4,7 +4,6 @@ import math
 import os
 from pathlib import Path
 import queue
-import sys
 import threading
 import time
 import uuid
@@ -49,10 +48,9 @@ class PhotoshopWorker:
         if any(not math.isfinite(v) or v <= 0
                for v in (*self.limits.values(), heavy_execution_timeout, probe_timeout)):
             raise ValueError('Photoshop 时限必须是大于零的有限数')
-        python = Path(sys.executable)
-        if python.name.lower() == 'pythonw.exe':
-            python = python.with_name('python.exe')
-        self.command = command or [str(python), '-B', str(Path(__file__).with_name('photoshop_worker_host.py'))]
+        # 源码版为 python.exe -B 宿主脚本；打包版为 LumiPin.exe --host photoshop。
+        self.command = command or app_paths.host_command(
+            'photoshop', Path(__file__).with_name('photoshop_worker_host.py'))
         self.log_path = log_path
         self.cleanup_delays = tuple(cleanup_delays)
         self.quiet_seconds = quiet_seconds

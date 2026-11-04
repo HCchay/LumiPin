@@ -8,6 +8,8 @@ import threading
 import time
 import traceback
 
+import app_paths
+
 LOG_LIMIT = 1024 * 1024
 _logger = logging.getLogger("lumipin.worker")
 _log_locks = {}
@@ -82,6 +84,7 @@ class WorkerProcess:
                                          stderr=subprocess.PIPE if self.log else subprocess.DEVNULL,
                                          bufsize=0, env=env,
                                          cwd=str(Path(__file__).parent),
+                                         startupinfo=app_paths.child_startupinfo(),
                                          creationflags=subprocess.CREATE_NO_WINDOW | 0x4)
             if self.log is not None:
                 self._stderr_thread = threading.Thread(
