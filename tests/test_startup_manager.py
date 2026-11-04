@@ -73,6 +73,29 @@ class StartupTests(unittest.TestCase):
             startup.set_enabled(True)
         self.assertFalse(startup.is_enabled())
 
+    @patch.object(startup, "startup_command", return_value="LumiPin.exe --autostart")
+    def test_readback_mismatch_raises_verify_error(self, command):
+        # 安全软件拦截后仍返回成功时，写入被丢弃，读回不一致。
+        self.registry.SetValueEx.side_effect = None
+        with self.assertRaises(startup.StartupVerifyError):
+            startup.set_enabled(True)
+        self.assertNotIn("LumiPin", self.values)
+
+    def test_blocked_errors_point_to_security_software(self):
+        # winreg 的“拒绝访问”带 winerror=5，构造时会映射为 PermissionError。
+        denied = OSError(None, "拒绝访问。", None, 5)
+        for exc in (PermissionError("denied"), denied, startup.StartupVerifyError("读回不一致")):
+            with self.subTest(exc=repr(exc)):
+                self.assertTrue(startup.is_blocked_by_security_software(exc))
+                message = startup.describe_error(exc)
+                self.assertIn("安全软件", message)
+                self.assertIn("信任区", message)
+
+    def test_other_errors_keep_original_message(self):
+        exc = OSError("未找到 pythonw.exe，无法在后台启动 LumiPin。")
+        self.assertFalse(startup.is_blocked_by_security_software(exc))
+        self.assertEqual(startup.describe_error(exc), "无法更新开机启动项：未找到 pythonw.exe，无法在后台启动 LumiPin。")
+
     @patch.object(startup, "set_enabled")
     def test_old_config_defaults_on_and_explicit_off_survives_reload(self, set_enabled):
         with tempfile.TemporaryDirectory() as folder:

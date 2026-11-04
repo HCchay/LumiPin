@@ -1159,7 +1159,7 @@ class ConfigurationWindow(DarkHudDialog):
             startup_manager.set_enabled(self.chk_autostart.isChecked())
         except OSError as exc:
             from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "设置未保存", f"无法更新开机启动项：{exc}")
+            QMessageBox.warning(self, "设置未保存", startup_manager.describe_error(exc))
             return
         self.config.set("System.AutoStart", self.chk_autostart.isChecked(), auto_save=False)
         self.config.set("Search", search_settings, auto_save=False)
@@ -2585,8 +2585,15 @@ def main() -> None:
             startup_manager.sync_startup(controller.config)
         except OSError as exc:
             print(f"[AutoStart] {exc}")
+            # 同时写入 lumipin.log：打包版没有控制台，同事反馈问题时可以据此确认原因。
+            import logging
+            logging.getLogger(__name__).warning("开机自启登记失败：%r", exc)
+            if startup_manager.is_blocked_by_security_software(exc):
+                autostart_hint = "可能被安全软件拦截，加入信任区后可在首选项里重新开启。"
+            else:
+                autostart_hint = "请在首选项设置中重新开启。"
             QTimer.singleShot(0, lambda: controller.hud_toast.show_toast(
-                "开机自动启动未生效", "请在首选项设置中重新开启。", duration_ms=4500))
+                "开机自动启动未生效", autostart_hint, duration_ms=4500))
         # 异常退出（断电、强制结束）可能留下录屏临时目录；启动稳定后在后台清理一次。
         _schedule_stale_recording_cleanup()
 

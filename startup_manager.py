@@ -11,6 +11,10 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 VALUE_NAME = "LumiPin"
 
 
+class StartupVerifyError(OSError):
+    """写入启动项后读回的内容不一致：常见于安全软件拦截了写入却仍返回成功。"""
+
+
 def launch_arguments() -> list[str]:
     """源码使用 pythonw；打包版使用自身，绝不继承截图等临时参数。"""
     executable = Path(sys.executable).resolve()
@@ -49,7 +53,7 @@ def set_enabled(enabled: bool) -> None:
                                0, winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, VALUE_NAME, 0, winreg.REG_SZ, command)
         if not is_enabled():
-            raise OSError("Windows 启动项写入后校验失败。")
+            raise StartupVerifyError("写入启动项后读回的内容不一致。")
     else:
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY,
@@ -62,3 +66,22 @@ def set_enabled(enabled: bool) -> None:
 def sync_startup(config) -> None:
     """旧配置缺少此项时默认开启，用户明确关闭后保持关闭。"""
     set_enabled(bool(config.get("System.AutoStart", True)))
+
+
+def is_blocked_by_security_software(exc: BaseException) -> bool:
+    """判断启动项修改是否多半被安全软件拦截。
+
+    当前用户的 Run 项本身不需要管理员权限。实测打包版在火绒防护下写入时返回
+    “拒绝访问”（WinError 5），而同一会话里的 PowerShell、python 都能以写权限打开该项，
+    所以拒绝访问和“写入后读回不一致”都按安全软件拦截提示，而不是让用户去排查权限。
+    """
+    return (isinstance(exc, (PermissionError, StartupVerifyError))
+            or getattr(exc, "winerror", None) == 5)
+
+
+def describe_error(exc: OSError) -> str:
+    """设置页弹窗用的说明：被拦截时提示加入信任区，其他错误保留原始信息便于排查。"""
+    if is_blocked_by_security_software(exc):
+        return ("Windows 没有接受开机启动项的修改，可能被火绒等安全软件拦截了。"
+                "可将 LumiPin 所在文件夹加入信任区后重试。")
+    return f"无法更新开机启动项：{exc}"
