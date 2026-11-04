@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FROZEN_EXE = str(ROOT / "dist" / "LumiPin" / "LumiPin.exe")
 
 # 在子进程里以 __main__ 身份执行 main.py：宿主模块换成记录调用的替身，并禁止单实例 IPC 转发，
-# 即使分派失效也不会把指令发给正在运行的 LumiPin（_try_send_ipc_command 只捕获 OSError）。
+# 即使分派失效也不会把指令发给正在运行的 LumiPin（单实例检查里的转发只捕获 OSError）。
 DRIVER = r'''
 import json, msvcrt, os, runpy, socket, sys, types
 

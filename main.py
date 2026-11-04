@@ -75,7 +75,8 @@ def _run_host(args: List[str]) -> int:
     return 2
 
 
-# 子进程分派必须放在单实例 IPC 转发之前，否则 "--host ocr" 会被当作 ocr 指令转发给已运行的实例。
+# 子进程分派必须放在单实例检查之前，否则 "--host ocr" 会被当作 ocr 指令转发给已运行的实例，
+# 子进程也不应占用单实例互斥量。
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--host":
     try:
         _host_code = _run_host(sys.argv[2:])
@@ -138,7 +139,10 @@ def _parse_cli_command(argv: List[str]) -> str:
 
 
 def _try_send_ipc_command(cmd: str) -> bool:
-    """尝试向已运行的 LumiPin 后台实例发送指令并等待 ACK 确认（耗时 < 10ms，无需加载 PyQt5）"""
+    """尝试向已运行的 LumiPin 后台实例发送指令并等待 ACK 确认（耗时 < 10ms，无需加载 PyQt5）
+
+    现在只用于兼容没有单实例互斥量的旧版本（见 _single_instance_gate）。
+    """
     try:
         with socket.create_connection(("127.0.0.1", LUMIPIN_IPC_PORT), timeout=0.35) as sock:
             payload = ((cmd or "show-dock") + "\n").encode("utf-8")
@@ -149,12 +153,166 @@ def _try_send_ipc_command(cmd: str) -> bool:
         return False
 
 
-# 若非自检模式且后台已有 LumiPin 实例在运行，直接瞬时投递指令并退出（零延迟响应 Quicker）
+# 单实例：同一登录会话里只运行一个 LumiPin（源码版与打包版共用，同一时间只能运行其中一个）。
+# 互斥量在加载 Qt 之前创建，覆盖整个启动过程；IPC 端口要等界面初始化完才开始监听，
+# 只靠端口判断时，启动期间重复打开会出现第二个实例。
+LUMIPIN_INSTANCE_MUTEX = "Local\\LumiPin.SingleInstance"
+_ERROR_ACCESS_DENIED = 5
+_ERROR_ALREADY_EXISTS = 183
+_instance_mutex = None
+_INSTANCE_BUSY_MESSAGE = (
+    "LumiPin 已经在运行（可能还在启动中），暂时没有响应。请稍等片刻再试；"
+    "如果一直这样，可以在任务管理器中结束 LumiPin 后重新打开。"
+)
+
+
+def _acquire_instance_mutex(name: str = LUMIPIN_INSTANCE_MUTEX):
+    """创建具名互斥量，返回 (句柄, 是否已有实例)；无法创建时返回 (None, False)，按没有互斥量处理。
+
+    只看互斥量是否已存在，不等待所有权。句柄保留到事件循环结束（_release_instance_mutex）；
+    进程异常退出时由系统关闭，不会留下误判。
+    """
+    if sys.platform != "win32":
+        return None, False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        handle = kernel32.CreateMutexW(None, False, name)
+        error = ctypes.get_last_error()
+    except Exception:
+        return None, False
+    if not handle:
+        # 以管理员身份运行的实例创建的互斥量，普通权限打开会被拒绝，同样说明已有实例。
+        return None, error == _ERROR_ACCESS_DENIED
+    return handle, error == _ERROR_ALREADY_EXISTS
+
+
+def _close_handle(handle) -> None:
+    if not handle:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def _release_instance_mutex() -> None:
+    """关闭本实例的互斥量句柄，之后再打开 LumiPin 会正常启动新实例；可重复调用。"""
+    global _instance_mutex
+    handle, _instance_mutex = _instance_mutex, None
+    _close_handle(handle)
+
+
+def _forward_to_running_instance(cmd: str, *, port: int = LUMIPIN_IPC_PORT, connect_window: float = 30.0,
+                                 ack_timeout: float = 10.0, retry_interval: float = 0.25) -> bool:
+    """把指令交给已在运行的实例，收到确认返回 True。
+
+    对方可能还在启动、尚未开始监听，连接失败时在 connect_window 秒内反复重试。
+    连上并发出指令后不再重发：对方先回复确认再执行，已送达的指令即使确认超时也可能稍后执行，
+    重发会让同一个动作执行两次。
+    """
+    payload = ((cmd or "show-dock") + "\n").encode("utf-8")
+    deadline = time.monotonic() + connect_window
+    while True:
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+            break
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(retry_interval)
+    with sock:
+        try:
+            sock.sendall(payload)
+            sock.settimeout(ack_timeout)
+            ack = sock.recv(16)
+        except OSError:
+            return False
+    return b"OK" in ack
+
+
+def _show_native_message(text: str) -> None:
+    """不加载 Qt 的系统提示框：重复打开时已运行的实例没有响应才会用到。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        try:
+            # 按显示器 DPI 绘制，高分屏上文字不发虚（-4 = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2）。
+            user32.SetProcessDpiAwarenessContext.argtypes = (ctypes.c_void_p,)
+            user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            pass
+        user32.MessageBoxW.argtypes = (wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT)
+        user32.MessageBoxW.restype = ctypes.c_int
+        # MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST
+        user32.MessageBoxW(None, text, "LumiPin", 0x40 | 0x10000 | 0x40000)
+    except Exception:
+        pass
+
+
+def _log_startup_event(message: str) -> None:
+    """单实例检查时写入 lumipin.log。此时还没有配置日志系统，也不加载 Qt，直接追加一行。"""
+    try:
+        import app_paths
+
+        folder = str(app_paths.data_dir())
+        os.makedirs(folder, exist_ok=True)
+        now = time.time()
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)) + f",{int(now % 1 * 1000):03d}"
+        with open(os.path.join(folder, "lumipin.log"), "a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} WARNING lumipin.single_instance [MainThread] {message}\n")
+    except Exception:
+        pass
+
+
+def _single_instance_gate(argv: List[str]) -> Optional[int]:
+    """启动前的单实例检查：返回退出码表示本进程应直接退出，返回 None 表示继续正常启动。
+
+    已有实例（哪怕还在启动中）时只把指令转交过去，不论是否送达都不再启动第二个实例；
+    没送达时，直接双击打开的给出提示，登录自启与 Quicker / 命令行调用只写日志。
+    """
+    global _instance_mutex
+    cmd = _parse_cli_command(argv)
+    autostart = "--autostart" in argv
+    # 登录启动只确保常驻，不改变已运行实例的工作台显示状态（对方收到 autostart 不做任何事）。
+    forward = cmd or ("autostart" if autostart else "show-dock")
+    handle, already = _acquire_instance_mutex()
+    if already:
+        _close_handle(handle)
+        if _forward_to_running_instance(forward):
+            return 0
+        _log_startup_event(f"LumiPin 已在运行但没有响应，指令 {forward!r} 未送达，本次启动不再继续。")
+        if not cmd and not autostart:
+            _show_native_message(_INSTANCE_BUSY_MESSAGE)
+        return 1
+    _instance_mutex = handle
+    # 兼容没有互斥量的旧版本：端口上已有实例在监听时照旧转交指令。
+    if _try_send_ipc_command(forward):
+        _release_instance_mutex()
+        return 0
+    if cmd in ("quit", "exit"):
+        # 没有正在运行的实例，退出指令不需要启动程序。
+        _release_instance_mutex()
+        return 0
+    return None
+
+
 if __name__ == "__main__" and "--selftest" not in sys.argv:
-    _early_cmd = _parse_cli_command(sys.argv)
-    # 登录启动只确保常驻，不改变已运行实例的工作台显示状态。
-    if _try_send_ipc_command(_early_cmd or ("autostart" if "--autostart" in sys.argv else "show-dock")):
-        sys.exit(0)
+    _gate_code = _single_instance_gate(sys.argv)
+    if _gate_code is not None:
+        sys.exit(_gate_code)
 
 # 默认由独立 OCR 进程加载模型；仅进程内回退需要在 Qt 前预加载 ONNX DLL。
 if os.environ.get("LUMIPIN_INPROC_WORKER") == "1":
@@ -1818,7 +1976,11 @@ class LumiPinController:
         # 4. 启动本地回环 IPC 监听服务 (127.0.0.1:47892)，支持 Quicker / 命令行毫秒级单实例命令唤醒
         self.ipc_server = QTcpServer(self.dock)
         self.ipc_server.newConnection.connect(self._on_ipc_connection)
-        self.ipc_server.listen(QHostAddress.LocalHost, LUMIPIN_IPC_PORT)
+        if not self.ipc_server.listen(QHostAddress.LocalHost, LUMIPIN_IPC_PORT):
+            # 端口被占用时，重复打开 LumiPin 和 Quicker 指令都无法转交给本实例，记入日志便于排查。
+            import logging
+            logging.getLogger(__name__).warning(
+                "本地指令端口 127.0.0.1:%d 监听失败：%s", LUMIPIN_IPC_PORT, self.ipc_server.errorString())
 
         # 5. 定时监听 Windows 系统深浅色主题切换（当处于 "system" 跟随系统模式时实时同步刷新 UI）
         self._theme_watch_timer = QTimer(self.dock)
@@ -2841,6 +3003,9 @@ def main() -> None:
         QTimer.singleShot(150, controller.quit_app)
 
     exit_code = app.exec_()
+    # 事件循环一结束就释放单实例互斥量：退出时个别后台线程（例如被安全软件挂起的注册表写入）
+    # 可能让进程多停留几十秒，这期间重新打开或重新启动都应正常启动新实例。
+    _release_instance_mutex()
     # 先结束事件循环、释放 IPC 和热键，再启动新实例，避免被旧实例拦截。
     restart_command = getattr(controller, "_restart_command", None)
     if restart_command:
