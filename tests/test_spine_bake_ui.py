@@ -74,6 +74,28 @@ class BakeDialogTests(unittest.TestCase):
         dialog.advanced_toggle.setChecked(True)
         self.assertFalse(dialog.advanced.isHidden())
 
+    def test_advanced_notes_follow_bundled_engine_and_node(self):
+        # 源码版：说明文字指向本机已安装的引擎与 Node.js。
+        self.assertIn('已安装',self.dialog.engine.placeholderText())
+        self.assertIn('本机 Node.js',self.dialog.node.placeholderText())
+        self.assertNotIn('随包',self.dialog.environment_note.text())
+        engine=self.root/'随包 引擎'
+        (engine/'runtime').mkdir(parents=True)
+        (engine/'runtime'/'node.exe').write_bytes(b'x')
+        dialog=None
+        try:
+            with patch('app_paths.bundled_spine_bake',return_value=engine):
+                dialog=SpineBakeDialog(self.config)
+            self.assertEqual(dialog.engine.placeholderText(),'自动使用随包的 SpineBake 引擎')
+            self.assertEqual(dialog.node.placeholderText(),'自动使用随包的 Node.js')
+            self.assertIn('已随包附带',dialog.environment_note.text())
+            self.assertIn('Spine.com',dialog.environment_note.text())
+        finally:
+            if dialog:
+                dialog.job.close()
+                dialog.deleteLater()
+                APP.processEvents()
+
     def test_add_files_without_explorer_selection_and_skip_other_formats(self):
         source=self.source()
         unsupported=self.source('not-a-project.png')

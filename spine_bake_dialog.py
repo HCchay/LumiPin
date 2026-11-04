@@ -3,6 +3,7 @@ from dataclasses import asdict
 from pathlib import Path
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QWidget, QGridLayout, QLabel, QLineEdit, QComboBox, QSpinBox, QCheckBox, QFileDialog
+import app_paths
 from conversion_dialog import ConversionDialog
 from pro_features import RecorderVectorButton
 from spine_bake import BakeOptions, engine_root, catalogs, run_bake_batch, has_pending_cleanup, identity
@@ -74,10 +75,13 @@ class SpineBakeDialog(ConversionDialog):
         advanced = QGridLayout(self.advanced)
         advanced.setContentsMargins(0, 0, 0, 0)
         advanced.setSpacing(S(8))
+        # 打包版随包附带烘焙引擎与 Node.js，留空时的默认来源与源码版不同，说明文字按实际来源显示。
+        bundled_engine = app_paths.bundled_spine_bake()
+        bundled_node = bool(bundled_engine) and (bundled_engine / 'runtime' / 'node.exe').is_file()
         self.engine = QLineEdit(str(saved.get('engine_directory', '') or ''), self)
-        self.engine.setPlaceholderText('自动使用已安装的 SpineBake 引擎')
+        self.engine.setPlaceholderText('自动使用随包的 SpineBake 引擎' if bundled_engine else '自动使用已安装的 SpineBake 引擎')
         self.node = QLineEdit(str(saved.get('node', '') or ''), self)
-        self.node.setPlaceholderText('复用本机 Node.js 或独立工具设置')
+        self.node.setPlaceholderText('自动使用随包的 Node.js' if bundled_node else '复用本机 Node.js 或独立工具设置')
         self.spine = QLineEdit(str(saved.get('spine', '') or ''), self)
         self.spine.setPlaceholderText('复用本机 Spine.com 或独立工具设置')
         self.images = QLineEdit(str(saved.get('images', '') or ''), self)
@@ -96,8 +100,11 @@ class SpineBakeDialog(ConversionDialog):
         self.timeout.setSuffix(' 秒')
         advanced.addWidget(QLabel('单工程超时', self), 4, 0)
         advanced.addWidget(self.timeout, 4, 1)
-        note = QLabel('只调用已安装的 Node.js 和 Spine.com；使用已有的 4.3.26 及目标版本缓存。默认 CPU 串行处理，不下载或更改独立工具设置。', self)
+        source = ('烘焙引擎与 Node.js 已随包附带，只调用本机已安装的 Spine.com；' if bundled_node else
+                  '只调用已安装的 Node.js 和 Spine.com；')
+        note = QLabel(source + '使用已有的 4.3.26 及目标版本缓存。默认 CPU 串行处理，不下载或更改独立工具设置。', self)
         note.setWordWrap(True)
+        self.environment_note = note
         advanced.addWidget(note, 5, 0, 1, 3)
         grid.addWidget(self.advanced, 4, 0, 1, 4)
         self.advanced.hide()
