@@ -152,6 +152,14 @@ class _Listener(threading.Thread):
         self.ready = threading.Event()
         self.stop = threading.Event()
 
+    def payloads(self) -> list:
+        """收到的非空指令。
+
+        转交方连接超时后放弃的那次尝试，可能仍会在系统里完成握手，监听方因此多收到一个空连接；
+        LumiPin 的 _read_ipc_socket 收到空内容会直接忽略，不算一次指令。
+        """
+        return [data for data in self.received if data]
+
     def run(self):
         time.sleep(self.delay)
         with socket.socket() as server:
@@ -195,7 +203,7 @@ class ForwardTests(unittest.TestCase):
         ok = main._forward_to_running_instance("capture", port=listener.port, connect_window=10,
                                                ack_timeout=5, retry_interval=0.05)
         self.assertTrue(ok)
-        self.assertEqual(listener.received, [b"capture\n"])
+        self.assertEqual(listener.payloads(), [b"capture\n"])
 
     def test_sends_only_once_when_no_confirmation_arrives(self):
         listener = self.listener(reply=b"")
@@ -206,7 +214,7 @@ class ForwardTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertLess(time.monotonic() - started, 5)
         time.sleep(0.3)  # 如果客户端重发，第二条会在这段时间里被记录下来
-        self.assertEqual(listener.received, [b"show-dock\n"])
+        self.assertEqual(listener.payloads(), [b"show-dock\n"])
 
     def test_gives_up_when_nothing_listens(self):
         port = _free_port()
