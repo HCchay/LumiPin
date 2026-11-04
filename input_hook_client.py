@@ -16,11 +16,13 @@ import threading
 import time
 from multiprocessing.connection import Client
 
+import app_paths
+
 log = logging.getLogger("lumipin.input_hook")
 
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 HOST_SCRIPT = os.path.join(_APP_DIR, "input_hook_host.py")
-DEFAULT_LOG = os.path.join(_APP_DIR, "userdata", "input_hook.log")
+DEFAULT_LOG = str(app_paths.data_dir() / "input_hook.log")
 
 CONNECT_TIMEOUT = 8.0      # 子进程启动并建立管道的最长等待
 SILENCE_TIMEOUT = 6.0      # 超过该时长收不到任何消息（含心跳）即视为子进程卡死

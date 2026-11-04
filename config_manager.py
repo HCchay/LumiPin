@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any, Dict, List
+import app_paths
 from history_store import HistoryStore
 from action_registry import DEFAULT_ACTION_SETTINGS
 from legacy_import import config_source, migrate_brand_defaults
@@ -139,7 +140,8 @@ class ConfigManager:
 
     def __init__(self, base_dir: str | None = None):
         if base_dir is None:
-            base_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "userdata")
+            # 源码版为仓库内 userdata；打包版为 %LOCALAPPDATA%\LumiPin；可用 LUMIPIN_DATA_DIR 指定。
+            base_dir = str(app_paths.data_dir())
         self.base_dir = Path(base_dir)
         self.config_dir = self.base_dir / "Config"
         self.history_dir = self.base_dir / "History" / "_ScreenshotRecord"

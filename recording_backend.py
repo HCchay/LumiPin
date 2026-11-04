@@ -14,12 +14,13 @@ import tempfile
 import threading
 import time
 from PIL import Image
+import app_paths
 from recording_encoded import EncodedFrameStore, EncoderProcessError, encoder_candidates
 from task_control import check_cancelled, TaskCancelled
 
 _LOG = logging.getLogger(__name__)
 CACHE_ENV = 'LUMIPIN_RECORDING_ENCODER_CACHE'
-CACHE_PATH = Path(__file__).resolve().with_name('userdata')/'recording_encoder_cache.json'
+CACHE_PATH = app_paths.data_dir()/'recording_encoder_cache.json'
 CACHE_VERSION = 1
 SUCCESS_TTL = 7*24*3600    # 成功：程序文件不变时一周内不再试编码
 FAILURE_TTL = 24*3600      # 确定性失败（编码器实际报出不支持、试编码像素不一致）：一天后再试

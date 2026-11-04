@@ -138,6 +138,7 @@ from actions_bar import paint_vector_icon
 from brand_icon import paint_brand_logo_vector
 from capture_overlay import CaptureOverlay, LongShotDialog
 from config_manager import ConfigManager
+import app_paths
 import startup_manager
 from pin_window import OcrResultDialog, PinWindow
 from search_ui import SearchSettingsPage
@@ -178,7 +179,7 @@ def install_global_excepthook() -> None:
     安装全局未捕获异常钩子：
     防止 PyQt5 槽函数或虚函数内偶发 Python 异常触发 qFatal() -> abort() 导致进程直接闪退。
     """
-    log_dir = os.path.join(_APP_DIR, "userdata")
+    log_dir = str(app_paths.data_dir())
     os.makedirs(log_dir, exist_ok=True)
     log_file = os.path.join(log_dir, "error.log")
 
@@ -204,7 +205,7 @@ MAIN_LOG_BACKUPS = 2          # 另保留 2 份旧日志，合计不超过约 3 
 
 
 def _configure_file_logging(log_dir: Optional[str] = None) -> Optional[str]:
-    """把 logging 的 INFO 及以上写入 userdata/lumipin.log，按大小滚动。
+    """把 logging 的 INFO 及以上写入数据目录下的 lumipin.log（源码版 userdata，打包版 %LOCALAPPDATA%\\LumiPin），按大小滚动。
 
     pythonw 运行时没有控制台，录屏后端选择、硬件编码回退、DDA 重建、索引与钩子等模块的日志原本看不到；
     写入文件后，用户反馈卡顿或异常时可以据此判断当时走的是哪条路径。
@@ -218,7 +219,7 @@ def _configure_file_logging(log_dir: Optional[str] = None) -> Optional[str]:
     for handler in root.handlers:
         if getattr(handler, "_lumipin_main_log", False):
             return handler.baseFilename
-    log_dir = log_dir or os.path.join(_APP_DIR, "userdata")
+    log_dir = log_dir or str(app_paths.data_dir())
     try:
         os.makedirs(log_dir, exist_ok=True)
         # delay=True：第一次真正写日志时才打开文件。

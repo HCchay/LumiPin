@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 
+import app_paths
 from ocr_protocol import encode_json, read_json, write_frame, MAX_HEADER_BYTES
 # 协议常量放在独立模块，host 不必导入本文件；这里继续导出 VERSION / UNCERTAIN / ACTIONS 兼容既有导入。
 from photoshop_protocol import (
@@ -18,7 +19,7 @@ from task_control import TaskCancelled, check_cancelled
 from worker_process import WorkerProcess
 
 # 与 main.py 的 error.log 同目录；单文件上限 1 MiB，另保留一份 .1 旧日志。
-LOG_PATH = Path(__file__).with_name('userdata') / 'photoshop_worker.log'
+LOG_PATH = app_paths.data_dir() / 'photoshop_worker.log'
 # 导出与置入可能处理大文档，执行阶段放宽到 180 秒；清除参考线仍为 60 秒。
 HEAVY_ACTIONS = ('export_png', 'place_psd')
 # 执行状态未确认后，按这些间隔（秒）复查残留的 PNG 临时文件，累计约 16 分钟。

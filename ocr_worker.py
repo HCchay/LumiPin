@@ -9,6 +9,7 @@ import time
 import traceback
 import uuid
 
+import app_paths
 from task_control import TaskCancelled, check_cancelled
 from worker_process import BoundedLog, WorkerProcess as _Child
 from ocr_protocol import (
@@ -24,7 +25,7 @@ PREWARM_DEBOUNCE_SECONDS = 10.0
 CLOSE_WAIT_SECONDS = 0.2
 HOST_SCRIPT = Path(__file__).with_name("ocr_worker_host.py")
 # 与 main.py 的 error.log 同目录；单文件上限 1 MiB，另保留一份 .1 旧日志。
-LOG_PATH = Path(__file__).with_name("userdata") / "ocr_worker.log"
+LOG_PATH = app_paths.data_dir() / "ocr_worker.log"
 
 
 def _reap(children):

@@ -1,6 +1,8 @@
 """旧数据读取兼容；旧名称仅在此处用于定位已有文件，不作为产品标识。"""
 from pathlib import Path
 
+import app_paths
+
 LEGACY_CONFIG_NAME = "PixPinConfig.json"
 LEGACY_SEARCH_DIRECTORY = "listary_replica"
 LEGACY_SEARCH_DATABASE = "listary_index.db"
@@ -14,7 +16,13 @@ def config_source(directory, current):
 
 
 def search_source(legacy=None):
-    directory = Path(legacy) if legacy else Path(__file__).parent.parent / LEGACY_SEARCH_DIRECTORY
+    if legacy:
+        directory = Path(legacy)
+    elif app_paths.is_frozen():
+        # 打包版不迁移旧版搜索数据：同事电脑上没有旧目录，指向数据目录内一个不会创建的位置。
+        directory = app_paths.data_dir() / LEGACY_SEARCH_DIRECTORY
+    else:
+        directory = Path(__file__).parent.parent / LEGACY_SEARCH_DIRECTORY
     return directory, directory / "data" / LEGACY_SEARCH_DATABASE
 
 
