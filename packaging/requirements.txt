@@ -1,0 +1,35 @@
+# LumiPin 同事版打包依赖（精确版本）
+# 由 packaging/build_package.py 安装到独立虚拟环境（默认 %LOCALAPPDATA%\LumiPinBuild\venv），不影响日常使用的 Python。
+# 构建脚本会核对虚拟环境里实际安装的包与本文件完全一致；多装或少装都会停止构建并列出差异。
+# 升级某个包时，请一并更新它带来的下级依赖，打包后重新做一遍本机验证。
+
+# ---- 运行依赖（打进安装包）----
+PyQt5==5.15.11
+PyQt5-Qt5==5.15.2
+PyQt5-sip==12.20.0
+pywin32==312
+numpy==2.5.3
+pillow==12.3.0
+opencv-python==5.0.0.93
+rapidocr-onnxruntime==1.4.4
+onnxruntime==1.31.0
+imageio-ffmpeg==0.6.0
+# rapidocr、onnxruntime、tqdm 的下级依赖
+pyclipper==1.4.0
+shapely==2.2.0
+PyYAML==6.0.3
+six==1.17.0
+tqdm==4.70.1
+colorama==0.4.6
+flatbuffers==25.12.19
+protobuf==7.36.2
+packaging==26.3
+# 未包含 pypinyin：搜索在缺少它时使用内置的常用汉字首字母表，与日常运行环境一致。
+
+# ---- 构建工具（只在打包时使用；PyInstaller 只收集程序实际导入的模块）----
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.9
+altgraph==0.17.5
+pefile==2024.8.26
+pywin32-ctypes==0.2.3
+setuptools==84.2.1

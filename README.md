@@ -77,6 +77,23 @@ python main.py --quit         # 优雅退出后台常驻实例
 python main.py --selftest     # 运行全模块双主题渲染与排版自检
 ```
 
+### 4. 打包给同事使用
+
+同事版是 PyInstaller 文件夹版（onedir），解压即可运行，不需要另外安装 Python、Node.js 或 FFmpeg；Spine、Photoshop、Unity 仍由使用者自行安装。在仓库根目录用 Python 3.12 执行：
+
+```bash
+python packaging/build_package.py                 # 完整构建：dist/LumiPin 文件夹、zip 与 .sha256
+python packaging/build_package.py --skip-zip      # 只生成 dist/LumiPin，便于先在本机验证
+python packaging/build_package.py --refresh-venv  # 删除并重新创建打包用虚拟环境
+```
+
+- 本机需要 uv 与 git，首次构建需要联网。脚本用 uv 在 `%LOCALAPPDATA%\LumiPinBuild\venv` 创建独立环境（可用 `--venv` 指定），按 `packaging/requirements.txt` 精确安装并逐个核对版本，不改动日常使用的 Python 环境。虚拟环境路径只能含英文、数字等 ASCII 字符：PyQt5 在含中文的路径下找不到 Qt 插件，打出的包会无法启动；仓库本身放在中文目录下没有关系。
+- 已跟踪文件有未提交的改动时，版本号会带 `-dirty`；正式发给同事前，推荐先提交再构建。
+- SpineBake 从本机仓库（默认 `%LOCALAPPDATA%\Programs\spine-baker`）的固定提交导出生产文件，附带官方 Node.js 24.16.0（校验 SHA-256）与生产依赖，生成清单后用随包 Node 自检；FFmpeg 使用 imageio-ffmpeg 自带的版本。
+- 打包版的设置、截图历史、索引和日志写入 `%LOCALAPPDATA%\LumiPin`，可用环境变量 `LUMIPIN_DATA_DIR` 指定其他位置；源码版仍使用仓库内的 `userdata`。
+- `userdata` 不会打进包。构建末尾会扫描包内文件，发现配置、数据库、日志，或与本机 API Key 相同的内容时中止构建（只显示文件与偏移，不显示具体值）。
+- `packaging/使用说明.txt` 会填好版本号后复制到 `LumiPin.exe` 旁边，随压缩包一起分发。
+
 ---
 
 ## 📂 目录结构
