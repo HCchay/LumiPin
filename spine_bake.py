@@ -1,4 +1,4 @@
-"""SpineBake 队列适配；复用已安装引擎，不实现烘焙算法、不改写独立程序设置。"""
+"""SpineBake 队列适配；复用随包或已安装的引擎，不实现烘焙算法、不改写独立程序设置。"""
 from collections import deque
 from dataclasses import dataclass
 import codecs
@@ -11,6 +11,8 @@ import subprocess
 import threading
 import time
 import uuid
+
+import app_paths
 
 PREFIX = '@@SPINE_QUEUE@@'
 STAGES = {'initializing': '准备环境', 'export': '导出源工程', 'images': '检查图片',
@@ -147,8 +149,13 @@ def stop_controller(process, tree=None, cooperative=10):
 
 
 def engine_root(configured=''):
-    return Path(os.path.expandvars(configured)).expanduser().absolute() if configured else (
-        Path(os.environ.get('LOCALAPPDATA', str(Path.home()/'AppData/Local'))) / 'Programs/spine-baker')
+    """引擎目录：高级设置里指定的目录 → 打包版随包引擎 → 本机安装的 SpineBake（%LOCALAPPDATA%/Programs/spine-baker）。"""
+    if configured:
+        return Path(os.path.expandvars(configured)).expanduser().absolute()
+    bundled = app_paths.bundled_spine_bake()
+    if bundled:
+        return bundled
+    return Path(os.environ.get('LOCALAPPDATA', str(Path.home()/'AppData/Local'))) / 'Programs/spine-baker'
 
 
 def catalogs(root):
@@ -194,8 +201,10 @@ def resolve_environment(options, settings_file=None, updates=None):
     except (OSError, ValueError):
         pass
 
-    def find(explicit, key, name, candidates):
-        paths = [explicit] if explicit else [legacy.get(key, ''), shutil.which(name), *candidates]
+    def find(explicit, key, name, candidates, preferred=()):
+        # preferred 是引擎自带的运行时：它与引擎一起测试过，排在独立程序设置和 PATH 之前，
+        # 避免同事电脑上版本较旧的 node 被优先选中。高级设置里明确指定的路径仍然最优先。
+        paths = [explicit] if explicit else [*preferred, legacy.get(key, ''), shutil.which(name), *candidates]
         for raw in paths:
             if not isinstance(raw, (str, Path)) or not str(raw).strip():
                 continue
@@ -206,8 +215,8 @@ def resolve_environment(options, settings_file=None, updates=None):
 
     program_files = Path(os.environ.get('ProgramFiles', 'C:/Program Files'))
     local = Path(os.environ.get('LOCALAPPDATA', str(Path.home()/'AppData/Local')))
-    node = find(options.node, 'node', 'node.exe', [root/'runtime/node.exe', root/'runtime/node/node.exe',
-                                                program_files/'nodejs/node.exe', local/'nodejs/node.exe'])
+    node = find(options.node, 'node', 'node.exe', [program_files/'nodejs/node.exe', local/'nodejs/node.exe'],
+                preferred=[root/'runtime/node.exe', root/'runtime/node/node.exe'])
     spine = find(options.spine, 'spine', 'Spine.com', [program_files/'Spine/Spine.com', local/'Spine/Spine.com'])
     targets, qualities = catalogs(root)
     if options.target not in targets or options.quality not in qualities:

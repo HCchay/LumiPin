@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 
+import app_paths
 from task_control import TaskCancelled, check_cancelled
 
 VIDEO_EXTENSIONS = frozenset(('.mp4', '.avi', '.mkv', '.mov', '.wmv', '.flv', '.webm',
@@ -168,6 +169,10 @@ def ffmpeg_candidates(configured=''):
     if configured.strip():
         yield Path(os.path.expandvars(configured.strip().strip('"'))).expanduser()
         return
+    # 打包版先用随包的 FFmpeg（与程序一起测试过），再找本机安装的版本；源码版这里是 None，顺序不变。
+    bundled = app_paths.bundled_ffmpeg()
+    if bundled:
+        yield bundled
     found = shutil.which('ffmpeg')
     if found:
         yield Path(found)

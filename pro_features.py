@@ -34,6 +34,7 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
+import app_paths
 from recording_store import DiskFrameStore, FrameView, export_gif_stream
 from recording_encoded import EncodedFrameStore
 from recording_session import RecordingSession, queue_frames_for
@@ -3601,7 +3602,10 @@ def paint_recording_overlays(pil_frame, mouse_position, keys_list, need_cam, rat
 
 
 def _find_ffmpeg() -> Optional[str]:
-    """查找本机 ffmpeg：优先 PATH，其次 imageio-ffmpeg 自带的二进制（若已安装）"""
+    """查找 ffmpeg：打包版先用随包的二进制；其次 PATH，再其次 imageio-ffmpeg 自带的二进制（若已安装）"""
+    bundled = app_paths.bundled_ffmpeg()
+    if bundled:
+        return str(bundled)
     exe = shutil.which("ffmpeg")
     if exe:
         return exe
