@@ -3,14 +3,17 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import startup_manager as startup
 from config_manager import ConfigManager
 
 
-class StartupTests(unittest.TestCase):
+class RegistryFixture:
+    """用字典模拟 HKCU Run 项。"""
+
     def setUp(self):
         self.values = {"OtherApp": ("keep", startup.winreg.REG_SZ)}
         self.registry = MagicMock()
@@ -32,6 +35,8 @@ class StartupTests(unittest.TestCase):
             raise FileNotFoundError(name)
         del self.values[name]
 
+
+class StartupTests(RegistryFixture, unittest.TestCase):
     def test_source_uses_pythonw_and_absolute_script_without_action_args(self):
         with tempfile.TemporaryDirectory(prefix="启动 测试 ") as folder:
             exe = Path(folder) / "python.exe"
@@ -65,6 +70,8 @@ class StartupTests(unittest.TestCase):
         startup.set_enabled(False)
         startup.set_enabled(False)
         self.assertEqual(self.values, {"OtherApp": ("keep", self.registry.REG_SZ)})
+        # 第二次已经没有启动项，不再以写权限打开注册表。
+        self.registry.DeleteValue.assert_called_once()
 
     @patch.object(startup, "startup_command", return_value="LumiPin.exe --autostart")
     def test_access_denied_is_reported(self, command):
@@ -109,6 +116,109 @@ class StartupTests(unittest.TestCase):
             startup.sync_startup(ConfigManager(folder))
             set_enabled.assert_called_with(False)
             self.assertFalse(config.get("System.ShowFloatingDock"))
+
+
+@patch.object(startup, "startup_command", return_value='"LumiPin.exe" --autostart')
+class ApplierTests(RegistryFixture, unittest.TestCase):
+    """后台登记器：线程启动函数换成记录器，由测试决定何时执行，验证合并与回调次数。"""
+
+    def make(self):
+        done, jobs = [], []
+        applier = startup.StartupApplier(lambda enabled, error: done.append((enabled, error)),
+                                         start_thread=jobs.append)
+        return applier, done, jobs
+
+    def test_needs_change_only_reads(self, command):
+        self.assertTrue(startup.needs_change(True))
+        self.assertFalse(startup.needs_change(False))
+        self.values["LumiPin"] = ("old-path", self.registry.REG_SZ)
+        self.assertTrue(startup.needs_change(True))
+        self.assertTrue(startup.needs_change(False))
+        self.values["LumiPin"] = (command.return_value, self.registry.REG_SZ)
+        self.assertFalse(startup.needs_change(True))
+        self.registry.CreateKeyEx.assert_not_called()
+        self.registry.SetValueEx.assert_not_called()
+        self.registry.DeleteValue.assert_not_called()
+
+    def test_already_in_target_state_starts_no_thread(self, command):
+        applier, done, jobs = self.make()
+        self.assertFalse(applier.submit(False))
+        self.values["LumiPin"] = (command.return_value, self.registry.REG_SZ)
+        self.assertFalse(applier.submit(True))
+        self.assertEqual((jobs, done), ([], []))
+        self.assertFalse(applier.busy)
+
+    def test_enable_runs_in_job_and_reports_once(self, command):
+        applier, done, jobs = self.make()
+        self.assertTrue(applier.submit(True))
+        self.assertTrue(applier.busy)
+        self.assertNotIn("LumiPin", self.values)  # 提交时不写注册表
+        jobs[0]()
+        self.assertEqual(done, [(True, None)])
+        self.assertTrue(startup.is_enabled())
+        self.assertFalse(applier.busy)
+
+    def test_submits_while_busy_merge_into_latest_state(self, command):
+        applier, done, jobs = self.make()
+        applier.submit(True)
+        applier.submit(False)
+        applier.submit(True)
+        applier.submit(False)
+        self.assertEqual(len(jobs), 1)
+        jobs[0]()
+        # 只执行最后一次的目标状态：一直没有启动项，所以不写也不删。
+        self.assertEqual(done, [(False, None)])
+        self.registry.SetValueEx.assert_not_called()
+        self.registry.DeleteValue.assert_not_called()
+
+    def test_submit_during_blocked_write_runs_after_it_and_reports_final_result(self, command):
+        applier, done, jobs = self.make()
+
+        def blocked_write(*args):
+            # 模拟写入被安全软件挂起期间，用户又在设置里关闭了开关。
+            self.assertTrue(applier.submit(False))
+            raise PermissionError(13, "拒绝访问。")
+
+        self.registry.CreateKeyEx.side_effect = blocked_write
+        applier.submit(True)
+        with self.assertLogs("startup_manager", "WARNING"):
+            jobs[0]()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(done, [(False, None)])
+        self.assertFalse(applier.busy)
+
+    def test_failure_is_reported_and_next_submit_starts_new_job(self, command):
+        applier, done, jobs = self.make()
+        self.registry.CreateKeyEx.side_effect = PermissionError(13, "拒绝访问。")
+        applier.submit(True)
+        with self.assertLogs("startup_manager", "WARNING"):
+            jobs[0]()
+        self.assertEqual(len(done), 1)
+        self.assertTrue(done[0][0])
+        self.assertIsInstance(done[0][1], PermissionError)
+        self.assertFalse(applier.busy)
+        self.assertTrue(applier.submit(True))
+        self.assertEqual(len(jobs), 2)
+
+    def test_callback_error_does_not_leave_applier_busy(self, command):
+        applier = startup.StartupApplier(Mock(side_effect=RuntimeError("回调异常")), start_thread=lambda job: job())
+        with self.assertLogs("startup_manager", "WARNING"):
+            self.assertTrue(applier.submit(True))
+        self.assertFalse(applier.busy)
+
+    def test_default_runs_in_named_background_thread(self, command):
+        finished = threading.Event()
+        seen = []
+
+        def on_done(enabled, error):
+            seen.append((enabled, error, threading.current_thread().name))
+            finished.set()
+
+        applier = startup.StartupApplier(on_done)
+        self.assertTrue(applier.submit(True))
+        self.assertTrue(finished.wait(5))
+        self.assertEqual(seen, [(True, None, "LumiAutoStart")])
+        self.assertTrue(startup.is_enabled())
 
 
 if __name__ == "__main__":

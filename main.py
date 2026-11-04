@@ -163,7 +163,20 @@ if os.environ.get("LUMIPIN_INPROC_WORKER") == "1":
     except Exception:
         pass
 
-from PyQt5.QtCore import QEasingCurve, QPoint, QPointF, QProcess, QRect, QRectF, Qt, QTimer, QVariantAnimation
+from PyQt5.QtCore import (
+    QEasingCurve,
+    QObject,
+    QPoint,
+    QPointF,
+    QProcess,
+    QRect,
+    QRectF,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    pyqtSignal,
+    pyqtSlot,
+)
 from PyQt5.QtNetwork import QHostAddress, QTcpServer
 from PyQt5.QtGui import (
     QColor,
@@ -748,10 +761,14 @@ class ConfigurationWindow(DarkHudDialog):
     - 右侧纯矢量分组卡片 (VectorCardFrame) + 纯矢量输入框 (VectorLineEdit) / 下拉框 (RecorderVectorComboBox) / 胶囊拨杆 (MacToggleSwitch)
     """
 
-    def __init__(self, config: ConfigManager, on_saved_callback, parent: Optional[QWidget] = None):
+    def __init__(self, config: ConfigManager, on_saved_callback, parent: Optional[QWidget] = None,
+                 apply_autostart=None):
         super().__init__(parent, radius=14.0)
         self.config = config
         self.on_saved_callback = on_saved_callback
+        # 传入时开机启动项改由后台线程登记（见 LumiPinController.request_autostart）；
+        # 不传（自检、单元测试）时保持保存时同步写入。
+        self._apply_autostart = apply_autostart
         self._initial_theme_mode = str(self.config.get("System.ThemeMode", "system") or "system")
         self._sidebar_w = S(204)
         self.setWindowTitle("LumiPin (流光贴) · 系统设置")
@@ -854,6 +871,7 @@ class ConfigurationWindow(DarkHudDialog):
         except OSError as exc:
             self.chk_autostart.setChecked(False)
             self.chk_autostart.setToolTip(f"无法读取启动项：{exc}")
+        self._initial_autostart = self.chk_autostart.isChecked()
         self._add_card_row(card_dock_vbox, "开机自动启动", self.chk_autostart, add_divider=True)
 
         self.chk_show_dock = MacToggleSwitch("", card_dock)
@@ -1155,13 +1173,19 @@ class ConfigurationWindow(DarkHudDialog):
             from PyQt5.QtWidgets import QMessageBox
             QMessageBox.warning(self, "设置未保存", str(exc))
             return
-        try:
-            startup_manager.set_enabled(self.chk_autostart.isChecked())
-        except OSError as exc:
-            from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "设置未保存", startup_manager.describe_error(exc))
-            return
-        self.config.set("System.AutoStart", self.chk_autostart.isChecked(), auto_save=False)
+        autostart = self.chk_autostart.isChecked()
+        autostart_changed = autostart != self._initial_autostart
+        if self._apply_autostart is None:
+            try:
+                startup_manager.set_enabled(autostart)
+            except OSError as exc:
+                from PyQt5.QtWidgets import QMessageBox
+                QMessageBox.warning(self, "设置未保存", startup_manager.describe_error(exc))
+                return
+            self.config.set("System.AutoStart", autostart, auto_save=False)
+        elif autostart_changed:
+            # 只在开关被改动时修改启动项，避免把启动时仍在后台登记的结果覆盖掉。
+            self.config.set("System.AutoStart", autostart, auto_save=False)
         self.config.set("Search", search_settings, auto_save=False)
         self.config.set("Actions", actions_settings, auto_save=False)
         chosen_theme = str(self.cmb_theme_mode.currentData() or "system")
@@ -1178,6 +1202,10 @@ class ConfigurationWindow(DarkHudDialog):
         self.config.set("Capture.ColorFormat", self.cmb_color_fmt.currentText(), auto_save=False)
         self.config.set("Mark.Watermark.Text", self.ed_watermark.text().strip(), auto_save=False)
         self.config.set("Pin.ShadowEnabled", self.chk_shadow.isChecked(), auto_save=True)
+        if self._apply_autostart is not None and autostart_changed:
+            # 安全软件拦截时注册表写入可能被挂起几十秒：交给后台线程，其他设置已照常保存；
+            # 结果由通知胶囊提示，失败时配置会改回实际状态。
+            self._apply_autostart(autostart)
         if self.on_saved_callback:
             self.on_saved_callback()
         self.accept()
@@ -1723,6 +1751,21 @@ class FloatingLauncherDock(QWidget):
         self._dragging = False
 
 
+class _AutoStartBridge(QObject):
+    """把后台线程里的启动项登记结果转回界面线程。"""
+
+    finished = pyqtSignal(bool, object)
+
+    def __init__(self, handler) -> None:
+        super().__init__()
+        self._handler = handler
+        self.finished.connect(self._deliver, Qt.QueuedConnection)
+
+    @pyqtSlot(bool, object)
+    def _deliver(self, enabled, error) -> None:
+        self._handler(enabled, error)
+
+
 class LumiPinController:
     """LumiPin (流光贴) 核心业务总控制器"""
 
@@ -1747,6 +1790,10 @@ class LumiPinController:
         # 1. 创建悬浮工作台与纯矢量灵动通知胶囊（严格遵循配置 System.ShowFloatingDock，若已设为永久隐藏则不显示）
         self.dock = FloatingLauncherDock(self)
         self.hud_toast = HudToastWidget()
+        # 开机启动项在后台线程登记：安全软件拦截注册表写入时可能挂起几十秒，不能卡住界面线程。
+        self._autostart_notify_success = False
+        self._autostart_bridge = _AutoStartBridge(self._on_autostart_applied)
+        self.autostart_applier = startup_manager.StartupApplier(self._autostart_bridge.finished.emit)
         if bool(self.config.get("System.ShowFloatingDock", True)):
             self.dock.show()
 
@@ -2403,11 +2450,65 @@ class LumiPinController:
         self.actions.apply_settings()
         self._configure_ocr_worker()
 
+    def request_autostart(self, enabled: bool, *, from_settings: bool = False) -> None:
+        """在后台线程把开机启动项同步为 enabled，界面线程不等待注册表写入。
+
+        启动时调用只在失败时提示；从首选项保存时（from_settings）成功也提示一次。
+        """
+        enabled = bool(enabled)
+        if from_settings:
+            self._autostart_notify_success = True
+        if self.autostart_applier.submit(enabled):
+            return
+        # 启动项本来就是目标状态，不需要写注册表。
+        if from_settings:
+            self._on_autostart_applied(enabled, None)
+
+    def _on_autostart_applied(self, enabled: bool, error) -> None:
+        """启动项登记结束（已回到界面线程）：失败时提示，并把配置改回实际状态。"""
+        import logging
+        log = logging.getLogger(__name__)
+        if self.autostart_applier.busy:
+            return  # 期间又提交了新的目标状态，以最后一次的结果为准
+        notify_success = self._autostart_notify_success
+        self._autostart_notify_success = False
+        quitting = getattr(self, "_quitting", False)
+        if error is None:
+            log.info("开机自动启动已%s", "开启" if enabled else "关闭")
+            if notify_success and not quitting:
+                if enabled:
+                    self.hud_toast.show_toast("已开启开机自动启动", "下次登录 Windows 时会自动运行 LumiPin")
+                else:
+                    self.hud_toast.show_toast("已关闭开机自动启动", "下次登录 Windows 时不再自动运行")
+            return
+        print(f"[AutoStart] {error}")
+        # 同时写入 lumipin.log：打包版没有控制台，同事反馈问题时可以据此确认原因。
+        log.warning("开机自启%s失败：%r", "登记" if enabled else "取消", error)
+        try:
+            actual = startup_manager.is_enabled()
+        except OSError:
+            actual = False
+        # 配置跟随实际状态：之后的启动不再反复写入（也不会每次都被安全软件拦一遍），
+        # 用户把 LumiPin 加入信任区后可以在首选项里重新开启。
+        self.config.set("System.AutoStart", actual, auto_save=True)
+        if quitting:
+            return
+        blocked = startup_manager.is_blocked_by_security_software(error)
+        if enabled:
+            title = "开机自动启动未生效"
+            hint = ("可能被安全软件拦截，已先关闭此项；加入信任区后可在首选项里重新开启。" if blocked
+                    else "已先关闭此项，可在首选项设置中重新开启。")
+        else:
+            title = "关闭开机自动启动未生效"
+            hint = "可能被安全软件拦截，可在首选项里再试一次。" if blocked else "可在首选项设置中再试一次。"
+        self.hud_toast.show_toast(title, hint, icon_name="close", badge_color="#FF9F0A", duration_ms=4500)
+
     def open_settings(self, search_page=False, action_page=False) -> None:
         dlg = ConfigurationWindow(
             self.config,
             on_saved_callback=self._on_settings_saved,
             parent=self.dock,
+            apply_autostart=lambda enabled: self.request_autostart(enabled, from_settings=True),
         )
         dlg.stack.setCurrentIndex(3) if search_page else None
         dlg.stack.setCurrentIndex(4) if action_page else None
@@ -2581,19 +2682,9 @@ def main() -> None:
 
     # 仅正常运行时同步，导入模块、测试和 --selftest 不修改系统启动项。
     if "--selftest" not in sys.argv:
-        try:
-            startup_manager.sync_startup(controller.config)
-        except OSError as exc:
-            print(f"[AutoStart] {exc}")
-            # 同时写入 lumipin.log：打包版没有控制台，同事反馈问题时可以据此确认原因。
-            import logging
-            logging.getLogger(__name__).warning("开机自启登记失败：%r", exc)
-            if startup_manager.is_blocked_by_security_software(exc):
-                autostart_hint = "可能被安全软件拦截，加入信任区后可在首选项里重新开启。"
-            else:
-                autostart_hint = "请在首选项设置中重新开启。"
-            QTimer.singleShot(0, lambda: controller.hud_toast.show_toast(
-                "开机自动启动未生效", autostart_hint, duration_ms=4500))
+        # 在后台线程登记，界面线程直接进入事件循环；旧配置缺少此项时默认开启。
+        # 失败时由通知胶囊提示，并把配置改回实际状态（见 _on_autostart_applied）。
+        controller.request_autostart(bool(controller.config.get("System.AutoStart", True)))
         # 异常退出（断电、强制结束）可能留下录屏临时目录；启动稳定后在后台清理一次。
         _schedule_stale_recording_cleanup()
 
