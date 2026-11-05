@@ -22,7 +22,7 @@ TOOL_ACTIONS = (
     ("ocr", "截图识字", "框选屏幕并识别文字 · OCR shizi"),
     ("restore", "恢复最近截图", "将最近截图重新贴到屏幕 · restore huifu"),
     ("history", "搜索截图历史", "按名称、日期或已识别文字查找 · history lishi"),
-    ("spine-bake", "Spine 烘焙", "物理骨骼 · 批量生成新工程 · spine bake hongbei"),
+    ("spine-bake", "Spine 烘焙 / 精简", "物理骨骼烘焙 · 3.8 关键帧精简 · spine bake hongbei jingjian keyframe skel json"),
     ("settings", "打开设置", "快捷键、外观与搜索联动 · settings shezhi"),
 )
 

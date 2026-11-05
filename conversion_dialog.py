@@ -30,7 +30,7 @@ class ConversionDialog(ProHudDialog):
         saved = config.get(self.namespace, {}) or {}
         if not isinstance(saved, dict):
             saved = {}
-        self.title = {'gif': '视频转 GIF', 'spine': 'Spine 单页导出', 'bake': 'Spine 烘焙'}[kind]
+        self.title = {'gif': '视频转 GIF', 'spine': 'Spine 单页导出', 'bake': 'Spine 烘焙 / 精简'}[kind]
         self.setWindowTitle('LumiPin · '+self.title)
         self.setAttribute(Qt.WA_DeleteOnClose, False)
         root = QVBoxLayout(self)
@@ -145,7 +145,7 @@ class ConversionDialog(ProHudDialog):
         self.cancel_btn = RecorderVectorButton('取消任务', self, icon_name='close')
         self.cancel_btn.clicked.connect(self.job.cancel)
         footer.addWidget(self.cancel_btn)
-        self.start_btn = RecorderVectorButton({'gif':'开始转换','spine':'开始导出','bake':'开始烘焙'}[kind], self,
+        self.start_btn = RecorderVectorButton({'gif':'开始转换','spine':'开始导出','bake':'开始处理'}[kind], self,
                                               primary=True, icon_name='play')
         self.start_btn.clicked.connect(self._start)
         footer.addWidget(self.start_btn)
@@ -268,7 +268,9 @@ class ConversionDialog(ProHudDialog):
             if 0 <= index < len(self.paths) and ('index' in event):
                 status = event.get('status', '')
                 stage = {'palette': '生成调色板', 'encode': '编码 GIF'}.get(event.get('stage'), '处理中')
-                if self.kind in ('gif', 'bake') and status in ('ok', 'success', 'failed', 'cancelled'):
+                # 带终态但缺少 result 的事件按普通进度显示，避免取 event['result'] 时出错。
+                if (self.kind in ('gif', 'bake') and status in ('ok', 'success', 'failed', 'cancelled')
+                        and event.get('result') is not None):
                     self._file_result(index, event['result'])
                     self.progress.setValue(round((index+1)*1000/max(1, len(self.paths))))
                 else:
@@ -291,8 +293,7 @@ class ConversionDialog(ProHudDialog):
                         and len(self._outputs) == len(items)
                         and all(item.status in ('ok', 'success') for item in items)):
                     # 只在新批次全部成功时收起；重新打开查看历史结果时不再次自动隐藏。
-                    self.hide()
-                    self.batchSucceeded.emit(f'已成功输出 {len(items)} 项')
+                    self._batch_succeeded(items)
             summary = result.summary if self.kind == 'gif' else (
                 f'成功 {result.success} · 失败 {result.failed} · 取消 {result.cancelled} · 跳过 {result.skipped+len(self.skipped)}')
             self.status.setText(('已取消 · ' if self.job.cancelled else '处理结束 · ')+summary)
@@ -304,6 +305,11 @@ class ConversionDialog(ProHudDialog):
         else:
             self.status.setText('就绪，点击开始。' if self.paths else '请在资源管理器选中文件，再通过 X2 轮盘调用此动作。')
         self.open_btn.setEnabled(bool(self._outputs))
+
+    def _batch_succeeded(self, items):
+        """新批次全部成功时调用；默认收起窗口并发出成功提示，子类可按需改写。"""
+        self.hide()
+        self.batchSucceeded.emit(f'已成功输出 {len(items)} 项')
 
     def _file_result(self, index, item):
         status = item.status

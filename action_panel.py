@@ -21,6 +21,7 @@ class ActionPanel(QDialog):
         self.registry = registry
         self.profile, self.order, self.favorites = "general", [], []
         self.spine_selected = False
+        self.spine_data_selected = False
         self.busy = False
         self._menu_open = False
         self._presenting = False
@@ -188,8 +189,11 @@ class ActionPanel(QDialog):
 
     def refresh(self):
         actions = self.registry.applicable(self.profile, self.order, self.favorites)
+        # 单页导出只在选中 .spine 时显示；烘焙 / 精简在选中 .spine 或 3.8 导出的 skel / json 时显示。
         if not self.spine_selected:
-            actions = [a for a in actions if a.kind not in ('spine_export', 'spine_bake')]
+            actions = [a for a in actions if a.kind != 'spine_export']
+        if not (self.spine_selected or self.spine_data_selected):
+            actions = [a for a in actions if a.kind != 'spine_bake']
         self.wheel.set_items(actions, self.favorites)
 
     def run(self, index):

@@ -45,7 +45,7 @@ ACTIONS = (
     Action("explorer.rename", "批量重命名", "text", "rename_files", input="selection_files", profile="explorer", hint="预览后应用 · 可撤销", keywords="piliang chongmingming"),
     Action("explorer.video_gif", "视频转 GIF", "gif", "video_gif", input="selection_files", profile="explorer", hint="支持多选 · 后台转换", keywords="shipin dongtu gif"),
     Action("explorer.spine_export", "Spine 单页导出", "save", "spine_export", input="selection_files", profile="explorer", hint="Spine 3.8.84 · 多骨架共用单页", keywords="spine daochu atlas"),
-    Action("explorer.spine_bake", "Spine 烘焙", "play", "spine_bake", input="selection_optional_files", profile="explorer", hint="物理骨骼 · 生成新工程 · 多选", keywords="spine hongbei bake physics"),
+    Action("explorer.spine_bake", "Spine 烘焙 / 精简", "play", "spine_bake", input="selection_optional_files", profile="explorer", hint="物理骨骼烘焙 · 3.8 关键帧精简 · 多选", keywords="spine hongbei bake physics jingjian keyframe skel json youhua"),
     Action("photoshop.save", "保存文档", "save", "keys", "Ctrl+S", profile="photoshop", hint="Ctrl+S", keywords="baocun wendang"),
     Action("photoshop.undo", "撤销一步", "undo", "keys", "Ctrl+Z", profile="photoshop", hint="Ctrl+Z", keywords="chexiao"),
     Action("photoshop.transform", "自由变换", "rect", "keys", "Ctrl+T", profile="photoshop", hint="Ctrl+T", keywords="ziyou bianhuan"),

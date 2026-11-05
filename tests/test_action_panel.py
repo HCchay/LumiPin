@@ -1283,6 +1283,39 @@ class PanelTests(unittest.TestCase):
             self.hub.run('explorer.spine_bake')
             capture.assert_not_called()
 
+    def test_spine_data_selection_only_shows_bake_entry(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        root = Path(self.tmp.name)
+        skel, binary, project = root/'角色.skel', root/'角色.skel.bytes', root/'角色.spine'
+        skeleton, plain = root/'骨架.json', root/'配置.json'
+        for path in (skel, binary, project):
+            path.write_bytes(b'\x00')
+        skeleton.write_text('{"skeleton": {"hash": "x", "spine": "3.8.99"}, "bones": []}', encoding='utf-8')
+        plain.write_text('{"name": "配置"}', encoding='utf-8')
+        export, bake = 'explorer.spine_export', 'explorer.spine_bake'
+        # 3.8 导出的 skel / json 只开放「烘焙 / 精简」；普通 json 与不存在的文件两个入口都不显示。
+        for paths, expected in (((str(skel),), {bake}), ((str(binary),), {bake}), ((str(skeleton),), {bake}),
+                                ((str(plain),), set()), ((str(root/'missing.skel'),), set()),
+                                ((str(plain), str(skel)), {bake}), ((str(skel), str(project)), {export, bake})):
+            with self.subTest(paths=paths):
+                self.native.selected_files = Mock(return_value=paths)
+                self.show()
+                wait_until(lambda: not self.hub._visibility_task.busy)
+                self.assertEqual({export, bake} & {a.id for a in self.hub.panel.wheel.items}, expected)
+                self.hub.panel.refresh()  # 收藏或排序刷新同样不能绕过筛选。
+                self.assertEqual({export, bake} & {a.id for a in self.hub.panel.wheel.items}, expected)
+        self.native.selected_files = Mock(return_value=(str(skel),))
+        self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        self.assertTrue(self.hub.panel.spine_data_selected)
+        self.assertFalse(self.hub.panel.spine_selected)
+        # 只选中 skel 时，执行单页导出会被拦下；烘焙 / 精简正常进入取选区流程。
+        with patch.object(self.hub.selection, 'start') as capture:
+            self.hub.run('explorer.spine_export')
+            capture.assert_not_called()
+            self.hub.run('explorer.spine_bake')
+            capture.assert_called_once()
+
     def test_spine_visibility_slow_or_stale_selection_never_blocks_or_leaks(self):
         self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
         project = Path(self.tmp.name)/'角色.spine'

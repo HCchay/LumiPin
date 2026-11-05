@@ -176,6 +176,7 @@ class ActionHub(QObject):
         self._visibility_task.cancel()
         self._visibility_timer.stop()
         self.panel.spine_selected = False
+        self.panel.spine_data_selected = False
         self.last_action = None
         self.panel.set_busy(False, "移动选择 · 点击执行 · 滚轮翻页 · Esc 收起")
         self._present(point, mouse)
@@ -190,24 +191,31 @@ class ActionHub(QObject):
         generation = self.panel._present_generation
         def inspect(cancel):
             from task_control import check_cancelled
+            from spine_keyopt import is_spine_data_path
             paths = reader(window, cancel)
+            has_spine = has_data = False
             for value in paths or ():
                 check_cancelled(cancel)
                 path = Path(value)
-                if path.suffix.lower() == '.spine' and path.is_file():
-                    return generation, True
-            return generation, False
+                if not has_spine and path.suffix.lower() == '.spine' and path.is_file():
+                    has_spine = True
+                elif not has_data and is_spine_data_path(path):
+                    # 3.8 导出的 .skel / .skel.bytes / .json 只开放「Spine 烘焙 / 精简」；.json 会读前 4 KB 确认是骨架。
+                    has_data = True
+                if has_spine and has_data:
+                    break
+            return generation, has_spine, has_data
         self._visibility_task.start(inspect)
         self._visibility_timer.start()
 
     def _selection_visibility_ready(self, result):
         self._visibility_timer.stop()
-        generation, selected = result
+        generation, has_spine, has_data = result
         if (self.closed or self.panel.busy or not self.panel.isVisible()
                 or generation != self.panel._present_generation):
             return
-        if self.panel.spine_selected != selected:
-            self.panel.spine_selected = selected
+        if (self.panel.spine_selected, self.panel.spine_data_selected) != (has_spine, has_data):
+            self.panel.spine_selected, self.panel.spine_data_selected = has_spine, has_data
             self.panel.refresh()
 
     def _present(self, point=None, mouse=False):
@@ -273,7 +281,10 @@ class ActionHub(QObject):
         action = self.registry.resolve(action_id, EXECUTABLES.get(self.source.executable, 'general'))
         if action.profile not in ("general", EXECUTABLES.get(self.source.executable, "general")):
             return
-        if action.kind in ('spine_export', 'spine_bake') and not self.panel.spine_selected:
+        # 单页导出只接受 .spine；烘焙 / 精简也接受 3.8 导出的 skel / json。
+        if action.kind == 'spine_export' and not self.panel.spine_selected:
+            return
+        if action.kind == 'spine_bake' and not (self.panel.spine_selected or self.panel.spine_data_selected):
             return
         if action.kind in CONVERSIONS:
             kind = CONVERSIONS[action.kind]

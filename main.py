@@ -2238,7 +2238,7 @@ class LumiPinController:
         act_ocr.triggered.connect(lambda checked=False: self.start_capture_with_delay(auto_ocr=True))
 
         for label, kind, icon in (("视频转 GIF…", "gif", "gif"), ("Spine 单页导出…", "spine", "save"),
-                                  ("Spine 烘焙…", "bake", "play")):
+                                  ("Spine 烘焙 / 精简…", "bake", "play")):
             conversion_action = self.tray_menu.add_vector_action(label, icon_name=icon, icon_color="#0A84FF")
             conversion_action.triggered.connect(lambda checked=False, k=kind: self.actions.show_conversion(k))
 

@@ -61,7 +61,7 @@ LumiPin 流光贴 · 使用说明
 Spine、Photoshop、Unity 需要各自安装，安装包里不附带；
 其余用到的工具（SpineBake 烘焙引擎、Node.js、FFmpeg）都已随包附带。
 
-1. Spine 烘焙 / Spine 单页导出
+1. Spine 烘焙 / 精简、Spine 单页导出
    · 用法：在资源管理器里选中 .spine 工程，唤出快捷动作台，选择对应动作。
    · 需要本机已安装 Spine，并有可用的正式授权。LumiPin 会在
      C:\Program Files\Spine 等常见位置查找 Spine.com；装在其他位置时，
@@ -76,6 +76,13 @@ Spine、Photoshop、Unity 需要各自安装，安装包里不附带；
    · Spine 单页导出需要 3.8.84。
    · 已下载的版本在 %USERPROFILE%\Spine\updates 下，每个版本一个文件夹。
    · LumiPin 不会自动下载 Spine 版本，也不会改动 Spine 的授权设置。
+   · 关键帧精简（不需要安装 Spine）：选中 Spine 3.8 导出的 .skel / .skel.bytes / .json，
+     选择“Spine 烘焙 / 精简”即可。
+     - 质量：高保真 0.1 px、均衡 0.5 px（推荐）、优先精简 1 px，指骨骼和网格顶点允许的
+       最大偏移；颜色每个通道最多相差 2/255。
+     - 结果默认放在原文件旁的“关键帧优化”文件夹，文件名不变，原文件不会被改写；
+       同名的 .atlas.txt / .atlas 和它用到的 PNG 会一起复制过去。
+     - 只支持 3.8 导出的文件，4.x、3.7 的文件会在列表里提示不支持。
 
 2. Photoshop
    · 资源管理器里的“用 Photoshop 打开”会自动查找本机安装的桌面版 Photoshop。
