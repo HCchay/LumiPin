@@ -5,7 +5,8 @@
 - ``KeyoptFileResult`` / ``KeyoptBatchResult``：精简结果。
 - ``SpineBatchResult``：混合队列结果，items 按表格行顺序排列，元素为 KeyoptFileResult 或 BakeFileResult。
 - ``run_keyopt_batch(paths, quality, output_directory, cancel, progress)``：仅精简。
-- ``run_spine_batch(paths, options, data_directory, cancel, progress, bake_runner)``：先精简数据文件，再把 .spine 交给烘焙。
+- ``run_spine_batch(paths, options, data_directory, cancel, progress, bake_runner, project_runner)``：
+  先精简数据文件，再精简 3.8 工程（spine_keyopt_project），最后把其余 .spine 交给烘焙。
 """
 import math
 import os
@@ -59,6 +60,7 @@ class KeyoptFileResult:
     max_world_px: float = 0.0   # 骨骼 / 顶点最大世界坐标偏差（像素）
     max_color: float = 0.0      # 颜色最大偏差（以 1/255 为单位）
     warnings: tuple = ()
+    details: tuple = ()         # 精简 .spine 工程时每个骨架一行的明细（skel / json 精简为空）
 
 
 @dataclass(frozen=True)
@@ -567,15 +569,22 @@ def run_keyopt_batch(paths, quality='balanced', output_directory='', cancel=None
     return KeyoptBatchResult(tuple(items))
 
 
-def run_spine_batch(paths, options, data_directory, cancel, progress, bake_runner):
-    """混合队列：先精简 skel/json，再把 .spine 整组交给 bake_runner；事件 index 映射回表格行。
+def run_spine_batch(paths, options, data_directory, cancel, progress, bake_runner, project_runner=None):
+    """混合队列：先精简 skel/json，再精简 3.8 工程，最后把其余 .spine 整组交给 bake_runner；事件 index 映射回表格行。
 
-    有数据文件时先校验输出目录：不是完整路径就直接抛 ValueError，整批（含烘焙）都不开始。
+    - .spine 按保存版本分流（spine_keyopt_project.spine_kind）：3.8 保存的工程走“精简工程”，在原工程旁生成
+      「<原名>_精简.spine」；其他版本或识别不了版本的工程照旧走“烘焙 + 精简”。
+    - 有数据文件时先校验输出目录：不是完整路径就直接抛 ValueError，整批（含工程与烘焙）都不开始。
+    - project_runner(paths, options, cancel, progress)：默认 spine_keyopt_project.run_project_batch（测试时可替换）；
+      抛出异常时这一组全部记为失败，不影响数据文件与烘焙两组。
     """
     from spine_bake import BakeFileResult
+    from spine_keyopt_project import run_project_batch, spine_kind
     paths = tuple(str(path) for path in paths)
-    bake_rows = [row for row, path in enumerate(paths) if path.lower().endswith('.spine')]
-    data_rows = [row for row, path in enumerate(paths) if not path.lower().endswith('.spine')]
+    kinds = [spine_kind(path) for path in paths]
+    data_rows = [row for row, kind in enumerate(kinds) if kind == 'data']
+    project_rows = [row for row, kind in enumerate(kinds) if kind == 'project']
+    bake_rows = [row for row, kind in enumerate(kinds) if kind == 'bake']
     if data_rows:
         # 避免混排时出现“烘焙成功、精简全部报路径错误”；提示由界面状态栏显示
         _output_root(getattr(options, 'output_directory', ''))
@@ -606,6 +615,21 @@ def run_spine_batch(paths, options, data_directory, cancel, progress, bake_runne
             batch = KeyoptBatchResult(tuple(KeyoptFileResult(paths[row], 'failed', error=message)
                                             for row in data_rows), message)
         for row, item in zip(data_rows, batch.items):
+            items[row] = item
+        if batch.error:
+            errors.append(batch.error)
+    if project_rows and not (cancel is not None and cancel.is_set()):
+        # 前面的数据文件组已被取消时不再调用：避免“找不到 Spine.com”之类的开始前检查把这一组记成失败，
+        # 这些行由末尾统一记为“已取消 · 未开始”。
+        runner = project_runner or run_project_batch
+        try:
+            batch = runner(tuple(paths[row] for row in project_rows), options, cancel, relay(project_rows))
+        except Exception as exc:
+            # 找不到 Spine.com、环境变量不完整等开始前的检查失败：这一组都记为失败，提示写进批次错误
+            message = str(exc) or type(exc).__name__
+            batch = KeyoptBatchResult(tuple(KeyoptFileResult(paths[row], 'failed', error=message)
+                                            for row in project_rows), message)
+        for row, item in zip(project_rows, batch.items):
             items[row] = item
         if batch.error:
             errors.append(batch.error)

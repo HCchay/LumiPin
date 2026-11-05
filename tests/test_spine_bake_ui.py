@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 from collections import Counter
 from unittest.mock import patch
 from PyQt5.QtCore import Qt,QRect
@@ -17,7 +18,7 @@ from PyQt5.QtGui import QFontDatabase
 from PyQt5.QtTest import QTest,QSignalSpy
 from config_manager import ConfigManager
 from spine_bake import BakeBatchResult,BakeFileResult
-from spine_bake_dialog import SpineBakeDialog
+from spine_bake_dialog import SpineBakeDialog,PROJECT_REMINDERS
 from spine_keyopt import KeyoptFileResult,KeyoptBatchResult,SpineBatchResult,OUTPUT_FOLDER
 from action_context import WindowContext
 from ui_theme import S
@@ -75,6 +76,13 @@ class BakeDialogTests(unittest.TestCase):
             path.write_text(text,encoding='utf-8')
         return str(path)
 
+    def project38(self,name='宠物 抽奖.spine',version='3.8.99'):
+        """写入只够识别保存版本的 .spine：raw deflate 压缩、解压后开头带版本号（不是能打开的真实工程）。"""
+        path=self.root/name
+        packer=zlib.compressobj(9,zlib.DEFLATED,-15)
+        path.write_bytes(packer.compress(b'\x00\x00'+version.encode('ascii')+b'\x00'*64)+packer.flush())
+        return str(path)
+
     def test_simple_defaults_and_advanced_settings(self):
         dialog=self.dialog
         self.assertEqual(dialog.title,'Spine 烘焙 / 精简')
@@ -88,6 +96,9 @@ class BakeDialogTests(unittest.TestCase):
         self.assertFalse(dialog.start_btn.isEnabled())
         self.assertTrue(dialog.add_btn.isEnabled())
         self.assertFalse(dialog.job.busy)
+        # 空队列时烘焙设置与命令行设置都保持可用，便于先选好参数再添加文件。
+        for widget in (*dialog._cli_widgets(),*dialog._bake_only_widgets()):
+            self.assertTrue(widget.isEnabled())
         dialog.advanced_toggle.setChecked(True)
         self.assertFalse(dialog.advanced.isHidden())
 
@@ -268,6 +279,9 @@ class BakeDialogTests(unittest.TestCase):
             self.assertEqual(dialog.table.item(0,1).text(),'仅精简')
             for widget in dialog._bake_only_widgets():
                 self.assertFalse(widget.isEnabled())
+            # 只有 skel / json 时用不到 Spine 命令行：高级设置（Spine CLI、单工程超时）一起变灰。
+            for widget in dialog._cli_widgets():
+                self.assertFalse(widget.isEnabled())
             for widget in (dialog.quality,dialog.output,dialog.output_browse,dialog.add_btn,dialog.clear_btn,
                            dialog.start_btn):
                 self.assertTrue(widget.isEnabled())
@@ -282,6 +296,8 @@ class BakeDialogTests(unittest.TestCase):
             dialog.set_files([skel,self.source()])
             for widget in dialog._bake_only_widgets():
                 self.assertTrue(widget.isEnabled())
+            for widget in dialog._cli_widgets():
+                self.assertTrue(widget.isEnabled())
             self.assertFalse(dialog.start_btn.isEnabled())
             self.assertTrue(dialog._cleanup_poll.isActive())
         dialog._cleanup_poll.stop()
@@ -292,17 +308,19 @@ class BakeDialogTests(unittest.TestCase):
         self.assertEqual([header.sectionResizeMode(column) for column in range(4)],
                          [QHeaderView.Interactive]*3+[QHeaderView.Stretch])
         lines=dialog.hint.text().split('\n')
-        self.assertEqual(len(lines),3)
-        self.assertTrue(lines[0].startswith('.spine：烘焙 + 精简'))
-        self.assertTrue(lines[1].startswith('.skel / .json：仅精简'))
-        self.assertIn(OUTPUT_FOLDER,lines[1])
-        self.assertIn('原文件不改写',lines[2])
-        self.assertIn('后台',lines[2])
+        self.assertEqual(len(lines),4)
+        self.assertTrue(lines[0].startswith('.spine（3.8）：精简工程'))
+        self.assertIn('_精简.spine',lines[0])
+        self.assertTrue(lines[1].startswith('.spine（其他版本）：烘焙 + 精简'))
+        self.assertTrue(lines[2].startswith('.skel / .json：仅精简'))
+        self.assertIn(OUTPUT_FOLDER,lines[2])
+        self.assertIn('原文件不改写',lines[3])
+        self.assertIn('后台',lines[3])
         self.assertIn(OUTPUT_FOLDER,dialog.output.placeholderText())
         dialog.set_files([self.source(),self.data('角色.skel')])
         dialog.show()
         APP.processEvents()
-        # 默认尺寸下：精简摘要、三行说明和输出位置占位文字都能完整显示，不截断、不折行。
+        # 默认尺寸下：精简摘要、四行说明和输出位置占位文字都能完整显示，不截断、不折行。
         summary='帧 1200→300 · 200→50.0 KB · 0.46 px'
         self.assertLessEqual(dialog.table.fontMetrics().horizontalAdvance(summary)+S(12),dialog.table.columnWidth(3))
         self.assertGreaterEqual(dialog.table.columnWidth(1),
@@ -510,6 +528,197 @@ class BakeDialogTests(unittest.TestCase):
             dialog.job.busy,dialog.job.progress=False,None
             dialog._refresh()
         self.assertEqual(statuses,['失败','成功','准备工程 · 已用 1 秒'])
+
+    def test_project38_queue_uses_project_method_and_cli_settings(self):
+        dialog=self.dialog
+        project=self.project38()
+        try:
+            with patch('spine_bake_dialog.has_pending_cleanup',return_value=True):
+                dialog.set_files([project])
+                table=dialog.table
+                self.assertEqual(table.item(0,1).text(),'精简工程')
+                self.assertIn('_精简.spine',table.item(0,1).toolTip())
+                # 3.8 工程不烘焙：目标版本、帧率和高级设置里的烘焙引擎、Node.js、图片目录都变灰；
+                # 要调用 Spine 命令行，所以“高级设置”开关、Spine CLI 与单工程超时保持可用。
+                for widget in (*dialog._bake_only_widgets(),dialog.engine,dialog.node,dialog.images):
+                    self.assertFalse(widget.isEnabled())
+                for widget in (*dialog._cli_widgets(),dialog.spine,dialog.timeout):
+                    self.assertTrue(widget.isEnabled())
+                # 悬停说明写明各自的适用范围。
+                self.assertIn('精简 3.8 工程',dialog.spine.toolTip())
+                self.assertIn('精简 3.8 工程',dialog.timeout.toolTip())
+                self.assertIn('需要烘焙',dialog.engine.toolTip())
+                # 精简工程不用等待上一批烘焙进程清理，可以直接开始。
+                self.assertTrue(dialog.start_btn.isEnabled())
+                self.assertFalse(dialog._cleanup_poll.isActive())
+                # 再加入需要烘焙的工程：方式列各自显示，烘焙设置恢复可用，开始按钮重新受清理门控约束。
+                dialog.set_files([project,self.source()])
+                self.assertEqual([table.item(row,1).text() for row in range(2)],['精简工程','烘焙 + 精简'])
+                for widget in dialog._bake_only_widgets():
+                    self.assertTrue(widget.isEnabled())
+                self.assertFalse(dialog.start_btn.isEnabled())
+                self.assertTrue(dialog._cleanup_poll.isActive())
+        finally:
+            dialog._cleanup_poll.stop()
+
+    def test_project_result_row_shows_frames_deviation_and_reminders(self):
+        dialog=self.dialog
+        project=self.project38()
+        dialog.set_files([project])
+        dialog.show()
+        spy=QSignalSpy(dialog.batchSucceeded)
+        target=str(self.root/'宠物 抽奖_精简.spine')
+        details=('pet：帧 9000→5300 · 0.46 px · 颜色 1.50/255','fx：帧 477→300 · 0.20 px · 颜色 0.00/255')
+        note='本机没有 Spine 3.8.84，已改用 3.8.99 打开工程'
+        item=KeyoptFileResult(project,'success',target,str(self.root),keys_before=9477,keys_after=5600,
+                              size_before=307200,size_after=153600,max_world_px=.4567,max_color=1.5,
+                              warnings=(note,),details=details)
+        dialog.job.result=SpineBatchResult((item,))
+        dialog._refresh()
+        # 精简结果需要打开新工程查看，全部成功也不自动收起。
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(len(spy),0)
+        table=dialog.table
+        self.assertEqual(table.item(0,2).text(),'成功（有提示）')
+        # 工程行不显示体积：新工程文件的大小和导出数据不是一回事，体积只在 tooltip 里按导出二进制给出。
+        self.assertEqual(table.item(0,3).text(),'帧 9477→5600 · 0.46 px')
+        tip=table.item(0,3).toolTip()
+        for text in ('新工程：'+target,'关键帧：9477 → 5600（减少 40.9%）','各骨架：',*('· '+line for line in details),
+                     '导出体积（二进制）：300 KB → 150 KB','最大位置偏差：0.457 px','最大颜色偏差：1.50/255',
+                     '请注意：',*('· '+line for line in PROJECT_REMINDERS),note):
+            self.assertIn(text,tip)
+        with patch('conversion_dialog.QDesktopServices.openUrl') as opened:
+            table.selectRow(0)
+            self.assertFalse(dialog.detail.isHidden())
+            self.assertIn(note,dialog.detail.text())
+            dialog._open_output()
+            # 打开的是原工程所在文件夹（新工程就在这里）。
+            self.assertEqual(Path(opened.call_args.args[0].toLocalFile()),self.root)
+        # 单骨架工程不列逐骨架明细，固定提醒照常显示。
+        single=KeyoptFileResult(project,'success',target,str(self.root),keys_before=53,keys_after=45,
+                                details=('目标：帧 53→45 · 0.10 px · 颜色 0.00/255',))
+        dialog.job.result=SpineBatchResult((single,))
+        dialog._refresh()
+        self.assertEqual(table.item(0,2).text(),'成功')
+        self.assertEqual(table.item(0,3).text(),'帧 53→45 · 0.00 px')
+        self.assertNotIn('各骨架',table.item(0,3).toolTip())
+        self.assertIn('请注意：',table.item(0,3).toolTip())
+
+    def test_start_runs_data_then_project_then_bake_groups(self):
+        dialog=self.dialog
+        project=self.project38()
+        other=self.source('新版.spine')
+        skel=self.data('角色.skel')
+        dialog.set_files([project,other,skel])
+        table=dialog.table
+        self.assertEqual([table.item(row,1).text() for row in range(3)],['精简工程','烘焙 + 精简','仅精简'])
+        spine=str(self.root/'Spine'/'Spine.com')
+        dialog.spine.setText(spine)
+        dialog.timeout.setValue(600)
+        dialog.quality.setCurrentIndex(dialog.quality.findData('compact'))
+        folder=self.root/OUTPUT_FOLDER
+        target=str(self.root/'宠物 抽奖_精简.spine')
+        calls=[]
+        def keyopt(paths,quality,output_directory,cancel,progress):
+            calls.append(('keyopt',tuple(paths),quality))
+            return KeyoptBatchResult((KeyoptFileResult(paths[0],'success',str(folder/'角色.skel'),str(folder),
+                                                       keys_before=8,keys_after=3,size_before=4096,size_after=2048,
+                                                       max_world_px=.3),))
+        def project_batch(paths,options,cancel,progress):
+            calls.append(('project',tuple(paths),options))
+            item=KeyoptFileResult(paths[0],'success',target,str(self.root),keys_before=100,keys_after=40,
+                                  max_world_px=.25,details=('pet：帧 100→40 · 0.25 px · 颜色 0.00/255',))
+            progress(dict(index=0,message='完成',fraction=1,status='success',result=item,elapsed=0))
+            return KeyoptBatchResult((item,))
+        def bake(paths,options,directory,cancel,progress):
+            calls.append(('bake',tuple(paths)))
+            return BakeBatchResult((BakeFileResult(paths[0],'failed',error='缺少 Spine.com'),),'request.json')
+        with patch('spine_keyopt.run_keyopt_batch',side_effect=keyopt), \
+                patch('spine_keyopt_project.run_project_batch',side_effect=project_batch), \
+                patch('spine_bake_dialog.run_bake_batch',side_effect=bake), \
+                patch('spine_bake_dialog.has_pending_cleanup',return_value=False):
+            dialog._start()
+            wait(lambda:not dialog.job.busy)
+        # 先精简 skel / json，再精简 3.8 工程，最后烘焙其余 .spine；各组只拿到自己的文件。
+        self.assertEqual([call[0] for call in calls],['keyopt','project','bake'])
+        self.assertEqual(calls[0][1:],((skel,),'compact'))
+        self.assertEqual(calls[1][1],(project,))
+        options=calls[1][2]
+        self.assertEqual((options.quality,options.spine,options.timeout),('compact',spine,600))
+        self.assertEqual(calls[2][1],(other,))
+        self.assertEqual([table.item(row,2).text() for row in range(3)],['成功','失败','成功'])
+        self.assertEqual(table.item(0,3).text(),'帧 100→40 · 0.25 px')
+        self.assertEqual(table.item(1,3).text(),'—')
+        self.assertEqual(table.item(2,3).text(),'帧 8→3 · 4.0→2.0 KB · 0.30 px')
+        self.assertIn('成功 2 · 失败 1',dialog.status.text())
+        saved=self.config.get('SpineBake')
+        self.assertEqual((saved['spine'],saved['timeout']),(spine,600))
+
+    def test_start_rechecks_project_version_and_prunes_cache(self):
+        dialog=self.dialog
+        project=self.source('另存.spine')
+        keep=self.data('角色.skel')
+        dialog.set_files([project,keep])
+        self.assertEqual(dialog.table.item(0,1).text(),'烘焙 + 精简')
+        # 识别结果按路径缓存：运行中和清理轮询时反复刷新，不会每次都重新读文件。
+        with patch('spine_bake_dialog.spine_kind') as sniff:
+            dialog._refresh()
+            dialog._refresh()
+        sniff.assert_not_called()
+        # 工程刚在 Spine 3.8 里另存过：开始处理时重新识别，改走“精简工程”，也不再受烘焙清理门控约束。
+        self.project38('另存.spine')
+        seen=[]
+        def project_batch(paths,options,cancel,progress):
+            seen.append(tuple(paths))
+            return KeyoptBatchResult(tuple(KeyoptFileResult(path,'failed',error='未找到 Spine.com') for path in paths))
+        def keyopt(paths,quality,output_directory,cancel,progress):
+            return KeyoptBatchResult(tuple(KeyoptFileResult(path,'failed',error='骨架数据不完整') for path in paths))
+        with patch('spine_keyopt_project.run_project_batch',side_effect=project_batch), \
+                patch('spine_keyopt.run_keyopt_batch',side_effect=keyopt), \
+                patch('spine_bake_dialog.run_bake_batch') as bake, \
+                patch('spine_bake_dialog.has_pending_cleanup',return_value=True):
+            dialog._start()
+            wait(lambda:not dialog.job.busy)
+        self.assertEqual(seen,[(project,)])
+        bake.assert_not_called()
+        self.assertEqual(dialog.table.item(0,1).text(),'精简工程')
+        self.assertEqual([dialog.table.item(row,2).text() for row in range(2)],['失败','失败'])
+        # 移出队列的项不再留在识别缓存里。
+        dialog.set_files([keep])
+        self.assertEqual(set(dialog._kinds),{keep})
+        self.assertEqual(dialog.table.item(0,1).text(),'仅精简')
+        # 清空队列后两组设置都恢复可用，便于先选好参数再添加文件。
+        dialog.set_files([])
+        for widget in (*dialog._cli_widgets(),*dialog._bake_only_widgets()):
+            self.assertTrue(widget.isEnabled())
+
+    def test_start_gate_follows_project_saved_as_newer_version(self):
+        dialog=self.dialog
+        project=self.project38('另存.spine')
+        try:
+            with patch('spine_bake_dialog.has_pending_cleanup',return_value=True):
+                dialog.set_files([project])
+                self.assertEqual(dialog.table.item(0,1).text(),'精简工程')
+                self.assertTrue(dialog.start_btn.isEnabled())
+                self.assertFalse(dialog._cleanup_poll.isActive())
+                # 工程刚在 Spine 4.x 里另存过：开始时重新识别，改走烘焙；上一批烘焙进程还没确认停止，
+                # 这次不启动，开始按钮和清理轮询也按新的分流结果更新。
+                self.project38('另存.spine',version='4.2.11')
+                with patch.object(dialog.job,'start') as start:
+                    dialog._start()
+                start.assert_not_called()
+                self.assertEqual(dialog.table.item(0,1).text(),'烘焙 + 精简')
+                self.assertFalse(dialog.start_btn.isEnabled())
+                self.assertTrue(dialog._cleanup_poll.isActive())
+                for widget in dialog._bake_only_widgets():
+                    self.assertTrue(widget.isEnabled())
+            # 清理确认完成后，下一次轮询刷新就恢复开始按钮并停止轮询。
+            with patch('spine_bake_dialog.has_pending_cleanup',return_value=False):
+                dialog._refresh()
+                self.assertTrue(dialog.start_btn.isEnabled())
+                self.assertFalse(dialog._cleanup_poll.isActive())
+        finally:
+            dialog._cleanup_poll.stop()
 
 
 class BakeWheelTests(unittest.TestCase):

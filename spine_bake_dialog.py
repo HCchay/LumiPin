@@ -1,7 +1,8 @@
 """烘焙参数适配，复用转换工作台的队列、隐藏恢复和结果显示。
 
-同一工作台也接收 Spine 3.8 导出的 .skel / .skel.bytes / .json：.spine 走“烘焙 + 精简”，
-数据文件走“仅精简”。两类可以混排，由 spine_keyopt.run_spine_batch 统一调度，结果按表格行顺序回填。
+同一工作台也接收 Spine 3.8 导出的 .skel / .skel.bytes / .json：.spine 按保存版本分流，3.8 保存的工程走
+“精简工程”（在原工程旁生成「原名_精简.spine」），其他版本或识别不了版本的工程走“烘焙 + 精简”；
+数据文件走“仅精简”。几类可以混排，由 spine_keyopt.run_spine_batch 统一调度，结果按表格行顺序回填。
 """
 from dataclasses import asdict
 from pathlib import Path
@@ -14,11 +15,25 @@ from pro_features import RecorderVectorButton
 from spine_bake import BakeOptions, engine_root, catalogs, run_bake_batch, has_pending_cleanup, identity
 from spine_keyopt import (KeyoptFileResult, QUALITY_PX, COLOR_TOL, OUTPUT_FOLDER, MAX_FILES,
                           is_spine_data_path, run_spine_batch)
+from spine_keyopt_project import PROJECT_SUFFIX, spine_kind
 from ui_theme import S, is_dark_mode
 
-BAKE_ONLY_TIP = '只对 .spine 工程（烘焙）生效；队列里没有 .spine 时不可用'
+BAKE_ONLY_TIP = '只对需要烘焙的 .spine 工程生效（非 3.8 保存）；队列里没有这类工程时不可用'
+CLI_TIP = '烘焙与精简 3.8 工程都会用到；队列里只有 skel / json 时不可用'
 WARNED_LABEL = '成功（有提示）'
 STATUS_LABELS = {'ok': '成功', 'success': '成功', 'failed': '失败', 'cancelled': '已取消', 'skipped': '未处理'}
+# 方式列的（文字, 悬停说明），键与 spine_keyopt_project.spine_kind 的分流结果一致。
+METHOD_LABELS = {
+    'project': ('精简工程', f'Spine 3.8 工程：精简关键帧，在原工程旁生成“原名{PROJECT_SUFFIX}.spine”，原工程不变'),
+    'bake': ('烘焙 + 精简', '.spine 工程（非 3.8 保存或识别不了版本）：烘焙物理骨骼并精简关键帧，输出新工程文件夹'),
+    'data': ('仅精简', 'Spine 3.8 导出数据：只精简关键帧，不烘焙'),
+}
+# 精简工程结果的固定提醒：新工程由 Spine 导入精简后的数据生成，下面几项不会从原工程带过来。
+PROJECT_REMINDERS = (
+    '首次导出前请重新设置导出选项（格式、扩展名、输出位置、图集）',
+    '骨架尺寸（Size）由 Spine 打开后重新计算，导出前可以确认一下',
+    '只包含原工程已保存的内容，Spine 里尚未保存的修改不会带过来',
+)
 
 
 def _kb(size):
@@ -35,7 +50,7 @@ class SpineBakeDialog(ConversionDialog):
         self.table.setHorizontalHeaderLabels(['源文件', '方式', '状态', '输出'])
         header = self.table.horizontalHeader()
         # 精简行的输出摘要（帧 a→b · x→y KB · 0.50 px）比较长：源文件、方式、状态三列给固定初始宽度（可拖动调整），
-        # 剩余宽度都留给输出列；四列平分时默认窗口下摘要会被截断。方式列只有“烘焙 + 精简 / 仅精简”两种文字，
+        # 剩余宽度都留给输出列；四列平分时默认窗口下摘要会被截断。方式列只有“精简工程 / 烘焙 + 精简 / 仅精简”三种文字，
         # 固定宽度比按内容收紧多留一点间距，不容易和状态列的文字连在一起读。
         header.setSectionResizeMode(QHeaderView.Interactive)
         header.setSectionResizeMode(3, QHeaderView.Stretch)
@@ -80,7 +95,8 @@ class SpineBakeDialog(ConversionDialog):
             return widget
 
         self.fps = spin('fps', 60, 1, 240)
-        # 目标版本 / 帧率 / 高级设置只影响 .spine 烘焙；保留标签引用，队列里没有 .spine 时一起变灰。
+        # 目标版本 / 帧率与高级设置里的烘焙引擎、Node.js、图片目录只影响烘焙；保留标签引用，
+        # 队列里没有需要烘焙的 .spine 时一起变灰。
         self.target_label = QLabel('目标版本', self)
         self.fps_label = QLabel('帧率', self)
         grid.addWidget(self.target_label, 0, 0)
@@ -100,10 +116,11 @@ class SpineBakeDialog(ConversionDialog):
         self.output.setPlaceholderText(f'留空：写到原文件旁（skel / json 放进“{OUTPUT_FOLDER}”）')
         self.output.setToolTip('\n'.join((
             '留空时：',
-            '· .spine：在各工程旁新建带图片的工程文件夹，同名自动编号',
+            '· 需要烘焙的 .spine：在各工程旁新建带图片的工程文件夹，同名自动编号',
             f'· skel / json：写到原文件旁的“{OUTPUT_FOLDER}”文件夹，文件名不变（再次处理会覆盖上次结果），'
             '并复制 atlas 与贴图',
-            '填写后：两类结果都写到这个文件夹（请填写完整路径）')))
+            '填写后：以上两类结果都写到这个文件夹（请填写完整路径）',
+            f'3.8 工程的精简结果固定写在原工程旁（原名{PROJECT_SUFFIX}.spine），不受此项影响')))
         self.output_browse = RecorderVectorButton('输出位置', self, icon_name='save')
         self.output_browse.clicked.connect(lambda: self._directory(self.output, '选择输出文件夹'))
         grid.addWidget(self.output, 2, 0, 1, 3)
@@ -125,9 +142,13 @@ class SpineBakeDialog(ConversionDialog):
         self.spine.setPlaceholderText('复用本机 Spine.com 或独立工具设置')
         self.images = QLineEdit(str(saved.get('images', '') or ''), self)
         self.images.setPlaceholderText('留空使用各工程自己的图片引用')
+        # 烘焙引擎、Node.js、图片目录只影响烘焙；Spine CLI 与单工程超时在精简 3.8 工程时也会用到。
+        # 两类控件分开记录（标签、输入框、选择按钮），由 _refresh 按队列内容分别变灰。
+        self._bake_rows, self._cli_rows = [], []
         for row, (label, editor, directory) in enumerate((('烘焙引擎',self.engine,True),
                 ('Node.js',self.node,False),('Spine CLI',self.spine,False),('图片目录',self.images,True))):
-            advanced.addWidget(QLabel(label, self), row, 0)
+            caption = QLabel(label, self)
+            advanced.addWidget(caption, row, 0)
             advanced.addWidget(editor, row, 1)
             button = RecorderVectorButton('选择', self)
             if directory:
@@ -135,13 +156,17 @@ class SpineBakeDialog(ConversionDialog):
             else:
                 button.clicked.connect(lambda checked=False,e=editor,t=label: self._program(e,t))
             advanced.addWidget(button, row, 2)
+            (self._cli_rows if editor is self.spine else self._bake_rows).extend((caption, editor, button))
         self.timeout = spin('timeout', 1800, 1, 86400)
         self.timeout.setSuffix(' 秒')
-        advanced.addWidget(QLabel('单工程超时', self), 4, 0)
+        timeout_label = QLabel('单工程超时', self)
+        advanced.addWidget(timeout_label, 4, 0)
         advanced.addWidget(self.timeout, 4, 1)
+        self._cli_rows.extend((timeout_label, self.timeout))
         source = ('烘焙引擎与 Node.js 已随包附带，只调用本机已安装的 Spine.com；' if bundled_node else
                   '只调用已安装的 Node.js 和 Spine.com；')
-        note = QLabel(source + '使用已有的 4.3.26 及目标版本缓存。默认 CPU 串行处理，不下载或更改独立工具设置。', self)
+        note = QLabel(source + '使用已有的 4.3.26 及目标版本缓存；精简 3.8 工程只用本机已缓存的 3.8 版本。'
+                      '默认 CPU 串行处理，不下载或更改独立工具设置。', self)
         note.setWordWrap(True)
         self.environment_note = note
         advanced.addWidget(note, 5, 0, 1, 3)
@@ -152,17 +177,20 @@ class SpineBakeDialog(ConversionDialog):
         grid.setColumnStretch(3, 1)
         layout.insertWidget(index, self.settings)
         self.quality.setToolTip(self._quality_tip())
-        for widget in self._bake_only_widgets()[:-1]:
+        for widget in self._bake_only_widgets():
             widget.setToolTip(BAKE_ONLY_TIP)
-        # 三行分别说明 .spine、skel / json 的输出方式和通用规则；每行控制在默认窗口宽度内，不折行。
+        for widget in self._cli_widgets()[:-1]:
+            widget.setToolTip(CLI_TIP)
+        # 四行分别说明两类 .spine、skel / json 的输出方式和通用规则；每行控制在默认窗口宽度内，不折行。
         self.hint.setText('\n'.join((
-            '.spine：烘焙 + 精简 · 输出带图片的新工程文件夹，同名自动编号',
+            f'.spine（3.8）：精简工程 · 在原工程旁生成“原名{PROJECT_SUFFIX}.spine”，打开微调后自行导出',
+            '.spine（其他版本）：烘焙 + 精简 · 输出带图片的新工程文件夹，同名自动编号',
             f'.skel / .json：仅精简（限 Spine 3.8 导出）· 文件名不变，默认写到原文件旁“{OUTPUT_FOLDER}”'
             '并附带 atlas 与贴图',
             '原文件不改写 · 关闭窗口后继续后台处理')))
-        # 多了“方式”列和三行说明：默认窗口比父类的 640×620 稍宽稍高，精简摘要能完整显示，队列也能多看到几行；
+        # 多了“方式”列和四行说明：默认窗口比父类的 640×620 稍宽稍高，精简摘要能完整显示，队列也能多看到几行；
         # 打开时仍由 fit_dialog_to_screen 按屏幕可用区域收紧。
-        self.resize(S(740), S(660))
+        self.resize(S(740), S(680))
         self._bake_ready = True
         self._cleanup_poll = QTimer(self)
         self._cleanup_poll.setInterval(500)
@@ -172,26 +200,31 @@ class SpineBakeDialog(ConversionDialog):
         self._refresh()
 
     def _bake_only_widgets(self):
-        """只影响 .spine 烘焙的控件；高级设置容器放在最后（容器本身不设 tooltip，避免子控件都弹出同一句）。"""
-        return (self.target_label, self.target, self.fps_label, self.fps, self.advanced_toggle, self.advanced)
+        """只影响烘焙的控件：目标版本、帧率，以及高级设置里的烘焙引擎、Node.js、图片目录三行。"""
+        return (self.target_label, self.target, self.fps_label, self.fps, *self._bake_rows)
+
+    def _cli_widgets(self):
+        """烘焙与精简 3.8 工程都会用到的控件（要调用 Spine 命令行）：“高级设置”开关、Spine CLI 与单工程超时；
+        高级设置容器放在最后（容器本身不设 tooltip，避免子控件都弹出同一句）。"""
+        return (self.advanced_toggle, *self._cli_rows, self.advanced)
 
     def refresh_hud_theme(self):
         super().refresh_hud_theme()
         # 全局样式给 QLabel / QCheckBox 指定了固定文字色，禁用时不会自动变灰；在设置区补一条禁用色
-        # （与矢量输入框的禁用色一致），队列里没有 .spine 时，烘焙专属的标签和“高级设置”也能看出不可用。
+        # （与矢量输入框的禁用色一致），队列里用不到烘焙或命令行时，对应的标签和“高级设置”也能看出不可用。
         settings = getattr(self, 'settings', None)
         if settings is not None:
             muted = '#636366' if is_dark_mode() else '#AEAEB2'
             settings.setStyleSheet(f'QLabel:disabled, QCheckBox:disabled {{ color: {muted}; }}')
 
     def _quality_tip(self):
-        """质量档位说明：skel / json 精简按 QUALITY_PX 的像素偏差，未知档位按“均衡”处理。"""
-        lines = ['skel / json 精简允许的最大偏差：']
+        """质量档位说明：skel / json 与 3.8 工程精简按 QUALITY_PX 的像素偏差，未知档位按“均衡”处理。"""
+        lines = ['skel / json 与 3.8 工程精简允许的最大偏差：']
         for row in range(self.quality.count()):
             pixels = QUALITY_PX.get(self.quality.itemData(row), QUALITY_PX['balanced'])
             lines.append(f'· {self.quality.itemText(row)}：{pixels:g} px')
         lines.append(f'· 颜色：统一 ≤ {COLOR_TOL*255:g}/255')
-        lines.append('.spine 烘焙使用烘焙引擎的同名预设')
+        lines.append('需要烘焙的 .spine 使用烘焙引擎的同名预设')
         return '\n'.join(lines)
 
     def _directory(self, editor, title):
@@ -222,18 +255,31 @@ class SpineBakeDialog(ConversionDialog):
             key = identity(path)
             if key not in seen:
                 seen.add(key)
-                # .spine 工程走烘焙；3.8 导出的 .skel / .skel.bytes / .json（嗅探确认是骨架数据）走精简。
+                # .spine 工程按保存版本走“精简工程”或“烘焙 + 精简”；3.8 导出的 .skel / .skel.bytes / .json
+                # （嗅探确认是骨架数据）走“仅精简”。
                 accepted = path.is_file() and (path.suffix.casefold() == '.spine' or is_spine_data_path(path))
                 (good if accepted else skipped).append(str(path))
         return VideoSelection(tuple(good), tuple(skipped))
 
-    @staticmethod
-    def _is_bake(path):
-        # 与 run_spine_batch 的分组规则保持一致：.spine 走烘焙，其余数据文件只精简。
-        return str(path).lower().endswith('.spine')
+    def _kind(self, path):
+        """队列项的处理方式（'project' / 'bake' / 'data'），规则与 run_spine_batch 相同。
+
+        .spine 要读文件头识别保存版本，而 _refresh 在运行中和清理轮询时会频繁调用，所以按路径缓存；
+        _sync_queue 会清掉已移出队列的项，开始处理前整体重新识别一次。
+        """
+        kinds = getattr(self, '_kinds', None)
+        if kinds is None:
+            kinds = self._kinds = {}
+        key = str(path)
+        if key not in kinds:
+            kinds[key] = spine_kind(key)
+        return kinds[key]
 
     def _has_bake(self):
-        return any(self._is_bake(path) for path in self.paths)
+        return any(self._kind(path) == 'bake' for path in self.paths)
+
+    def _has_project(self):
+        return any(self._kind(path) == 'project' for path in self.paths)
 
     def set_files(self, paths):
         changed = super().set_files(paths)
@@ -241,13 +287,18 @@ class SpineBakeDialog(ConversionDialog):
             self._sync_queue()
         return changed
 
-    def _sync_queue(self):
-        """填写方式列并更新选区标签；.spine 为“烘焙 + 精简”，skel / json 为“仅精简”。"""
-        for row, source in enumerate(self.paths):
-            if self._is_bake(source):
-                text, detail = '烘焙 + 精简', '.spine 工程：烘焙物理骨骼并精简关键帧，输出新工程'
+    def _sync_queue(self, fresh=False):
+        """填写方式列并更新选区标签；fresh=True 时重新识别全部 .spine 的保存版本（开始处理前调用）。"""
+        kinds = getattr(self, '_kinds', None)
+        if kinds is not None:
+            if fresh:
+                kinds.clear()
             else:
-                text, detail = '仅精简', 'Spine 3.8 导出数据：只精简关键帧，不烘焙'
+                queued = {str(path) for path in self.paths}
+                for key in [key for key in kinds if key not in queued]:
+                    del kinds[key]
+        for row, source in enumerate(self.paths):
+            text, detail = METHOD_LABELS[self._kind(source)]
             super()._cell(row, 1, text, detail)
         self.selection_label.setText(f'已选 {len(self.paths)} 个 Spine 文件'+
                                      (f' · 已跳过 {len(self.skipped)} 项非支持文件/文件夹' if self.skipped else ''))
@@ -264,9 +315,15 @@ class SpineBakeDialog(ConversionDialog):
         super()._cell(row, column, text, detail)
 
     def _start(self):
+        if self.job.busy:
+            return
+        # 开始前重新识别各 .spine 的保存版本（工程可能刚在 Spine 里另存过），方式列和清理门控都按最新结果判断。
+        self._sync_queue(fresh=True)
         has_bake = self._has_bake()
-        # 清理门控只针对烘焙：队列里有 .spine 时，才需要等上一批烘焙进程确认停止。
-        if self.job.busy or (has_bake and has_pending_cleanup()) or not 1 <= len(self.paths) <= MAX_FILES:
+        # 清理门控只针对烘焙：队列里有需要烘焙的 .spine 时，才需要等上一批烘焙进程确认停止。
+        if (has_bake and has_pending_cleanup()) or not 1 <= len(self.paths) <= MAX_FILES:
+            # 方式列可能刚按最新版本改过（例如工程另存成了 4.x），刷新一次，让开始按钮和清理轮询跟上新的分流结果。
+            self._refresh()
             return
         options = BakeOptions(target=self.target.currentData(), quality=self.quality.currentData(),
                               fps=self.fps.value(), output_directory=self.output.text().strip(),
@@ -287,7 +344,8 @@ class SpineBakeDialog(ConversionDialog):
             self._cell(index, 1, '待处理')
             self._cell(index, 2, '—')
         directory = self.config.base_dir
-        # 先精简 skel / json，再把 .spine 整组交给烘焙；bake_runner 运行时才查找 run_bake_batch，便于测试替换。
+        # 依次精简 skel / json、精简 3.8 工程，最后把其余 .spine 整组交给烘焙；bake_runner 运行时才查找
+        # run_bake_batch，精简工程默认使用 spine_keyopt_project.run_project_batch，便于测试替换。
         self.job.start(lambda cancel, progress: run_spine_batch(
             paths, options, directory, cancel, progress, bake_runner=lambda *args: run_bake_batch(*args)))
 
@@ -296,9 +354,12 @@ class SpineBakeDialog(ConversionDialog):
         if not getattr(self, '_bake_ready', False):
             return
         busy = self.job.busy
-        has_bake = self._has_bake()
-        # 队列里只有 skel / json（没有 .spine）时，烘焙专属设置变灰；空队列保持可用，便于先选好烘焙参数再添加工程。
-        # 运行中由外层 settings 容器统一禁用，结束后按这里的状态恢复。
+        has_bake, has_project = self._has_bake(), self._has_project()
+        # 队列里只有 skel / json 时，要调用 Spine 命令行的设置（高级设置）变灰；没有需要烘焙的 .spine 时，
+        # 烘焙专属设置变灰。空队列保持可用，便于先选好参数再添加文件；运行中由外层 settings 容器统一禁用，
+        # 结束后按这里的状态恢复。
+        for widget in self._cli_widgets():
+            widget.setEnabled(has_bake or has_project or not self.paths)
         for widget in self._bake_only_widgets():
             widget.setEnabled(has_bake or not self.paths)
         if busy:
@@ -350,7 +411,11 @@ class SpineBakeDialog(ConversionDialog):
             finished.add(index)
 
     def _keyopt_result(self, index, item):
-        """精简行：状态列显示结果，输出列显示帧数、体积与最大偏差，完整信息放在 tooltip。"""
+        """精简行：状态列显示结果，输出列显示帧数、体积与最大偏差，完整信息放在 tooltip。
+
+        3.8 工程的结果行不显示体积（新工程文件的大小和导出数据不是一回事，体积只在 tooltip 里按导出二进制给出），
+        tooltip 另外列出多骨架工程的逐骨架明细和首次导出前的固定提醒。
+        """
         status, error = item.status, item.error or ''
         warnings = tuple(str(text) for text in (item.warnings or ()) if str(text).strip())
         notes = ('提示：\n'+'\n'.join('· '+text for text in warnings)) if warnings else ''
@@ -370,15 +435,27 @@ class SpineBakeDialog(ConversionDialog):
         if before > 0:
             ratio = (before-after)*100/before
             change = f'（减少 {ratio:.1f}%）' if ratio >= 0 else f'（增加 {-ratio:.1f}%）'
-        lines = ['输出：'+str(item.output or output_dir)] if (item.output or output_dir) else []
-        lines += [f'关键帧：{before} → {after}'+change,
-                  f'体积：{_kb(item.size_before)} KB → {_kb(item.size_after)} KB',
-                  f'最大位置偏差：{pixels:.3f} px',
-                  f'最大颜色偏差：{color:.2f}/255']
+        if str(item.source).lower().endswith('.spine'):
+            details = tuple(str(text) for text in (getattr(item, 'details', ()) or ()))
+            lines = ['新工程：'+str(item.output)] if item.output else []
+            lines.append(f'关键帧：{before} → {after}'+change)
+            if len(details) > 1:
+                lines += ['各骨架：', *('· '+text for text in details)]
+            lines += [f'导出体积（二进制）：{_kb(item.size_before)} KB → {_kb(item.size_after)} KB',
+                      f'最大位置偏差：{pixels:.3f} px',
+                      f'最大颜色偏差：{color:.2f}/255',
+                      '请注意：', *('· '+text for text in PROJECT_REMINDERS)]
+            summary = f'帧 {before}→{after} · {pixels:.2f} px'
+        else:
+            lines = ['输出：'+str(item.output or output_dir)] if (item.output or output_dir) else []
+            lines += [f'关键帧：{before} → {after}'+change,
+                      f'体积：{_kb(item.size_before)} KB → {_kb(item.size_after)} KB',
+                      f'最大位置偏差：{pixels:.3f} px',
+                      f'最大颜色偏差：{color:.2f}/255']
+            summary = f'帧 {before}→{after} · {_kb(item.size_before)}→{_kb(item.size_after)} KB · {pixels:.2f} px'
         if notes:
             lines.append(notes)
-        self._cell(index, 2, f'帧 {before}→{after} · {_kb(item.size_before)}→{_kb(item.size_after)} KB · {pixels:.2f} px',
-                   '\n'.join(lines))
+        self._cell(index, 2, summary, '\n'.join(lines))
         if output_dir:
             self._outputs[index] = output_dir
 

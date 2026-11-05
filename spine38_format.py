@@ -33,6 +33,7 @@ __all__ = [
     'POSITION_MODES', 'SPACING_MODES', 'ROTATE_MODES', 'UNCHANGED', 'MISSING',
     'SpineFormatError', 'SpineVersionError', 'Bone', 'Slot', 'Constraint', 'Geometry', 'Attachment',
     'DeformGeometry', 'Animation', 'Channel', 'SpineData', 'sniff_spine_data', 'load_spine_data',
+    'fill_empty_binary_paths',
 ]
 
 CURVE_LINEAR, CURVE_STEPPED, CURVE_BEZIER = 0, 1, 2
@@ -271,7 +272,11 @@ def _normalize_curve(curve):
 # ---------------------------------------------------------------------------
 @dataclass
 class Bone:
-    """骨骼 setup 姿态。parent 为父骨骼下标（根骨骼为 -1，父下标总小于子下标）。"""
+    """骨骼 setup 姿态。parent 为父骨骼下标（根骨骼为 -1，父下标总小于子下标）。
+
+    extra：其余 setup 数据，只在读取二进制时填写，供精简工程复核时比对（不参与 ==）：
+    (skinRequired, 编辑器颜色)，没有导出 nonessential 数据时颜色为 None。
+    """
     name: str
     parent: int
     rotation: float = 0.0
@@ -283,13 +288,19 @@ class Bone:
     shear_y: float = 0.0
     length: float = 0.0
     transform_mode: int = 0      # TRANSFORM_MODES 的下标，0 = normal
+    extra: tuple = field(default=(), compare=False, repr=False)
 
 
 @dataclass
 class Slot:
-    """插槽：bone 为所属骨骼下标。"""
+    """插槽：bone 为所属骨骼下标。
+
+    extra：其余 setup 数据（只在读取二进制时填写，不参与 ==）：(颜色, 暗色, setup 附件名, 混合模式下标)，
+    两种颜色都是 RGBA8888 整数，暗色 0xFFFFFFFF 表示没有。
+    """
     name: str
     bone: int
+    extra: tuple = field(default=(), compare=False, repr=False)
 
 
 @dataclass
@@ -299,6 +310,9 @@ class Constraint:
     bones：受约束骨骼下标；target：ik / transform 为目标骨骼下标，path 为目标插槽下标。
     position_mode / spacing_mode / rotate_mode 仅 path 有，分别是 POSITION_MODES / SPACING_MODES /
     ROTATE_MODES 的下标；其他约束为 None。
+    extra：其余 setup 数据（只在读取二进制时填写，不参与 ==），第一项都是 skinRequired，之后按文件顺序：
+    ik 为 mix、softness、弯曲方向、compress、stretch、uniform；transform 为 local、relative 与 10 个
+    偏移 / 混合值；path 为 offsetRotation、position、spacing、rotateMix、translateMix。
     """
     kind: str
     name: str
@@ -308,6 +322,7 @@ class Constraint:
     spacing_mode: int = None
     rotate_mode: int = None
     order: int = 0
+    extra: tuple = field(default=(), compare=False, repr=False)
 
 
 @dataclass(eq=False)
@@ -359,6 +374,11 @@ class Attachment:
     - geometry：顶点类附件（boundingbox / mesh / linkedmesh / path / clipping）的顶点；
       linkedmesh 解析为父网格的顶点，``source`` 指向最终提供顶点的 mesh（其他顶点类附件指向自身）。
     - linkedmesh 另记录 parent_skin（原始 skin 名，None 表示 default skin）、parent_key、inherit_deform。
+    - extra：其余 setup 数据（只在读取二进制时填写，供精简工程复核时比对），按类型：
+      region 为 (path, 颜色)；mesh 为 (path, 颜色, UV, 三角形原始字节, hull 长度, 边原始字节)；
+      linkedmesh 为 (path, 颜色)；path 为 (closed, constantSpeed, 各段长度)；clipping 为 (结束插槽名,)；
+      point / boundingbox 为空。导出了 nonessential 数据时，point / boundingbox / path / clipping 末尾再加
+      编辑器颜色；没有导出时 mesh 的边为 None。path 缺省时按 3.8 运行时的规则换成附件名。
     """
     skin: object
     slot: int
@@ -378,6 +398,7 @@ class Attachment:
     parent_key: str = None
     inherit_deform: bool = True
     source: 'Attachment' = field(default=None, repr=False)
+    extra: tuple = field(default=(), repr=False)
 
 
 @dataclass(eq=False)
@@ -652,17 +673,13 @@ def _load_binary(raw):
         parent = -1 if i == 0 else r.index(i, '父骨骼')
         values = r.floats(8)
         transform_mode = mode(TRANSFORM_MODES, '骨骼变换模式')
-        r.boolean()
-        if nonessential:
-            r.skip(4)
-        bones.append(Bone(name, parent, *values, transform_mode))
+        extra = (r.boolean(), r.uint32() if nonessential else None)          # skinRequired、编辑器颜色
+        bones.append(Bone(name, parent, *values, transform_mode, extra=extra))
     slots = []
     for _ in range(r.count()):
         name, bone = r.string(), r.index(len(bones), '骨骼')
-        r.skip(8)
-        ref()
-        mode(range(4), '混合模式')
-        slots.append(Slot(name, bone))
+        extra = (r.uint32(), r.uint32(), ref(), mode(range(4), '混合模式'))   # 颜色、暗色、setup 附件、混合模式
+        slots.append(Slot(name, bone, extra=extra))
 
     constraints = []
     counts = []
@@ -670,18 +687,21 @@ def _load_binary(raw):
         counts.append(r.count())
         for _ in range(counts[-1]):
             name, order = r.string(), r.varint()
-            r.boolean()
+            skin_required = r.boolean()
             members = tuple(r.index(len(bones), '骨骼') for _ in range(r.count()))
             if kind == 'path':
                 target = r.index(len(slots), '插槽')
                 modes = (mode(POSITION_MODES, '路径位置模式'), mode(SPACING_MODES, '路径间距模式'),
                          mode(ROTATE_MODES, '路径旋转模式'))
-                r.skip(20)
-                constraints.append(Constraint(kind, name, members, target, *modes, order=order))
+                extra = (skin_required,) + r.floats(5)
+                constraints.append(Constraint(kind, name, members, target, *modes, order=order, extra=extra))
             else:
                 target = r.index(len(bones), '骨骼')
-                r.skip(12 if kind == 'ik' else 42)
-                constraints.append(Constraint(kind, name, members, target, order=order))
+                if kind == 'ik':
+                    extra = (skin_required,) + r.floats(2) + (r.sbyte(), r.boolean(), r.boolean(), r.boolean())
+                else:
+                    extra = (skin_required, r.boolean(), r.boolean()) + r.floats(10)
+                constraints.append(Constraint(kind, name, members, target, order=order, extra=extra))
     n_ik, n_tr, n_path = counts
 
     skins, attachments, att_index = [], [], {}
@@ -705,41 +725,42 @@ def _load_binary(raw):
         att = Attachment(skin, slot, key, key if name is None else name, ATTACHMENT_TYPES[type_index])
         kind = att.type
         if kind == 'region':
-            ref()
+            path = ref()
             att.rotation, att.x, att.y, att.scale_x, att.scale_y, att.width, att.height = r.floats(7)
-            r.skip(4)
+            att.extra = (att.name if path is None else path, r.uint32())
         elif kind == 'point':
             att.rotation, att.x, att.y = r.floats(3)
-            if nonessential:
-                r.skip(4)
+            att.extra = (r.uint32(),) if nonessential else ()
         elif kind == 'linkedmesh':
-            ref()
-            r.skip(4)
+            path, color = ref(), r.uint32()
             att.parent_skin, att.parent_key, att.inherit_deform = ref(), ref(), r.boolean()
             if nonessential:
                 att.width, att.height = r.floats(2)
+            att.extra = (att.name if path is None else path, color)
         elif kind == 'mesh':
-            ref()
-            r.skip(4)
+            path, color = ref(), r.uint32()
             att.vertex_count = r.count()
-            r.skip(8 * att.vertex_count)
-            r.skip(2 * r.count())
+            uvs = r.floats(2 * att.vertex_count)
+            triangles = r.raw(2 * r.count())
             att.geometry = read_vertices(att.vertex_count)
-            r.varint()
+            hull, edges = r.varint(), None
             if nonessential:
-                r.skip(2 * r.count())
+                edges = r.raw(2 * r.count())
                 att.width, att.height = r.floats(2)
+            att.extra = (att.name if path is None else path, color, uvs, triangles, hull, edges)
         else:
+            extra = []
             if kind == 'path':
-                r.skip(2)
+                extra += (r.boolean(), r.boolean())                       # closed、constantSpeed
             elif kind == 'clipping':
-                r.index(len(slots), '插槽')
+                extra.append(slots[r.index(len(slots), '插槽')].name)       # 结束插槽
             att.vertex_count = r.count()
             att.geometry = read_vertices(att.vertex_count)
             if kind == 'path':
-                r.skip(4 * (att.vertex_count // 3))
+                extra.append(r.floats(att.vertex_count // 3))             # 各段长度
             if nonessential:
-                r.skip(4)
+                extra.append(r.uint32())                                  # 编辑器颜色
+            att.extra = tuple(extra)
         return att
 
     def read_entries(skin, slot_count):
@@ -758,16 +779,20 @@ def _load_binary(raw):
     if has_default:
         skins.append('default')
         read_entries(0, slot_count)
+    skin_members = {}
     for _ in range(r.count()):
         skin_name = ref()
         if skin_name is None:
             raise SpineFormatError('skin 缺少名字')
-        for _ in range(r.count()):
-            r.index(len(bones), '骨骼')
+        bone_names = tuple(bones[r.index(len(bones), '骨骼')].name for _ in range(r.count()))
+        constraint_keys, offset = [], 0
         for limit in counts:
             for _ in range(r.count()):
-                r.index(limit, '约束')
+                item = constraints[offset + r.index(limit, '约束')]
+                constraint_keys.append((item.kind, item.name))
+            offset += limit
         skins.append(skin_name)
+        skin_members[skin_name] = (bone_names, tuple(constraint_keys))
         read_entries(len(skins) - 1, r.count())
 
     def skin_key(name):
@@ -781,15 +806,16 @@ def _load_binary(raw):
     _resolve_sources(attachments, att_index, skin_key)
 
     event_audio = []
+    event_names = []
+    event_values = []
     for _ in range(r.count()):
-        ref()
-        r.varint(False)
-        r.skip(4)
-        r.string()
-        has_audio = r.string() is not None
+        event_names.append(ref())
+        values = (r.varint(False), r.float32(), r.string(), r.string())   # int、float、string、audio
+        has_audio = values[3] is not None
         if has_audio:
-            r.skip(8)
+            values += r.floats(2)                                          # volume、balance
         event_audio.append(has_audio)
+        event_values.append(values)
 
     pieces, cut = backend.pieces, [0]
 
@@ -922,7 +948,8 @@ def _load_binary(raw):
     if cut[0] < len(data):
         pieces.append(data[cut[0]:])
     return SpineData(backend, version, fps, images, audio, bones, slots, constraints, skins,
-                     attachments, animations, att_index)
+                     attachments, animations, att_index, event_names=event_names, skin_members=skin_members,
+                     event_values=event_values)
 
 
 # ---------------------------------------------------------------------------
@@ -1319,7 +1346,7 @@ def _load_json(raw):
                                   att_index, events, len(slots))
                   for name, amap in _dict_of(root.get('animations'), '"animations"').items()]
     return SpineData(backend, version, fps, images, audio, bones, slots, constraints, skins,
-                     attachments, animations, att_index)
+                     attachments, animations, att_index, event_names=[str(name) for name in events])
 
 
 
@@ -1659,10 +1686,14 @@ class SpineData:
     - bones / slots / constraints：见对应 dataclass；constraints 按 ik → transform → path 排列。
     - skins：skin 名字列表（二进制的 skin 下标即这里的下标，有 default skin 时它排第 0）。
     - attachments：全部 skin 的全部附件条目；animations：:class:`Animation` 列表。
+    - event_names：事件名列表，按文件中的定义顺序排列（二进制 event 帧字节开头的事件下标即这里的下标）。
+    - skin_members：非 default skin 的成员 {skin 名: (骨骼名元组, (约束种类, 约束名) 元组)}，按文件顺序；
+      event_values：与 event_names 一一对应的事件默认值 (int, float, string, audio[, volume, balance])。
+      这两项与各 dataclass 的 extra 一样只在读取二进制时填写，供精简工程复核时比对；读取 JSON 时为空。
     """
 
     def __init__(self, backend, version, fps, images_path, audio_path, bones, slots, constraints, skins,
-                 attachments, animations, att_index):
+                 attachments, animations, att_index, event_names=None, skin_members=None, event_values=None):
         self._backend = backend
         self.format = backend.format
         self.version = version
@@ -1676,6 +1707,9 @@ class SpineData:
         self.attachments = attachments
         self.animations = animations
         self._att_index = att_index
+        self.event_names = list(event_names or ())
+        self.skin_members = dict(skin_members or {})
+        self.event_values = list(event_values or ())
 
     def __repr__(self):
         return (f'<SpineData {self.format} {self.version} bones={len(self.bones)} slots={len(self.slots)} '
@@ -1801,3 +1835,36 @@ def load_spine_data(path):
     with open(path, 'rb') as fh:
         raw = fh.read()
     return _load_bytes(raw)
+
+
+def fill_empty_binary_paths(raw, value='./'):
+    """二进制数据头部的图片 / 音频目录为空串时改成 value，返回 (新内容, 改动的字段名元组)。
+
+    供精简工程在交给 Spine 导入前调用：Spine 3.8 导入二进制数据时，会把空的图片 / 音频目录填成
+    数据所在文件夹的绝对路径（精简工程里是临时目录，处理完就删了），值为 null 时导入直接报错；
+    “./”导入后原样保存，和空值一样按工程所在文件夹解析。
+    JSON 数据、没有 nonessential 数据或两个字段都不是空串时原样返回；头部认不出时抛 SpineFormatError。
+    """
+    data = bytes(raw)
+    if _JSON_START_RE.match(data):
+        return data, ()
+    version, pos = _binary_header(data)
+    _check_version(version)
+    r = _Reader(data, pos)
+    r.floats(4)
+    if not r.boolean():
+        return data, ()
+    r.float32()
+    start, pieces, changed = r.pos, [], []
+    for name in ('images', 'audio'):
+        begin = r.pos
+        text = r.string()
+        if text == '':
+            encoded = value.encode('utf-8')
+            pieces.append(_varint_bytes(len(encoded) + 1) + encoded)
+            changed.append(name)
+        else:
+            pieces.append(data[begin:r.pos])
+    if not changed:
+        return data, ()
+    return data[:start] + b''.join(pieces) + data[r.pos:], tuple(changed)

@@ -7,12 +7,12 @@
 - 真实样例（pet_lottery.skel.bytes / pet_lottery.json，文件不存在时跳过）：逐字节往返、全帧 commit、
   读取耗时、隔帧删除后重读；
 - 内嵌的「功能边界」导出（JSON 美化格式 + 二进制）与 simple.skel：结构、曲线写法、set_json_paths、
-  drawOrder / event token、两种格式的一致性；
+  drawOrder / event token、两种格式的一致性（含二进制的其余 setup 数据与 JSON 写法对照）；
 - 版本与文件类型识别（3.7 / 4.x 头部、缺少版本号、非 Spine 文件、sniff）；
 - 合成的顶点类附件与损坏数据：boundingbox / clipping / 带权重 path、skin 的骨骼与约束列表、
   帧数超过 127 的长时间轴（删帧后按新帧数重写变长整数）、二进制单个字段损坏、JSON 结构与附件字段错误；
 - 合成的最小 JSON / 二进制：约束时间轴、deform 稠密化、linkedmesh、带权重 mesh、
-  各类格式错误与 commit 参数校验。
+  二进制的其余 setup 数据（extra、skin 成员、事件默认值）、各类格式错误与 commit 参数校验。
 """
 import base64
 import collections
@@ -270,6 +270,9 @@ class BoundaryJsonTest(_DataAssertions, unittest.TestCase):
             ('translate', 0), ('drawOrder', None), ('event', None)])
         self.assertEqual(d.key_count(), 23)
         self.assertEqual(repr(d), '<SpineData json 3.8.84 bones=2 slots=3 animations=2 keys=23>')
+        # 其余 setup 数据只在读取二进制时填写
+        self.assertEqual({item.extra for item in d.bones + d.slots + d.attachments}, {()})
+        self.assertEqual((d.skin_members, d.event_values), ({}, []))
 
     def test_channel_values(self):
         empty = self.data.animations[0].channels
@@ -298,6 +301,7 @@ class BoundaryJsonTest(_DataAssertions, unittest.TestCase):
         self.assertEqual(translate.curves, [(S.CURVE_BEZIER, 0.333, 0.33, 0.667, 0.67)] * 3 + [None])
 
     def test_draw_order_and_event_tokens(self):
+        self.assertEqual(self.data.event_names, ['signal', 'unused'])    # 按定义顺序，含未使用的事件
         draw = _find(self.data, 'move', 'drawOrder', None)
         self.assertEqual(draw.times.tolist(), [0.233, 2.017])
         self.assertEqual(draw.values[0], ((('offset', 2), ('slot', 'front')),))
@@ -469,7 +473,33 @@ class BoundaryBinaryTest(_DataAssertions, unittest.TestCase):
                     if c1 is not None and c1[0] == S.CURVE_BEZIER:
                         np.testing.assert_allclose(c1[1:], c2[1:], atol=0.01, err_msg=label)
 
+    def test_setup_extras_match_json(self):
+        """二进制读出的其余 setup 数据（extra、skin 成员、事件默认值）与同一骨架 JSON 导出里的写法一致。"""
+        d, doc = self.data, json.loads(_boundary_json())
+        self.assertEqual([b.extra for b in d.bones], [(False, 0x9B9B9BFF)] * 2)
+        self.assertEqual([s.extra for s in d.slots],
+                         [(0xFFFFFFFF, 0xFFFFFFFF, item['attachment'], 0) for item in doc['slots']])
+        entries = {(skin['name'], slot, key): value for skin in doc['skins']
+                   for slot, items in skin['attachments'].items() for key, value in items.items()}
+
+        def shorts(values):
+            return struct.pack(f'>{len(values)}h', *values)
+
+        for att in d.attachments:
+            entry = entries[d.skins[att.skin], d.slots[att.slot].name, att.key]
+            color = int(entry.get('color', 'ffffffff'), 16)
+            with self.subTest(attachment=att.name):
+                if att.type == 'region':
+                    self.assertEqual(att.extra, (entry['path'], color))
+                else:
+                    self.assertEqual(att.extra, (entry['path'], color, tuple(map(float, entry['uvs'])),
+                                                 shorts(entry['triangles']), entry['hull'], shorts(entry['edges'])))
+        self.assertEqual(d.skin_members, {'基础': ((), ()), '夏季': ((), ())})
+        self.assertEqual(d.event_values, [(event['int'], event['float'], event['string'], None)
+                                          for event in map(doc['events'].get, d.event_names)])
+
     def test_tokens_are_raw_bytes(self):
+        self.assertEqual(self.data.event_names, ['signal', 'unused'])    # event 帧开头的下标对应这里
         draw = _find(self.data, 'move', 'drawOrder', None)
         self.assertEqual(draw.values, [b'\x01\x00\x02', b'\x00'])     # 偏移个数、插槽下标、偏移量
         event = _find(self.data, 'move', 'event', None)
@@ -1119,6 +1149,8 @@ class JsonSyntheticParseTest(unittest.TestCase):
         events = {'evt': {'int': 1}}
         anim = {'events': [{'name': 'evt'}, {'time': 1, 'name': 'evt', 'string': 'x'}]}
         event = _find(self.load(anim, events=events), 'a', 'event', None)
+        self.assertEqual(self.load(anim, events=events).event_names, ['evt'])
+        self.assertEqual(self.load({}).event_names, [])
         self.assertEqual(event.values, [(('name', 'evt'),), (('name', 'evt'), ('string', 'x'))])
         self.assertEqual(event.times.tolist(), [0.0, 1.0])
         self.assertFormatError('找不到事件', {'events': [{'name': 'other'}]}, events=events)
@@ -1512,6 +1544,23 @@ class SyntheticBinaryTest(_DataAssertions, unittest.TestCase):
         self.assertEqual((quad2.vertex_count, quad2.parent_skin, quad2.parent_key, quad2.inherit_deform),
                          (4, None, 'quad', True))
 
+    def test_setup_extras(self):
+        d, white = self.data, 0xFFFFFFFF
+        self.assertEqual([b.extra for b in d.bones], [(False, 0x9B9B9BFF)] * 3)
+        self.assertEqual([s.extra for s in d.slots], [(white, white, 'img', 0), (white, white, None, 0)])
+        self.assertEqual([c.extra for c in d.constraints], [
+            (False, 1.0, 0.0, 1, False, False, False),
+            (False, False, False) + (0.0,) * 6 + (1.0,) * 4,
+            (False, 0.0, 0.0, 0.0, 1.0, 1.0)])
+        self.assertEqual([a.extra for a in d.attachments], [
+            ('img', white),                                                  # path 缺省时换成附件名
+            ('quad', white, (0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0), struct.pack('>6h', 0, 1, 2, 0, 2, 3), 4, b''),
+            (white,),
+            ('wq', white, (0.0, 0.0, 1.0, 0.0, 0.0, 1.0), struct.pack('>3h', 0, 1, 2), 3, b''),
+            ('quad2', white)])
+        self.assertEqual(d.skin_members, {'alt': ((), ())})
+        self.assertEqual(d.event_values, [(5, 1.5, 'hello', None)])
+
     def test_channels(self):
         chans = self.data.animations[0].channels
         self.assertEqual([(c.kind, c.target) for c in chans], [
@@ -1605,12 +1654,17 @@ class SyntheticBinaryTest(_DataAssertions, unittest.TestCase):
         self.assertEqual(data.encode(), raw)
         self.assertEqual(data.key_count(), 32)
         self.assertEqual((data.attachments[1].width, data.attachments[1].height), (0.0, 0.0))
+        self.assertEqual([b.extra for b in data.bones], [(False, None)] * 3)          # 没有骨骼颜色
+        quad, pt, wq = data.attachments[1:4]
+        self.assertEqual((quad.extra[5], wq.extra[5], pt.extra), (None, None, ()))     # 没有网格的边与 point 颜色
         self.check_thin_and_reload(data)
 
     def test_event_audio(self):
         raw = _build_binary(event_audio='sfx.ogg')
         data = S._load_bytes(raw)
         self.assertEqual(data.encode(), raw)
+        self.assertEqual(data.event_names, ['evt'])
+        self.assertEqual(data.event_values, [(5, 1.5, 'hello', 'sfx.ogg', 1.0, 0.0)])
         self.assertEqual(_find(data, 'anim', 'event', None).values, [
             b'\x00\x0a' + struct.pack('>f', 1.5) + b'\x00' + struct.pack('>2f', 1, 0),
             b'\x00\x05' + struct.pack('>f', 2.0) + b'\x01' + _string_bytes('override') + struct.pack('>2f', 0.5, 0.25)])
@@ -1790,6 +1844,19 @@ class VertexAttachmentBinaryTest(_DataAssertions, unittest.TestCase):
         self.assertEqual(d.key_count(), 135)
         self.assertEqual(d.animations[0].duration, _f32(129 / 60)[0])
 
+    def test_setup_extras(self):
+        d, white = self.data, 0xFFFFFFFF
+        self.assertEqual([b.extra for b in d.bones], [(False, 0x9B9B9BFF), (True, 0x9B9B9BFF), (False, 0x9B9B9BFF)])
+        self.assertEqual(d.constraints[0].extra, (True, 1.0, 0.0, 1, False, False, False))
+        self.assertEqual([a.extra for a in d.attachments], [
+            (0x60F000FF,),                                                   # boundingbox：编辑器颜色
+            ('s1', 0xCE3A3AFF),                                              # clipping：结束插槽名、编辑器颜色
+            (False, True, (5.0, 10.0), 0xFF7F00FF),                          # path：closed、constantSpeed、各段长度
+            ('m', white, (0.0, 0.0, 1.0, 0.0, 0.0, 1.0), struct.pack('>3h', 0, 1, 2), 3, b''),
+            ('m2', white)])
+        self.assertEqual(d.skin_members, {'alt': (('b1',), (('ik', 'ik1'),))})
+        self.assertEqual(d.event_values, [])
+
     def test_geometry_and_point_sets(self):
         d = self.data
         bb = d.deform_geometry((0, 0, 'bb'))
@@ -1863,6 +1930,8 @@ class VertexAttachmentBinaryTest(_DataAssertions, unittest.TestCase):
         self.assertEqual(data.encode(), raw)
         self.assertEqual(data.key_count(), 135)
         self.assertEqual([(a.width, a.height) for a in data.attachments[3:]], [(0.0, 0.0)] * 2)
+        self.assertEqual([a.extra for a in data.attachments[:3]], [(), ('s1',), (False, True, (5.0, 10.0))])
+        self.assertIsNone(data.attachments[3].extra[5])
         self.check_thin_and_reload(data)
 
     def test_bad_references(self):
@@ -1880,6 +1949,98 @@ class VertexAttachmentBinaryTest(_DataAssertions, unittest.TestCase):
 
     def test_truncated(self):
         self.check_prefixes_rejected(self.raw, step=3)
+
+
+# ---------------------------------------------------------------------------
+# 二进制头部的图片 / 音频目录：空串改成 ./
+# ---------------------------------------------------------------------------
+def _paths_head(images='', audio='', nonessential=True, version='3.8.99'):
+    """只有头部的 3.8 二进制，后接 b'TAIL'。
+
+    依次写 hash、版本、x / y / width / height、nonessential；nonessential 为 True 时再写 fps 与
+    图片 / 音频目录（None 写成 null）。
+    """
+    w = _BinWriter().string('paths-hash').string(version).floats(0, 0, 100, 100).boolean(nonessential)
+    if nonessential:
+        w.floats(30).string(images).string(audio)
+    return bytes(w.buf) + b'TAIL'
+
+
+class FillEmptyBinaryPathsTest(unittest.TestCase):
+    """fill_empty_binary_paths：只改头部里为空串的图片 / 音频目录，其余字节原样保留。"""
+
+    def test_both_empty(self):
+        raw = _paths_head('', '')
+        filled, changed = S.fill_empty_binary_paths(raw)
+        self.assertEqual(changed, ('images', 'audio'))
+        self.assertEqual(filled, _paths_head('./', './'))
+        self.assertTrue(filled.endswith(b'TAIL'))
+        # bytearray 输入同样返回 bytes；处理过的数据再处理一次不再改动
+        again = S.fill_empty_binary_paths(bytearray(raw))
+        self.assertIsInstance(again[0], bytes)
+        self.assertEqual(again, (filled, changed))
+        self.assertEqual(S.fill_empty_binary_paths(filled), (filled, ()))
+
+    def test_only_one_empty(self):
+        cases = (
+            (('../images/', ''), ('../images/', './'), ('audio',)),
+            (('', 'C:/audio'), ('./', 'C:/audio'), ('images',)),
+            ((None, ''), (None, './'), ('audio',)),          # null 不动，只改空串
+            (('', None), ('./', None), ('images',)),
+        )
+        for before, after, names in cases:
+            with self.subTest(before=before):
+                self.assertEqual(S.fill_empty_binary_paths(_paths_head(*before)), (_paths_head(*after), names))
+
+    def test_unchanged(self):
+        for raw in (_paths_head('a/', 'b/'), _paths_head(None, None), _paths_head(nonessential=False),
+                    _boundary_skel(), _build_binary(nonessential=False)):
+            with self.subTest(raw=raw[:24]):
+                self.assertEqual(S.fill_empty_binary_paths(raw), (raw, ()))
+
+    def test_custom_value(self):
+        # 长度前缀按 UTF-8 字节数写：中文路径；200 多字节的长路径前缀占两个字节
+        for value in ('./图片/', './' + 'a' * 200 + '/'):
+            with self.subTest(value=value[:8]):
+                result = S.fill_empty_binary_paths(_paths_head('', 'x'), value=value)
+                self.assertEqual(result, (_paths_head(value, 'x'), ('images',)))
+
+    def test_json_unchanged(self):
+        for raw in (_json_doc({'spine': '3.8.99', 'images': '', 'audio': ''}), _boundary_json(),
+                    b'\xef\xbb\xbf  {"skeleton": {}}'):
+            with self.subTest(raw=raw[:24]):
+                self.assertEqual(S.fill_empty_binary_paths(raw), (raw, ()))
+
+    def test_bad_header(self):
+        for raw in (b'', b'\x07garbage', b'hello world'):
+            with self.subTest(raw=raw):
+                with self.assertRaisesRegex(S.SpineFormatError, '^无法识别的 Spine 文件$'):
+                    S.fill_empty_binary_paths(raw)
+        # 头部的任意前缀都按格式错误处理，不会当成版本不符，也不会漏出其他异常
+        head = _paths_head('', '')[:-4]
+        for size in range(len(head)):
+            with self.subTest(size=size):
+                with self.assertRaises(S.SpineFormatError) as ctx:
+                    S.fill_empty_binary_paths(head[:size])
+                self.assertNotIsInstance(ctx.exception, S.SpineVersionError)
+
+    def test_version_error(self):
+        for raw, version in ((_V4_SKEL, '4.1.23'), (_V37_SKEL, '3.7.94')):
+            with self.subTest(version=version):
+                with self.assertRaises(S.SpineVersionError) as ctx:
+                    S.fill_empty_binary_paths(raw)
+                self.assertEqual(ctx.exception.version, version)
+
+    def test_synthetic_skeleton(self):
+        raw = _build_binary()
+        before = S._load_bytes(raw)
+        filled, changed = S.fill_empty_binary_paths(raw)
+        self.assertEqual(changed, ('images',))
+        self.assertEqual(len(filled), len(raw) + 2)         # 空串 1 字节 → "./" 3 字节
+        after = S._load_bytes(filled)
+        self.assertEqual((before.images_path, after.images_path, after.audio_path), (None, './', './audio/'))
+        self.assertEqual(after.key_count(), before.key_count())
+        self.assertEqual(after.encode(), filled)
 
 
 # ---------------------------------------------------------------------------
