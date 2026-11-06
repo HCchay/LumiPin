@@ -1,10 +1,57 @@
-"""双圈八方向动作轮盘；绘制和命中共用几何，中心与扇区间隙不会执行动作。"""
+"""双圈八方向动作轮盘；绘制和命中共用几何，中心与扇区间隙不会执行动作。
+扇区四角为圆角，半径与玻璃材质的几何场共用（wheel_glass.corner_radius）；
+扇区边框用「原轮廓 + 内缩轮廓」奇偶填充的环形路径 fillPath 绘制，不用 QPen 描边。"""
 import math
 from PyQt5.QtCore import Qt, QPointF, QRectF, QSize, pyqtSignal, QVariantAnimation, QEasingCurve
-from PyQt5.QtGui import QBrush, QColor, QPainter, QPainterPath, QPainterPathStroker, QPen, QPixmap
+from PyQt5.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import QWidget
 from actions_bar import paint_vector_icon
 from ui_theme import S, make_font, is_dark_mode
+from wheel_glass import corner_radius, fit_corner
+
+
+def _polar(cx, cy, radius, degrees):
+    """Qt 角度（逆时针为正，0° 在 3 点钟方向）上距 (cx, cy) radius 的点。"""
+    angle = math.radians(degrees)
+    return QPointF(cx + radius * math.cos(angle), cy - radius * math.sin(angle))
+
+
+def _circle(point, radius):
+    return QRectF(point.x() - radius, point.y() - radius, radius * 2, radius * 2)
+
+
+def wedge_path(center, r0, r1, start, end, rho=0.0, inset=0.0):
+    """圆环扇区路径：外弧从 start 顺时针到 end（Qt 角度，start > end），四角按半径 rho 倒圆角。
+    inset > 0 时返回整体向内收缩 inset 的轮廓（圆角圆心不变、半径相应减小），与原轮廓组成描边环。"""
+    cx, cy = center.x(), center.y()
+    rho = fit_corner(rho, r0, r1)
+    a0, a1 = r0 + inset, r1 - inset
+    path = QPainterPath()
+    if a1 - a0 < .01:
+        return path
+    fillet = rho - inset
+    if fillet < 1e-3:
+        # 直角（或内缩量不小于圆角半径）：侧边向内平移 inset 后与内外弧相交。
+        d1 = math.degrees(math.asin(min(1.0, inset / a1)))
+        d0 = math.degrees(math.asin(min(1.0, inset / max(a0, 1e-6))))
+        path.moveTo(_polar(cx, cy, a1, start - d1))
+        path.arcTo(_circle(center, a1), start - d1, end - start + 2 * d1)
+        path.arcTo(_circle(center, a0), end + d0, start - end - 2 * d0)
+        path.closeSubpath()
+        return path
+    # 圆角圆心：外弧一侧距轮盘圆心 r1-rho，内弧一侧距 r0+rho，与侧边都相距 rho。
+    d1 = math.degrees(math.asin(rho / (r1 - rho)))
+    d0 = math.degrees(math.asin(rho / (r0 + rho)))
+    oa, ob, ib, ia = start - d1, end + d1, end + d0, start - d0
+    path.moveTo(_polar(cx, cy, a1, oa))
+    path.arcTo(_circle(center, a1), oa, ob - oa)
+    path.arcTo(_circle(_polar(cx, cy, r1 - rho, ob), fillet), ob, end - 90 - ob)
+    path.arcTo(_circle(_polar(cx, cy, r0 + rho, ib), fillet), end - 90, ib - end - 90)
+    path.arcTo(_circle(center, a0), ib, ia - ib)
+    path.arcTo(_circle(_polar(cx, cy, r0 + rho, ia), fillet), ia + 180, start - ia - 90)
+    path.arcTo(_circle(_polar(cx, cy, r1 - rho, oa), fillet), start + 90, oa - start - 90)
+    path.closeSubpath()
+    return path
 
 
 class ActionWheel(QWidget):
@@ -37,7 +84,6 @@ class ActionWheel(QWidget):
         self._glass_brush = None
         self._glass_shadows = ()
         self._glass_shadow_opacity = 0.0
-        self._ring_cache = {}
         self.motion_enabled = True
         self.busy = False
         self.feedback_title = ""
@@ -140,22 +186,6 @@ class ActionWheel(QWidget):
                 painter.setOpacity(alpha * self._glass_shadow_opacity)
                 painter.drawImage(x, y, image)
 
-    def _glass_ring(self, slot, path):
-        """悬停描边：沿扇区内侧 1.5 像素的环形路径，用 fillPath 填色；展开完成后按尺寸缓存。"""
-        grown = self.ring_growth(slot) >= 1
-        key = (self.width(), self.height(), slot, S(8))
-        ring = self._ring_cache.get(key) if grown else None
-        if ring is None:
-            stroker = QPainterPathStroker()
-            stroker.setWidth(3)
-            stroker.setJoinStyle(Qt.MiterJoin)
-            ring = stroker.createStroke(path).intersected(path)
-            if grown:
-                if len(self._ring_cache) >= 4 * self.PAGE_SIZE:
-                    self._ring_cache.clear()
-                self._ring_cache[key] = ring
-        return ring
-
     def _highlight_changed(self, value):
         self.highlight = float(value)
         self.update()
@@ -243,18 +273,20 @@ class ActionWheel(QWidget):
         seed = .58 if slot < 8 else .22
         return start, start+(end-start)*(seed+(1-seed)*self.ring_growth(slot))
 
-    def sector(self, slot):
+    def sector(self, slot, inset=0.0):
+        """扇区路径（四角为圆角）；inset > 0 时返回向内收缩 inset 像素的轮廓，供描边环使用。"""
         center, _, _ = self.geometry_values()
         inner, outer = self.ring_radii(slot)
-        start, span = 90 - (slot % 8) * 45 + 21, -42
-        rect = QRectF(center.x()-outer, center.y()-outer, outer*2, outer*2)
-        inside = QRectF(center.x()-inner, center.y()-inner, inner*2, inner*2)
-        path = QPainterPath()
-        path.arcMoveTo(rect, start)
-        path.arcTo(rect, start, span)
-        path.arcTo(inside, start+span, -span)
-        path.closeSubpath()
-        return path
+        start = 90 - (slot % 8) * 45 + 21
+        return wedge_path(center, inner, outer, start, start - 42,
+                          corner_radius(min(self.width(), self.height())), inset)
+
+    def sector_ring(self, slot, width):
+        """扇区内侧宽 width 像素的描边环：原轮廓 + 内缩轮廓，奇偶填充后用 fillPath 填色。"""
+        ring = self.sector(slot)
+        ring.addPath(self.sector(slot, width))
+        ring.setFillRule(Qt.OddEvenFill)
+        return ring
 
     def slot_point(self, slot):
         center, _, _ = self.geometry_values()
@@ -354,27 +386,26 @@ class ActionWheel(QWidget):
         for slot in range(self.PAGE_SIZE):
             index = self.page*self.PAGE_SIZE+slot
             ring_opacity = self.ring_opacity(slot) * (1 if self.isEnabled() and not self.busy else .45)
+            path = self.sector(slot)
             if index >= len(self.items):
                 painter.setOpacity(ring_opacity*.28)
                 if glass is not None:
-                    painter.fillPath(self.sector(slot), glass)
+                    painter.fillPath(path, glass)
                     continue
-                painter.setBrush(QColor(surface))
-                painter.setPen(QPen(QColor(border), 1))
-                painter.drawPath(self.sector(slot))
+                painter.fillPath(path, QColor(surface))
+                painter.fillPath(self.sector_ring(slot, 1), QColor(border))
                 continue
             painter.setOpacity(ring_opacity)
             action = self.items[index]
             active = index == self.hovered
             if glass is not None:
                 # 玻璃块不描边，边缘由材质自身的高光勾勒；悬停时叠一层淡蓝，并沿内侧描一圈蓝边。
-                path = self.sector(slot)
                 painter.fillPath(path, glass)
                 if active:
                     tint = QColor(101, 179, 255) if dark else QColor(0, 113, 227)
                     tint.setAlpha(round((52 if dark else 34) * self.highlight))
                     painter.fillPath(path, tint)
-                    painter.fillPath(self._glass_ring(slot, path), QColor(blue))
+                    painter.fillPath(self.sector_ring(slot, 1.5), QColor(blue))
             else:
                 fill = QColor(surface)
                 if active:
@@ -383,12 +414,12 @@ class ActionWheel(QWidget):
                                     zip(fill.getRgb()[:3], target.getRgb()[:3])))
                 if textured:
                     fill.setAlpha(210 if active else (180 if dark else 150))
-                painter.setBrush(fill)
-                painter.setPen(QPen(QColor(blue if active else border), 1.5 if active else 1))
-                painter.drawPath(self.sector(slot))
+                # 先填充扇区，再沿内侧叠一圈边框环；圆角处不会出现描边溢出或断裂。
+                painter.fillPath(path, fill)
+                painter.fillPath(self.sector_ring(slot, 1.5 if active else 1), QColor(blue if active else border))
             painter.save()
             # 文字与图标随扇区向外移动，尚未长出的部分不越过扇区边缘。
-            painter.setClipPath(self.sector(slot))
+            painter.setClipPath(path)
             point = self.slot_point(slot)
             icon_size = S(24)*factor*(1+.10*self.highlight if active else 1)
             paint_vector_icon(painter, action.icon, blue,

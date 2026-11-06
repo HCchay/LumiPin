@@ -10,6 +10,11 @@
 
 几何与 ActionWheel 保持一致（物理像素，DPR=1）：outer = min(w, h)/2 - S(8)，inner = 0.24R，
 内外圈分界 0.59R、间隙 0.014R，扇区 42°（相邻扇区留 3°），中心圆半径 inner - S(5)。
+扇区四角为圆角，半径由 corner_radius 给出（约为边长的 1.2%），与 ActionWheel 的扇区路径共用。
+
+位移图和高光向块外延伸 EDGE_PAD 像素、沿用边缘处的值：扇区轮廓交给 Qt 的覆盖率抗锯齿，
+边缘那圈半透明像素取到的仍是同一块玻璃的颜色，不会露出没有高光的底色。
+细亮边按来光方向调整强度：左上朝光处最亮，右下背光处稍弱，与光线平行的边最淡。
 """
 import collections
 import ctypes
@@ -40,6 +45,8 @@ TINT = {True: (36, 31, 28), False: (252, 250, 250)}  # 着色（BGR）：深色�
 LUMA_LIMIT = {True: 0.42, False: 0.62}
 SHADOW_STRENGTH = {True: 0.42, False: 0.16}  # 投影最深处的不透明度，绘制时再乘以所在块的透明度
 LIGHT = (-0.55, -0.835)  # 高光来光方向：左上方
+CORNER = 0.012  # 扇区四角圆角半径与边长之比：520 像素时约 6 像素
+EDGE_PAD = 2.0  # 位移图和高光向块外延伸的像素数
 CENTER = 16  # 分块编号：0~15 为扇区（与轮盘槽位一致），16 为中心圆
 CACHE_LIMIT = 3
 SRCCOPY = 0x00CC0020
@@ -84,9 +91,21 @@ def sampling(style, side):
 
 
 # ---------------------------------------------------------------- 几何（每个尺寸一次，后台线程）
+def corner_radius(side):
+    """扇区四角的圆角半径（像素），约为轮盘边长的 1.2%；ActionWheel 的扇区路径与这里的几何场共用。"""
+    return max(1.0, side * CORNER)
+
+
+def fit_corner(rho, r0, r1):
+    """按扇区内外半径收紧圆角，保证同一扇区的四个圆角互不重叠（只在尺寸很小或外圈刚开始生长时生效）。"""
+    return max(0.0, min(rho, (r1 - r0) * 0.45, r0 * 0.5, r1 * 0.25))
+
+
 def _field(width, height, s8, s5):
-    """逐像素几何场：到所在块边缘的距离（硬最小值 / 拐角软化后的软最小值）、边缘外法线，
-    以及所在块编号（0~15 扇区，16 中心圆，-1 空白）。"""
+    """逐像素几何场：到最近一块边缘的有符号距离（块内为正；硬最小值 / 拐角软化后的软最小值）、边缘外法线，
+    以及所在块编号（0~15 扇区，16 中心圆，-1 空白）。
+    扇区四角按 corner_radius 倒圆角，与 ActionWheel.sector 的路径一致；块外同样计算距离和法线，
+    ext 标记块外 EDGE_PAD 像素以内的范围，位移图和高光在这里沿用边缘处的值。"""
     side = min(width, height)
     k = max(1.0, side * 0.012)  # 拐角软化半径：避免法线突变造成折射折痕
     cx, cy = width / 2.0, height / 2.0
@@ -112,53 +131,77 @@ def _field(width, height, s8, s5):
     a_near, a_far = np.radians(c + sgn * 21.0), np.radians(c - sgn * 21.0)
     n_near = (-sgn * np.sin(a_near), -sgn * np.cos(a_near))
     n_far = (sgn * np.sin(a_far), sgn * np.cos(a_far))
-    dmin = np.full(r.shape, -1.0, np.float32)
+    best = np.full(r.shape, -1e9, np.float32)
     dsoft = np.zeros(r.shape, np.float32)
     nx = np.zeros(r.shape, np.float32)
     ny = np.zeros(r.shape, np.float32)
     label = np.full(r.shape, -1, np.int8)
     for ring, (r0, r1) in enumerate(rings):
-        ds = np.stack([r - r0, r1 - r, d_near, d_far]).astype(np.float32)
+        rho = fit_corner(corner_radius(side), r0, r1)
+        d_in, d_out = r - r0, r1 - r
+        ds = np.stack([d_in, d_out, d_near, d_far]).astype(np.float32)
         nxs = np.stack([-ux, ux, n_near[0], n_far[0]])
         nys = np.stack([-uy, uy, n_near[1], n_far[1]])
         m = ds.min(0)
-        inside = m > 0
         e = np.exp(-(ds - m) / k)
         total = e.sum(0)
         weight = e / total
-        dmin = np.where(inside, m, dmin)
-        dsoft = np.where(inside, m - k * np.log(total), dsoft)
-        nx = np.where(inside, (weight * nxs).sum(0), nx)
-        ny = np.where(inside, (weight * nys).sum(0), ny)
-        label = np.where(inside, (slot + ring * 8).astype(np.int8), label)
-    in_center = r < center_r
-    dmin = np.where(in_center, center_r - r, dmin).astype(np.float32)
-    dsoft = np.where(in_center, center_r - r, dsoft).astype(np.float32)
-    nx = np.where(in_center, ux, nx).astype(np.float32)
-    ny = np.where(in_center, uy, ny).astype(np.float32)
-    label = np.where(in_center, np.int8(CENTER), label).astype(np.int8)
-    return dict(dmin=dmin, dsoft=dsoft, nx=nx, ny=ny, inside=dmin >= 0, label=label,
+        snx, sny = (weight * nxs).sum(0), (weight * nys).sum(0)
+        # 圆角：同时距近侧侧边和内（外）弧不足 rho 时，距离和法线改按圆角圆心计算。
+        # 圆角圆心距轮盘圆心 r0+rho（内弧一侧）或 r1-rho（外弧一侧），与侧边相距 rho。
+        on_inner = d_in < d_out
+        wa = rho - np.where(on_inner, d_in, d_out)
+        wb = rho - d_near
+        corner = (wa > 0) & (wb > 0)
+        rc = np.where(on_inner, r0 + rho, r1 - rho)
+        ac = np.radians(c + sgn * (21.0 - np.degrees(np.arcsin(np.minimum(rho / rc, 1.0)))))
+        qx, qy = dx - rc * np.cos(ac), dy + rc * np.sin(ac)
+        qd = np.maximum(np.hypot(qx, qy), 1e-3)
+        sd = np.where(corner, rho - qd, m)
+        # 越靠近圆角外缘，法线越接近圆角的径向；圆角与直边相接处与软化法线连续过渡。
+        blend = np.where(corner, np.clip(np.minimum(wa, wb) / max(rho, 1e-3), 0.0, 1.0), 0.0)
+        snx = snx + (qx / qd - snx) * blend
+        sny = sny + (qy / qd - sny) * blend
+        take = sd > best
+        best = np.where(take, sd, best)
+        dsoft = np.where(take, sd - k * np.log(total), dsoft)
+        nx = np.where(take, snx, nx)
+        ny = np.where(take, sny, ny)
+        label = np.where(take, (slot + ring * 8).astype(np.int8), label)
+    cd = center_r - r
+    take = cd > best
+    best = np.where(take, cd, best).astype(np.float32)
+    dsoft = np.where(take, cd, dsoft).astype(np.float32)
+    nx = np.where(take, ux, nx).astype(np.float32)
+    ny = np.where(take, uy, ny).astype(np.float32)
+    inside = best > 0
+    label = np.where(inside, np.where(take, np.int8(CENTER), label), np.int8(-1)).astype(np.int8)
+    return dict(dmin=best, dsoft=dsoft, nx=nx, ny=ny, inside=inside, ext=best > -EDGE_PAD, label=label,
                 r=r.astype(np.float32), outer=outer)
 
 
 def _refraction_offsets(fld, st, side):
-    """折射位移（像素）：越靠近块边缘越大，方向朝块内侧取样，边缘处的背景因此被弯折、拉伸。"""
+    """折射位移（像素）：越靠近块边缘越大，方向朝块内侧取样，边缘处的背景因此被弯折、拉伸。
+    块外 EDGE_PAD 像素以内沿用边缘处的位移，抗锯齿的边缘像素取到的仍是同一块玻璃折射后的颜色。"""
     band = max(2.0, side * st["band"])
     strength = side * st["refract"]
     t = np.clip(1.0 - fld["dsoft"] / band, 0.0, 1.0)
-    mag = (strength * t ** st["power"] * fld["inside"]).astype(np.float32)
+    mag = (strength * t ** st["power"] * fld["ext"]).astype(np.float32)
     return -fld["nx"] * mag, -fld["ny"] * mag
 
 
 def _highlight(fld, st, side, dark):
-    """边缘高光（BGRA，A 通道为 0）：左上方来光，朝光一侧较亮、背光一侧有较弱的反光，再加一圈很细的亮边。"""
+    """边缘高光（BGRA，A 通道为 0）：左上方来光，朝光一侧较亮、背光一侧有较弱的反光，再加一圈很细的亮边。
+    细亮边同样跟随来光方向：朝光的左上边约为基准强度的 1.2 倍，背光的右下边约 0.8 倍，与光线平行的边约 0.45 倍。
+    高光向块外延伸 EDGE_PAD 像素并保持边缘处的值，轮廓由 Qt 抗锯齿决定，不再按像素中心硬切。"""
     norm = np.maximum(np.hypot(fld["nx"], fld["ny"]), 1e-3)
     facing = (fld["nx"] * LIGHT[0] + fld["ny"] * LIGHT[1]) / norm
     dpos = np.maximum(fld["dmin"], 0.0)
     rim = np.exp(-dpos / max(1.5, side * st["rim"]))
     spec = (np.clip(facing, 0, 1) ** 1.6 + 0.45 * np.clip(-facing, 0, 1) ** 1.6) * rim * st["spec"]
     line = np.clip(1.0 - dpos / 1.3, 0, 1) * st["line"]
-    alpha = np.clip(spec + line, 0, 1) * fld["inside"] * (0.8 if dark else 1.0)
+    line *= 0.45 + 0.75 * np.clip(facing, 0, 1) ** 1.3 + 0.35 * np.clip(-facing, 0, 1) ** 1.3
+    alpha = np.clip(spec + line, 0, 1) * fld["ext"] * (0.8 if dark else 1.0)
     a8 = (alpha * 255 + 0.5).astype(np.uint8)
     return _cv2().merge([a8, a8, a8, np.zeros_like(a8)])
 

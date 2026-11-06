@@ -1,4 +1,6 @@
-"""轮盘玻璃材质：折射方向、几何缓存、合成尺寸、自适应着色、截图越界补齐与透明效果开关。"""
+"""轮盘玻璃材质：折射方向、几何缓存、合成尺寸、自适应着色、截图越界补齐与透明效果开关；
+以及边缘补齐（位移和高光向块外延伸）、按来光方向变化的细亮边、圆角扇区路径与几何场逐像素一致。"""
+import math
 import sys
 import unittest
 from pathlib import Path
@@ -6,9 +8,12 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
-from PyQt5.QtGui import QImage
+from PyQt5.QtCore import QPointF
+from PyQt5.QtGui import QColor, QImage, QPainter
 from PyQt5.QtWidgets import QApplication
 
+import action_wheel
+import ui_theme
 import wheel_glass
 from action_registry import DEFAULT_ACTION_SETTINGS, GLASS_STYLES
 
@@ -54,6 +59,85 @@ class WheelGlassTests(unittest.TestCase):
         # 经典毛玻璃不折射。
         fx, fy = wheel_glass._refraction_offsets(fld, wheel_glass.STYLES["frosted"], side)
         self.assertEqual((float(np.abs(fx).max()), float(np.abs(fy).max())), (0.0, 0.0))
+
+    def test_offsets_and_highlights_extend_past_block_edge(self):
+        side = 520
+        st = wheel_glass.STYLES["liquid"]
+        fld = wheel_glass._field(side, side, 8, 5)
+        ox, oy = wheel_glass._refraction_offsets(fld, st, side)
+        alpha = wheel_glass._highlight(fld, st, side, False)[..., 0].astype(int)
+        x = side // 2
+        # 顶部外圈扇区的外弧在 y=8：第 8 行在块内 0.5 像素，第 7 行在块外 0.5 像素，第 5 行在块外 2.5 像素。
+        self.assertEqual(fld["label"][8, x], 8)
+        self.assertEqual(fld["label"][7, x], -1)
+        # 块外 EDGE_PAD 以内沿用边缘处的位移和高光，抗锯齿的边缘像素取到的仍是这块玻璃的颜色。
+        self.assertGreater(oy[7, x], 1)
+        self.assertLess(abs(float(oy[7, x]) - float(oy[8, x])), 1.5)
+        self.assertGreater(alpha[7, x], 0)
+        self.assertGreaterEqual(alpha[7, x], alpha[8, x])
+        # 超出 EDGE_PAD 后不再位移，也没有高光。
+        self.assertEqual((ox[5, x], oy[5, x]), (0, 0))
+        self.assertEqual(alpha[5, x], 0)
+
+    def test_rim_line_follows_light_direction(self):
+        # 只看细亮边（去掉大范围高光）：边缘处朝光约 1.2 倍、背光约 0.8 倍、与光线平行约 0.45 倍。
+        lx, ly = wheel_glass.LIGHT
+        fld = dict(nx=np.array([[lx, -lx, -ly]], np.float32), ny=np.array([[ly, -ly, lx]], np.float32),
+                   dmin=np.zeros((1, 3), np.float32), ext=np.ones((1, 3), bool))
+        st = dict(wheel_glass.STYLES["liquid"], spec=0.0)
+        alpha = wheel_glass._highlight(fld, st, 520, False)[0, :, 0] / 255.0
+        for value, factor in zip(alpha, (1.2, 0.8, 0.45)):
+            self.assertAlmostEqual(float(value), st["line"] * factor, delta=.01)
+
+    def test_wheel_sectors_match_glass_field(self):
+        side = 520
+        wheel = action_wheel.ActionWheel()
+        wheel.resize(side, side)
+        image = QImage(side, side, QImage.Format_RGB32)
+        image.fill(QColor(0, 0, 0))
+        painter = QPainter(image)  # 不开抗锯齿：像素中心落在路径内才填色，与几何场按像素中心判定一致
+        for slot in range(wheel.PAGE_SIZE):
+            painter.fillPath(wheel.sector(slot), QColor(0, 0, slot + 1))
+        painter.end()
+        bits = image.constBits()
+        bits.setsize(image.byteCount())
+        pixels = np.frombuffer(bits, np.uint8).reshape(side, image.bytesPerLine() // 4, 4)
+        painted = pixels[:, :side, 0].astype(np.int16) - 1  # 蓝色通道减 1 即槽位编号，空白为 -1
+        fld = wheel_glass._field(side, side, ui_theme.S(8), ui_theme.S(5))
+        label = fld["label"].astype(np.int16)
+        label[label == wheel_glass.CENTER] = -1  # 中心圆不属于扇区路径
+        # 距边缘不足半像素的像素受曲线拟合误差影响，不参与比较。
+        self.assertEqual(int(((painted != label) & (np.abs(fld["dmin"]) > .5)).sum()), 0)
+
+        center, outer, _ = wheel.geometry_values()
+        # 顶部外圈扇区（槽位 8）跨 69°~111°：111° 一侧的外角倒圆角后，顶点沿角平分线向内约 2.6 像素才进入扇区。
+        angle = math.radians(111)
+        vertex = QPointF(center.x() + outer * math.cos(angle), center.y() - outer * math.sin(angle))
+        bisector = QPointF((math.sin(angle) - math.cos(angle)) / math.sqrt(2),
+                           (math.sin(angle) + math.cos(angle)) / math.sqrt(2))
+        self.assertFalse(wheel.sector(8).contains(vertex + bisector * 1.5))
+        self.assertTrue(wheel.sector(8).contains(vertex + bisector * 4))
+
+        # 描边环宽 1 像素，完全落在扇区内侧。
+        ring = wheel.sector_ring(8, 1)
+
+        def top(depth):
+            return QPointF(center.x(), center.y() - outer + depth)
+
+        self.assertTrue(ring.contains(top(.5)))
+        self.assertFalse(ring.contains(top(3)))
+        self.assertFalse(ring.contains(top(-.5)))
+
+        # 外圈刚开始生长、或控件很小只能用直角时，路径仍然有效，内缩轮廓（描边环内侧）不越出扇区。
+        wheel.reveal = 0.0
+        tiny = action_wheel.ActionWheel()
+        tiny.resize(48, 48)
+        for widget in (wheel, tiny):
+            for slot in (0, 8):
+                with self.subTest(size=widget.width(), slot=slot):
+                    path, inset = widget.sector(slot), widget.sector(slot, 1.5)
+                    self.assertFalse(inset.isEmpty())
+                    self.assertTrue(path.contains(inset))
 
     def test_geometry_contains_shadows_and_highlights_for_every_block(self):
         geo = wheel_glass.build_geometry(wheel_glass.geometry_key(240, 240, 8, 5, "liquid"))
