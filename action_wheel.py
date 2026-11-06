@@ -1,7 +1,7 @@
 """双圈八方向动作轮盘；绘制和命中共用几何，中心与扇区间隙不会执行动作。"""
 import math
 from PyQt5.QtCore import Qt, QPointF, QRectF, QSize, pyqtSignal, QVariantAnimation, QEasingCurve
-from PyQt5.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
+from PyQt5.QtGui import QBrush, QColor, QPainter, QPainterPath, QPainterPathStroker, QPen, QPixmap
 from PyQt5.QtWidgets import QWidget
 from actions_bar import paint_vector_icon
 from ui_theme import S, make_font, is_dark_mode
@@ -30,6 +30,14 @@ class ActionWheel(QWidget):
         self._background_size = None
         self.background_gaps = True
         self.background_opacity = 1.0
+        # 背景模式：solid 纯色 / image 个人图片 / glass 玻璃材质（由面板在弹出前截取背后画面生成）。
+        self.background_mode = "solid"
+        self.glass_style = "liquid"
+        self._glass = None
+        self._glass_brush = None
+        self._glass_shadows = ()
+        self._glass_shadow_opacity = 0.0
+        self._ring_cache = {}
         self.motion_enabled = True
         self.busy = False
         self.feedback_title = ""
@@ -94,6 +102,59 @@ class ActionWheel(QWidget):
         painter.drawPixmap(QRectF(center.x()-outer, center.y()-outer, outer*2, outer*2),
                            self._background_scaled, QRectF(self._background_scaled.rect()))
         painter.restore()
+
+    def set_glass(self, image, shadows=(), shadow_opacity=0.0):
+        """设置玻璃材质快照：image 与控件同尺寸；shadows 为 17 项 (x, y, QImage) 分块投影（16 个扇区 + 中心圆）。"""
+        valid = image is not None and not image.isNull()
+        self._glass = image if valid else None
+        self._glass_brush = QBrush(image) if valid else None
+        self._glass_shadows = tuple(shadows or ()) if valid else ()
+        self._glass_shadow_opacity = float(shadow_opacity)
+        self.update()
+
+    def clear_glass(self):
+        if self._glass_brush is not None or self._glass_shadows:
+            self._glass = self._glass_brush = None
+            self._glass_shadows = ()
+            self.update()
+
+    def _active_glass(self):
+        # 尺寸变化（例如移到另一块屏幕）后快照不再对齐，本次改用纯色。
+        if self.background_mode != "glass" or self._glass_brush is None or self._glass.size() != self.size():
+            return None
+        return self._glass_brush
+
+    def _slot_opacity(self, slot):
+        """单个扇区的绘制透明度：空槽更淡，忙碌或禁用时整体变淡。"""
+        opacity = self.ring_opacity(slot) * (1 if self.isEnabled() and not self.busy else .45)
+        return opacity * (.28 if self.page*self.PAGE_SIZE+slot >= len(self.items) else 1)
+
+    def _paint_glass_shadows(self, painter, opacity):
+        """投影全部画在玻璃之前（相邻块的投影会互相覆盖到），透明度跟随所在块，并随块的生长淡入。"""
+        for slot, tile in enumerate(self._glass_shadows):
+            if tile is None:
+                continue
+            x, y, image = tile
+            alpha = opacity if slot >= self.PAGE_SIZE else self._slot_opacity(slot) * self.ring_growth(slot)
+            if alpha > 0:
+                painter.setOpacity(alpha * self._glass_shadow_opacity)
+                painter.drawImage(x, y, image)
+
+    def _glass_ring(self, slot, path):
+        """悬停描边：沿扇区内侧 1.5 像素的环形路径，用 fillPath 填色；展开完成后按尺寸缓存。"""
+        grown = self.ring_growth(slot) >= 1
+        key = (self.width(), self.height(), slot, S(8))
+        ring = self._ring_cache.get(key) if grown else None
+        if ring is None:
+            stroker = QPainterPathStroker()
+            stroker.setWidth(3)
+            stroker.setJoinStyle(Qt.MiterJoin)
+            ring = stroker.createStroke(path).intersected(path)
+            if grown:
+                if len(self._ring_cache) >= 4 * self.PAGE_SIZE:
+                    self._ring_cache.clear()
+                self._ring_cache[key] = ring
+        return ring
 
     def _highlight_changed(self, value):
         self.highlight = float(value)
@@ -283,14 +344,21 @@ class ActionWheel(QWidget):
         factor = min(1, outer / max(1, S(242)))
         opacity = self.display_opacity() * (1 if self.isEnabled() else .45)
         painter.setOpacity(opacity)
-        textured = not self._background.isNull()
-        if textured:
+        glass = self._active_glass()
+        textured = glass is None and not self._background.isNull()
+        if glass is not None:
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            self._paint_glass_shadows(painter, opacity)
+        elif textured:
             self._paint_background(painter, center, outer)
         for slot in range(self.PAGE_SIZE):
             index = self.page*self.PAGE_SIZE+slot
             ring_opacity = self.ring_opacity(slot) * (1 if self.isEnabled() and not self.busy else .45)
             if index >= len(self.items):
                 painter.setOpacity(ring_opacity*.28)
+                if glass is not None:
+                    painter.fillPath(self.sector(slot), glass)
+                    continue
                 painter.setBrush(QColor(surface))
                 painter.setPen(QPen(QColor(border), 1))
                 painter.drawPath(self.sector(slot))
@@ -298,16 +366,26 @@ class ActionWheel(QWidget):
             painter.setOpacity(ring_opacity)
             action = self.items[index]
             active = index == self.hovered
-            fill = QColor(surface)
-            if active:
-                target = QColor("#173f64" if dark else "#e2efff")
-                fill = QColor(*(round(a+(b-a)*self.highlight) for a, b in
-                                zip(fill.getRgb()[:3], target.getRgb()[:3])))
-            if textured:
-                fill.setAlpha(210 if active else (180 if dark else 150))
-            painter.setBrush(fill)
-            painter.setPen(QPen(QColor(blue if active else border), 1.5 if active else 1))
-            painter.drawPath(self.sector(slot))
+            if glass is not None:
+                # 玻璃块不描边，边缘由材质自身的高光勾勒；悬停时叠一层淡蓝，并沿内侧描一圈蓝边。
+                path = self.sector(slot)
+                painter.fillPath(path, glass)
+                if active:
+                    tint = QColor(101, 179, 255) if dark else QColor(0, 113, 227)
+                    tint.setAlpha(round((52 if dark else 34) * self.highlight))
+                    painter.fillPath(path, tint)
+                    painter.fillPath(self._glass_ring(slot, path), QColor(blue))
+            else:
+                fill = QColor(surface)
+                if active:
+                    target = QColor("#173f64" if dark else "#e2efff")
+                    fill = QColor(*(round(a+(b-a)*self.highlight) for a, b in
+                                    zip(fill.getRgb()[:3], target.getRgb()[:3])))
+                if textured:
+                    fill.setAlpha(210 if active else (180 if dark else 150))
+                painter.setBrush(fill)
+                painter.setPen(QPen(QColor(blue if active else border), 1.5 if active else 1))
+                painter.drawPath(self.sector(slot))
             painter.save()
             # 文字与图标随扇区向外移动，尚未长出的部分不越过扇区边缘。
             painter.setClipPath(self.sector(slot))
@@ -327,12 +405,17 @@ class ActionWheel(QWidget):
                                        S(18)*factor, S(18)*factor), Qt.AlignCenter, "★")
             painter.restore()
         painter.setOpacity(opacity)
-        center_fill = QColor("#232731" if dark else "#ffffff")
-        if textured:
-            center_fill.setAlpha(205 if dark else 180)
-        painter.setBrush(center_fill)
-        painter.setPen(QPen(QColor(border), 1))
-        painter.drawEllipse(center, inner-S(5), inner-S(5))
+        if glass is not None:
+            disc = QPainterPath()
+            disc.addEllipse(center, inner-S(5), inner-S(5))
+            painter.fillPath(disc, glass)
+        else:
+            center_fill = QColor("#232731" if dark else "#ffffff")
+            if textured:
+                center_fill.setAlpha(205 if dark else 180)
+            painter.setBrush(center_fill)
+            painter.setPen(QPen(QColor(border), 1))
+            painter.drawEllipse(center, inner-S(5), inner-S(5))
         active = self.items[self.hovered] if 0 <= self.hovered < len(self.items) else None
         painter.setPen(QColor(fg))
         painter.setFont(make_font(12*factor, True))

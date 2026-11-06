@@ -1925,6 +1925,198 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(self.config.get("Actions"), before)
         self.assertFalse((Path(self.tmp.name) / "Assets").exists())
 
+    def _glass_settings(self, style="liquid"):
+        # 切到玻璃材质；拦下后台预热线程，返回记录预热调用的 mock。
+        import wheel_glass
+        self.config.set("Actions.background_mode", "glass")
+        self.config.set("Actions.glass_style", style)
+        with patch.object(wheel_glass, "prewarm") as prewarm:
+            self.hub.apply_settings()
+        return prewarm
+
+    def test_glass_background_settings_round_trip_and_rows(self):
+        from action_settings import action_settings
+        def shown(page, name):
+            field = getattr(page, name)
+            label = page._look.labelForField(field)
+            return field.isVisibleTo(page) and (label is None or label.isVisibleTo(page))
+        rows = ("glass_style", "glass_note", "background_gaps", "background_opacity")
+        page = ActionSettingsPage(self.config)
+        self.addCleanup(page.deleteLater)
+        self.assertEqual(page.value()["background_mode"], "solid")
+        self.assertEqual([shown(page, name) for name in rows], [False] * 4)
+        page.background_mode.setCurrentIndex(page.background_mode.findData("glass"))
+        self.assertEqual([shown(page, name) for name in rows], [True, True, False, False])
+        self.assertEqual(page.background_name.text(), "使用玻璃材质")
+        self.assertEqual([page.glass_style.itemText(i) for i in range(page.glass_style.count())],
+                         ["液态玻璃", "折中", "经典毛玻璃"])
+        self.assertEqual(page.glass_style.currentData(), "liquid")
+        page.glass_style.setCurrentIndex(page.glass_style.findData("frosted"))
+        values = page.persist_background(page.value())
+        self.assertEqual((values["background_mode"], values["glass_style"], values["background_image"]),
+                         ("glass", "frosted", ""))
+        self.config.set("Actions", values)
+        stored = action_settings(ConfigManager(self.tmp.name))
+        self.assertEqual((stored["background_mode"], stored["glass_style"]), ("glass", "frosted"))
+        again = ActionSettingsPage(self.config)
+        self.addCleanup(again.deleteLater)
+        self.assertEqual((again.background_mode.currentData(), again.glass_style.currentData()),
+                         ("glass", "frosted"))
+        self.assertEqual([shown(again, name) for name in rows], [True, True, False, False])
+        again.background_mode.setCurrentIndex(again.background_mode.findData("image"))
+        self.assertEqual([shown(again, name) for name in rows], [False, False, True, True])
+        # 配置被手动改坏时回到默认外观，列表等不可哈希的值也不会报错。
+        for mode, style, expected in (("chrome", "frosted", ("solid", "frosted")),
+                                      ("glass", "neon", ("glass", "liquid")),
+                                      (["glass"], 3, ("solid", "liquid"))):
+            self.config.set("Actions.background_mode", mode)
+            self.config.set("Actions.glass_style", style)
+            settings = action_settings(self.config)
+            self.assertEqual((settings["background_mode"], settings["glass_style"]), expected)
+
+    def test_glass_present_captures_behind_wheel_before_show(self):
+        import math
+        import numpy as np
+        import wheel_glass
+        prewarm = self._glass_settings("balanced")
+        self.assertTrue(prewarm.call_args_list)
+        self.assertTrue(all(call.args[0][4] == "balanced" for call in prewarm.call_args_list))
+        panel, wheel = self.hub.panel, self.hub.panel.wheel
+        built = {}
+        def geometry(key):
+            if key not in built:
+                built[key] = wheel_glass.build_geometry(key)
+            return built[key]
+        calls = []
+        def capture(x, y, width, height, margin, bounds):
+            calls.append((QPoint(x, y), width, height, margin, panel.isVisible()))
+            shot = np.zeros((height + 2 * margin, width + 2 * margin, 4), np.uint8)
+            shot[..., 2] = 220  # BGRA：偏红的背景
+            return shot
+        with patch.object(wheel_glass, "cached_geometry", side_effect=geometry), \
+                patch.object(wheel_glass, "transparency_enabled", return_value=True), \
+                patch.object(wheel_glass, "capture", side_effect=capture):
+            self.show()
+        # 截图发生在显示之前，范围正好是轮盘控件所在的屏幕矩形，四周带模糊所需的边距。
+        self.assertEqual(len(calls), 1)
+        origin, width, height, margin, visible = calls[0]
+        self.assertFalse(visible)
+        self.assertEqual(origin, panel.geometry().topLeft() + wheel.pos())
+        self.assertEqual((width, height), (wheel.width(), wheel.height()))
+        self.assertEqual(margin, wheel_glass.sampling("balanced", min(width, height))[1])
+        self.assertIsNotNone(wheel._active_glass())
+        self.assertEqual(len(panel.last_glass_timing), 3)
+        wheel.motion_enabled = False
+        wheel.animate_open()
+        image = panel.grab().toImage()
+        center, outer, inner = wheel.geometry_values()
+        def pixel(offset):
+            return image.pixelColor(wheel.mapTo(panel, (center + offset).toPoint()))
+        # 中心圆上方（避开标题文字）和 0 号扇区左侧（避开图标、名称和收藏星标）都是不透明的偏红玻璃。
+        angle = math.radians(14)
+        for offset in (QPointF(0, -(inner - ui_theme.S(5)) * .7),
+                       QPointF(-math.sin(angle) * outer * .5, -math.cos(angle) * outer * .5)):
+            color = pixel(offset)
+            self.assertGreater(color.alpha(), 200)
+            self.assertGreater(color.red(), color.blue() + 40)
+        # 内外圈之间的缝隙露出背后的桌面，只有很淡的投影。
+        self.assertLess(pixel(QPointF(0, -outer * .59)).alpha(), 150)
+
+    def test_glass_without_cached_geometry_opens_solid_and_prewarms(self):
+        import wheel_glass
+        self._glass_settings()
+        wheel = self.hub.panel.wheel
+        with patch.object(wheel_glass, "cached_geometry", return_value=None), \
+                patch.object(wheel_glass, "transparency_enabled", return_value=True), \
+                patch.object(wheel_glass, "prewarm") as prewarm, \
+                patch.object(wheel_glass, "capture") as capture:
+            self.show()
+        # 几何缓存还没生成时本次用纯色，不截图，并在后台补上当前尺寸的缓存。
+        capture.assert_not_called()
+        self.assertIsNone(wheel._active_glass())
+        prewarm.assert_called_once_with(wheel_glass.geometry_key(
+            wheel.width(), wheel.height(), ui_theme.S(8), ui_theme.S(5), "liquid"))
+
+    def test_glass_falls_back_to_solid_when_transparency_off_or_capture_fails(self):
+        import wheel_glass
+        self._glass_settings()
+        panel, wheel = self.hub.panel, self.hub.panel.wheel
+        geo = SimpleNamespace(width=1, height=1, margin=0, style="liquid", shadows=())
+        stale = QImage(64, 64, QImage.Format_RGB32)
+        stale.fill(Qt.red)
+        wheel.set_glass(stale)
+        with patch.object(wheel_glass, "cached_geometry", return_value=geo), \
+                patch.object(wheel_glass, "transparency_enabled", return_value=False), \
+                patch.object(wheel_glass, "capture") as capture:
+            self.show()
+        # 系统「透明效果」关闭：不截图，旧快照也不再使用。
+        capture.assert_not_called()
+        self.assertIsNone(wheel._glass_brush)
+        for first in (True, False):
+            panel.hide()
+            wheel.set_glass(stale)
+            with patch.object(wheel_glass, "cached_geometry", return_value=geo), \
+                    patch.object(wheel_glass, "transparency_enabled", return_value=True), \
+                    patch.object(wheel_glass, "capture", side_effect=OSError("截图失败")) as capture:
+                # 截图失败照常弹出纯色轮盘；第一次写 WARNING，之后降为 DEBUG，不刷屏。
+                with (self.assertLogs("action_panel", "WARNING") if first
+                      else self.assertNoLogs("action_panel", "WARNING")):
+                    self.show()
+            capture.assert_called_once()
+            self.assertIsNone(wheel._glass_brush)
+            self.assertTrue(panel.isVisible())
+
+    def test_glass_reposition_flushes_compositor_before_capture(self):
+        import wheel_glass
+        from action_panel import ActionPanel
+        self._glass_settings()
+        panel = self.hub.panel
+        geo = SimpleNamespace(width=1, height=1, margin=0, style="liquid", shadows=())
+        order = []
+        with patch.object(wheel_glass, "cached_geometry", return_value=geo), \
+                patch.object(wheel_glass, "transparency_enabled", return_value=True), \
+                patch.object(wheel_glass, "flush_compositor", side_effect=lambda: order.append("flush")), \
+                patch.object(wheel_glass, "capture", side_effect=lambda *args: order.append("capture")), \
+                patch.object(wheel_glass, "render", return_value=QImage()):
+            self.show()
+            self.assertEqual(order, ["capture"])
+            del order[:]
+            # 轮盘开着时换位置再按：先隐藏旧轮盘，等合成器刷新后再截图，玻璃里不会留下旧轮盘。
+            self.hub._mouse_open(self.native.window, (520, 420))
+            self.assertTrue(panel.isVisible())
+            self.assertEqual(order, ["flush", "capture"])
+            del order[:]
+            panel.hide()
+            panel._hidden_at -= ActionPanel.GLASS_SETTLE_S + 1
+            self.show()
+            self.assertEqual(order, ["capture"])
+
+    def test_apply_settings_syncs_glass_mode_and_prewarms_only_for_glass(self):
+        import wheel_glass
+        wheel = self.hub.panel.wheel
+        with patch.object(wheel_glass, "prewarm") as prewarm:
+            self.hub.apply_settings()
+        prewarm.assert_not_called()
+        image = QImage(64, 64, QImage.Format_RGB32)
+        image.fill(Qt.red)
+        wheel.set_glass(image)
+        self.assertIsNotNone(wheel._glass_brush)
+        # 切到玻璃材质：同步模式与风格、丢弃旧快照，并按各块屏幕的轮盘尺寸预热（去重、有上限）。
+        prewarm = self._glass_settings("frosted")
+        self.assertEqual((wheel.background_mode, wheel.glass_style), ("glass", "frosted"))
+        self.assertIsNone(wheel._glass_brush)
+        keys = [call.args[0] for call in prewarm.call_args_list]
+        self.assertTrue(0 < len(keys) <= wheel_glass.CACHE_LIMIT)
+        self.assertEqual(len(keys), len(set(keys)))
+        for key in keys:
+            self.assertEqual(key[0], key[1])
+            self.assertEqual(key[2:], (ui_theme.S(8), ui_theme.S(5), "frosted"))
+        self.config.set("Actions.background_mode", "solid")
+        with patch.object(wheel_glass, "prewarm") as prewarm:
+            self.hub.apply_settings()
+        prewarm.assert_not_called()
+        self.assertEqual(wheel.background_mode, "solid")
+
     def test_panel_bounds_render_and_warm_open_timings(self):
         old = ui_theme._scale_cache
         timings = []

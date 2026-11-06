@@ -10,7 +10,7 @@ import re
 from pro_features import RecorderVectorComboBox, RecorderVectorButton, VectorCardFrame, VectorLineEdit, VectorSpinBox
 from ui_theme import S, FS, is_dark_mode
 from action_context import parse_shortcut
-from action_registry import DEFAULT_ACTION_SETTINGS
+from action_registry import DEFAULT_ACTION_SETTINGS, GLASS_STYLES
 
 
 def action_settings(config):
@@ -26,6 +26,11 @@ def action_settings(config):
         settings["background_mode"] = "image" if legacy and legacy.is_file() else "solid"
         if settings["background_mode"] == "image":
             settings["background_image"] = "Assets/action-wheel-background.png"
+    # 配置被手动改坏时回到默认外观。
+    if settings["background_mode"] not in ("solid", "image", "glass"):
+        settings["background_mode"] = "solid"
+    if settings["glass_style"] not in tuple(key for key, _ in GLASS_STYLES):
+        settings["glass_style"] = DEFAULT_ACTION_SETTINGS["glass_style"]
     try:
         settings["background_opacity"] = max(0, min(100, int(settings["background_opacity"])))
     except (TypeError, ValueError, OverflowError):
@@ -59,14 +64,25 @@ class ActionSettingsPage(QWidget):
         detail.setWordWrap(True)
         root.addWidget(detail)
         appearance = VectorCardFrame(self)
-        look = QFormLayout(appearance)
+        look = self._look = QFormLayout(appearance)
         look.setContentsMargins(S(16), S(14), S(16), S(14))
         look.setVerticalSpacing(S(12))
         self.background_mode = RecorderVectorComboBox(appearance)
         self.background_mode.addItem("纯色（默认）", "solid")
         self.background_mode.addItem("个人图片", "image")
+        self.background_mode.addItem("玻璃材质", "glass")
         self.background_mode.setCurrentIndex(max(0, self.background_mode.findData(self.original["background_mode"])))
         look.addRow("轮盘背景", self.background_mode)
+        self.glass_style = RecorderVectorComboBox(appearance)
+        for key, title in GLASS_STYLES:
+            self.glass_style.addItem(title, key)
+        self.glass_style.setCurrentIndex(max(0, self.glass_style.findData(self.original["glass_style"])))
+        self.glass_style.setToolTip("液态玻璃：边缘折射明显，带很淡的彩边\n折中：折射较轻，模糊更多\n经典毛玻璃：只模糊、不折射")
+        look.addRow("玻璃风格", self.glass_style)
+        self.glass_note = QLabel("弹出时截取背后的画面生成，打开期间不随背景变化；系统「透明效果」关闭时自动改用纯色。", appearance)
+        self.glass_note.setWordWrap(True)
+        self.glass_note.setObjectName("pageHeaderDesc")
+        look.addRow(self.glass_note)
         image_row = QHBoxLayout()
         self.background_preview = QLabel(appearance)
         self.background_preview.setFixedSize(S(62), S(62))
@@ -166,17 +182,31 @@ class ActionSettingsPage(QWidget):
         self.background_mode.setCurrentIndex(self.background_mode.findData("image"))
         self._update_background_preview()
 
+    def _set_row_visible(self, field, visible):
+        # Qt5 的 QFormLayout 没有 setRowVisible：标签和输入控件分别设置。
+        label = self._look.labelForField(field)
+        if label is not None:
+            label.setVisible(visible)
+        field.setVisible(visible)
+
     def _update_background_preview(self):
-        enabled = self.background_mode.currentData() == "image"
+        mode = self.background_mode.currentData()
+        enabled = mode == "image"
         self.background_gaps.setEnabled(enabled)
         self.background_opacity.setEnabled(enabled)
+        # 只显示当前背景模式用得到的行：图片的间隔与不透明度、玻璃的风格与说明。
+        self._set_row_visible(self.background_gaps, enabled)
+        self._set_row_visible(self.background_opacity, enabled)
+        self._set_row_visible(self.glass_style, mode == "glass")
+        self.glass_note.setVisible(mode == "glass")
         pixmap = QPixmap(str(self._image_path)) if self._image_path else QPixmap()
         if pixmap.isNull():
             self.background_preview.clear()
         else:
             self.background_preview.setPixmap(pixmap.scaled(S(62), S(62), Qt.KeepAspectRatio, Qt.SmoothTransformation))
         self.background_preview.setVisible(enabled)
-        self.background_name.setText(("已选择图片" if self._image_path else "尚未选择图片") if enabled else "使用主题纯色")
+        self.background_name.setText(("已选择图片" if self._image_path else "尚未选择图片") if enabled
+                                     else "使用玻璃材质" if mode == "glass" else "使用主题纯色")
         self.background_name.setToolTip(str(self._image_path) if self._image_path else "")
 
     def persist_background(self, values):
@@ -230,6 +260,7 @@ class ActionSettingsPage(QWidget):
         return dict(self.original, background_mode=self.background_mode.currentData(),
                     background_image=str(self._image_path) if self._image_path else "",
                     background_opacity=self.background_opacity.value(),
-                    background_gaps=self.background_gaps.isChecked(), hotkey=hotkey, mouse_button=self.mouse.currentData(),
+                    background_gaps=self.background_gaps.isChecked(), glass_style=self.glass_style.currentData(),
+                    hotkey=hotkey, mouse_button=self.mouse.currentData(),
                     right_drag=self.drag.isChecked(), drag_distance=self.distance.value(),
                     release_to_run=self.release.isChecked(), drag_exclude=list(dict.fromkeys(exclude)))

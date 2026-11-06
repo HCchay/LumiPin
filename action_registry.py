@@ -9,7 +9,10 @@ DEFAULT_ACTION_SETTINGS = {
     "drag_exclude": ["unity.exe", "photoshop.exe", "blender.exe"],
     "order": [], "favorites": [],
     "background_mode": None, "background_image": "", "background_gaps": True, "background_opacity": 60,
+    "glass_style": "liquid",
 }
+# 轮盘「玻璃材质」的三档风格；键名与 wheel_glass.STYLES 一致。
+GLASS_STYLES = (("liquid", "液态玻璃"), ("balanced", "折中"), ("frosted", "经典毛玻璃"))
 
 
 @dataclass(frozen=True)

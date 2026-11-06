@@ -189,6 +189,13 @@ class ActionHub(QObject):
         if self.panel.wheel.background_opacity != opacity:
             self.panel.wheel.background_opacity = opacity
             self.panel.wheel.update()
+        # 玻璃材质：模式或风格变化时丢弃旧快照（下次弹出重新截图），并在后台预先生成几何缓存。
+        glass = (self.settings["background_mode"], self.settings["glass_style"])
+        if (self.panel.wheel.background_mode, self.panel.wheel.glass_style) != glass:
+            self.panel.wheel.background_mode, self.panel.wheel.glass_style = glass
+            self.panel.wheel.clear_glass()
+            self.panel.wheel.update()
+        self.panel.prewarm_glass()
         self.panel.refresh_hud_theme()
         search = getattr(self.controller, "search", None)
         if search:

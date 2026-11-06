@@ -1,10 +1,15 @@
 """快捷动作只使用透明轮盘；收藏、顺序和重试通过轮盘操作。"""
+import logging
+import time
 from PyQt5.QtCore import Qt, QEvent, QPoint, QPointF, QTimer, pyqtSignal
 from PyQt5.QtGui import QCursor, QGuiApplication
 from PyQt5.QtWidgets import QDialog, QVBoxLayout, QLabel, QPushButton, QPlainTextEdit, QMenu
 from ui_theme import S, is_dark_mode
 from action_wheel import ActionWheel
 from action_registry import selection_allows, order_group
+import wheel_glass
+
+log = logging.getLogger(__name__)
 
 
 class ActionPanel(QDialog):
@@ -16,6 +21,10 @@ class ActionPanel(QDialog):
     settingsRequested = pyqtSignal()
     cancelled = pyqtSignal()
     retryRequested = pyqtSignal()
+    # 轮盘刚隐藏（换位置重定位）后的这段时间内，玻璃截图前先等合成器把旧轮盘从屏幕上撤下。
+    GLASS_SETTLE_S = .15
+    # 前几次弹出把玻璃材质的耗时写进日志（info），之后降为 debug，方便实测又不刷屏。
+    GLASS_INFO_LOGS = 5
 
     def __init__(self, registry, parent=None, background_path=None):
         super().__init__(parent)
@@ -30,6 +39,12 @@ class ActionPanel(QDialog):
         self._awaiting_first_paint = False
         self._retry_available = False
         self._theme_key = None
+        self._hidden_at = float("-inf")
+        self._glass_warned = False
+        self._glass_logs = 0
+        # 最近一次玻璃材质的耗时（毫秒）：(等待合成, 截图, 合成) 与总计；改用纯色时保留上次的值。
+        self.last_glass_timing = None
+        self.last_glass_ms = 0.0
         self.setWindowTitle("LumiPin · 快捷轮盘")
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -110,16 +125,75 @@ class ActionPanel(QDialog):
         delta = QPointF(local)-center
         return delta.x()**2+delta.y()**2 <= (outer+4)**2
 
-    def _fit_popup(self, pos):
-        screen = QGuiApplication.screenAt(pos) or QGuiApplication.primaryScreen()
+    @staticmethod
+    def _popup_screen(pos):
+        return QGuiApplication.screenAt(pos) or QGuiApplication.primaryScreen()
+
+    @staticmethod
+    def _popup_side(screen):
         safe = screen.availableGeometry().adjusted(8, 8, -8, -8)
-        side = round(520 * min(S(100)/100, safe.width()/520, safe.height()/520))
+        return round(520 * min(S(100)/100, safe.width()/520, safe.height()/520))
+
+    def _fit_popup(self, pos):
+        screen = self._popup_screen(pos)
+        safe = screen.availableGeometry().adjusted(8, 8, -8, -8)
+        side = self._popup_side(screen)
         self.refresh_hud_theme()
         self.resize(side, side)
         self.layout().activate()
         center = self.wheel.mapTo(self, self.wheel.geometry_values()[0].toPoint())
         self.move(max(safe.left(), min(pos.x()-center.x(), safe.right()-side+1)),
                   max(safe.top(), min(pos.y()-center.y(), safe.bottom()-side+1)))
+
+    def prewarm_glass(self):
+        """玻璃材质：按各块屏幕上的轮盘尺寸在后台预先生成几何缓存，弹出时只做截图和合成。"""
+        wheel = self.wheel
+        if wheel.background_mode != "glass":
+            return
+        sides = list(dict.fromkeys(self._popup_side(screen) for screen in QGuiApplication.screens()))
+        for side in sides[:wheel_glass.CACHE_LIMIT]:
+            wheel_glass.prewarm(wheel_glass.geometry_key(side, side, S(8), S(5), wheel.glass_style))
+
+    def _prepare_glass(self, pos, recent):
+        """显示前截取轮盘背后的画面合成玻璃；条件不满足或任一步失败都改用纯色，不影响弹出。"""
+        wheel = self.wheel
+        wheel.clear_glass()
+        if wheel.background_mode != "glass" or self.devicePixelRatioF() != 1:
+            return
+        if not wheel_glass.transparency_enabled():
+            return
+        key = wheel_glass.geometry_key(wheel.width(), wheel.height(), S(8), S(5), wheel.glass_style)
+        geo = wheel_glass.cached_geometry(key)
+        if geo is None:
+            # 几何缓存还没生成（刚切换风格或换到不同尺寸的屏幕）：本次用纯色，后台生成后下次即可使用。
+            wheel_glass.prewarm(key)
+            return
+        dark = is_dark_mode()
+        try:
+            start = time.perf_counter()
+            if recent:
+                wheel_glass.flush_compositor()
+            flushed = time.perf_counter()
+            origin = self.geometry().topLeft() + wheel.pos()
+            bounds = self._popup_screen(pos).geometry()
+            shot = wheel_glass.capture(origin.x(), origin.y(), geo.width, geo.height, geo.margin,
+                                       (bounds.x(), bounds.y(), bounds.width(), bounds.height()))
+            captured = time.perf_counter()
+            image = wheel_glass.render(shot, geo, dark)
+            done = time.perf_counter()
+        except Exception:  # noqa: BLE001  截图或合成失败只影响外观，本次改用纯色
+            level = logging.DEBUG if self._glass_warned else logging.WARNING
+            self._glass_warned = True
+            log.log(level, "轮盘玻璃材质生成失败，本次改用纯色", exc_info=True)
+            return
+        wheel.set_glass(image, geo.shadows, wheel_glass.SHADOW_STRENGTH[dark])
+        self.last_glass_timing = tuple(round((b-a)*1000, 2) for a, b in
+                                       ((start, flushed), (flushed, captured), (captured, done)))
+        self.last_glass_ms = round((done-start)*1000, 2)
+        level = logging.INFO if self._glass_logs < self.GLASS_INFO_LOGS else logging.DEBUG
+        self._glass_logs += 1
+        log.log(level, "轮盘玻璃材质：等待合成 %.1f ms，截图 %.1f ms，合成 %.1f ms（%d×%d，%s）",
+                *self.last_glass_timing, geo.width, geo.height, geo.style)
 
     def release_at(self, global_point):
         if self.busy or not self.isVisible() or self._menu_open:
@@ -157,6 +231,8 @@ class ActionPanel(QDialog):
             QTimer.singleShot(0, lambda: self._finish_present(generation))
 
     def present(self, profile, order, favorites, point=None, mouse=False):
+        # 仍在显示或刚隐藏（换位置重定位）时，玻璃截图前要先等合成器把旧轮盘撤下。
+        recent = self.isVisible() or time.monotonic()-self._hidden_at < self.GLASS_SETTLE_S
         self._presenting = True
         self._present_generation += 1
         self._awaiting_first_paint = True
@@ -169,6 +245,7 @@ class ActionPanel(QDialog):
         self.refresh()
         self._opening_point = QPoint(pos)
         self._fit_popup(pos)
+        self._prepare_glass(pos, recent)
         self.show()
         self.raise_()
         self.activateWindow()
@@ -183,6 +260,7 @@ class ActionPanel(QDialog):
         self._presenting = False
 
     def hideEvent(self, event):
+        self._hidden_at = time.monotonic()
         # 快速开合时，上一轮排队中的首帧回调不得重新显示或启动动画。
         self._present_generation += 1
         self._awaiting_first_paint = False
