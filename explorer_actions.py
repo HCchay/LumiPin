@@ -7,6 +7,18 @@ import subprocess
 import uuid
 from task_control import check_cancelled
 
+# 资源管理器轮盘只在选中这些格式时显示「用 Photoshop 打开」；实际能否打开仍由 Photoshop 决定。
+PHOTOSHOP_EXTENSIONS = frozenset((
+    # 位图
+    '.psd', '.psb', '.psdt', '.png', '.jpg', '.jpeg', '.jpe', '.jfif', '.gif', '.bmp', '.dib', '.tif', '.tiff',
+    '.tga', '.webp', '.exr', '.hdr', '.dds', '.ico', '.heic', '.heif', '.avif', '.jp2', '.j2k', '.jpf', '.jpx',
+    '.pbm', '.pgm', '.ppm', '.pnm', '.pcx', '.pxr', '.sct', '.iff', '.dcm',
+    # 矢量与文档
+    '.ai', '.eps', '.pdf', '.svg',
+    # 相机 RAW
+    '.dng', '.cr2', '.cr3', '.crw', '.nef', '.nrw', '.arw', '.orf', '.rw2', '.raf', '.pef', '.srw', '.raw',
+))
+
 
 def photoshop_executable():
     import winreg

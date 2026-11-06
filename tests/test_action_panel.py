@@ -20,10 +20,11 @@ from PyQt5.QtTest import QTest
 from config_manager import ConfigManager
 from action_context import WindowContext, ActionContext, SelectionCapture, WindowsInput, INPUT, parse_shortcut
 from action_registry import ActionRegistry, DEFAULT_ACTION_SETTINGS, EXECUTABLES
+from action_registry import PENDING_SELECTION, SelectionTraits, selection_allows
 from action_mouse import MouseGesture, PanelMouseHook
-from action_hub import ActionHub
+from action_hub import ActionHub, classify_selection
 from action_settings import ActionSettingsPage
-from task_control import check_cancelled
+from task_control import check_cancelled, TaskCancelled
 import ui_theme
 
 APP = QApplication.instance() or QApplication([])
@@ -288,6 +289,47 @@ class ContextTests(unittest.TestCase):
                 patch('win32com.client.Dispatch', return_value=SimpleNamespace(Windows=lambda: [view, view])):
             self.assertIsNone(native.selected_files(window, threading.Event()))
 
+    def test_explorer_reader_picks_visible_tab_and_skips_stale_views(self):
+        import pythoncom
+        native = WindowsInput()
+        window = WindowContext(101, 12345, 'explorer.exe', '文件夹')
+        def tab(paths, tab_hwnd, hook=None):
+            def item(index):
+                if hook:
+                    hook()
+                return SimpleNamespace(Path=paths[index], IsFileSystem=True)
+            items = SimpleNamespace(Count=len(paths), Item=item)
+            oleobj = Mock()
+            oleobj.QueryInterface.return_value.QueryService.return_value.GetWindow.return_value = tab_hwnd
+            return SimpleNamespace(HWND=101, _oleobj_=oleobj, Document=SimpleNamespace(SelectedItems=lambda: items))
+        class Stale:
+            @property
+            def HWND(self):
+                raise pythoncom.com_error(-2147023174, 'stale', None, None)
+        first, second = tab((r'C:\素材\第一个标签.png',), 444), tab((r'C:\素材\角色.spine',), 555)
+        def read(views, active=0):
+            with patch.object(native, 'valid', return_value=True), \
+                    patch('win32com.client.Dispatch', return_value=SimpleNamespace(Windows=lambda: views)), \
+                    patch.object(native, '_active_explorer_tab', return_value=active):
+                return native.selected_files(window, threading.Event())
+        # Win11 多标签共用一个顶层窗口：只读取当前可见标签的选区；认不准时返回 None，交给复制兜底。
+        self.assertEqual(read([Stale(), first, second], 555), (r'C:\素材\角色.spine',))
+        self.assertIsNone(read([first, second], 0))
+        self.assertIsNone(read([first, second], 999))
+        # 已关闭窗口的残留条目读取 HWND 会报错，跳过后不影响单标签读取。
+        self.assertEqual(read([Stale(), first]), (r'C:\素材\第一个标签.png',))
+        self.assertEqual(native._active_explorer_tab(0), 0)
+        self.assertIsInstance(native._active_explorer_tab(ctypes.windll.user32.GetDesktopWindow()), int)
+        # 读取中途取消：抛出 TaskCancelled，COM 只反初始化一次。
+        cancel = threading.Event()
+        pending = tab((r'C:\素材\a.png', r'C:\素材\b.png'), 444, hook=cancel.set)
+        with patch.object(native, 'valid', return_value=True), \
+                patch('win32com.client.Dispatch', return_value=SimpleNamespace(Windows=lambda: [pending])), \
+                patch('pythoncom.CoUninitialize', wraps=pythoncom.CoUninitialize) as release:
+            with self.assertRaises(TaskCancelled):
+                native.selected_files(window, cancel)
+            release.assert_called_once()
+
     def test_file_copy_fallback_waits_for_urls_and_does_not_decode_image(self):
         self.native.selected_files = Mock(return_value=None)
         self.native.copy_changes = False
@@ -425,6 +467,86 @@ class ContextTests(unittest.TestCase):
         self.native.mods = False
         self.capture._poll()
         self.assertEqual(self.native.sent, [(101, "Ctrl+C")])
+
+
+class SelectionTypeTests(unittest.TestCase):
+    """资源管理器选区类型：只看扩展名和是否为文件，决定轮盘显示哪些资源管理器入口。"""
+    SUFFIXES = frozenset({'.png', '.gif', '.jpg'})
+    COMMON = ['explorer.paths', 'explorer.names', 'explorer.rename']
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def make(self, name, data=b'\x00'):
+        path = self.root/name
+        path.write_bytes(data)
+        return str(path)
+
+    def test_classify_selection_by_suffix_and_file_state(self):
+        png, upper, psd, gif = self.make('角色.png'), self.make('背景.PNG'), self.make('界面.psd'), self.make('动图.gif')
+        txt, mp4 = self.make('说明.txt'), self.make('片段.mp4')
+        spine, skel = self.make('角色.spine'), self.make('角色.skel.bytes')
+        skeleton = self.make('骨架.json', b'{"skeleton": {"spine": "3.8.99"}, "bones": []}')
+        plain = self.make('配置.json', b'{"name": 1}')
+        folder, spine_dir = self.root/'目录', self.root/'工程.spine'
+        folder.mkdir()
+        spine_dir.mkdir()
+        traits = SelectionTraits
+        cases = (
+            ((), traits()),
+            ((str(folder),), traits(count=1)),
+            ((png,), traits(count=1, single_image=True, photoshop=True)),
+            ((png, upper), traits(count=2, photoshop=True)),
+            ((psd,), traits(count=1, photoshop=True)),
+            ((png, str(folder)), traits(count=2)),  # 含文件夹时 Photoshop 打不开，不显示。
+            ((txt,), traits(count=1)),
+            ((gif,), traits(count=1, single_image=True, photoshop=True)),  # GIF 不算视频。
+            ((mp4,), traits(count=1, video=True)),
+            ((str(self.root/'已删除.mp4'),), traits(count=1)),
+            ((spine,), traits(count=1, spine=True)),
+            ((str(spine_dir),), traits(count=1)),
+            ((skel,), traits(count=1, spine_data=True)),
+            ((skeleton,), traits(count=1, spine_data=True)),
+            ((plain,), traits(count=1)),
+            ((mp4, spine, skel, png), traits(count=4, photoshop=True, video=True, spine=True, spine_data=True)),
+        )
+        for paths, expected in cases:
+            with self.subTest(paths=[Path(p).name for p in paths]):
+                self.assertEqual(classify_selection(paths, self.SUFFIXES, threading.Event()), expected)
+        cancel = threading.Event()
+        cancel.set()
+        for paths in ((png,), (txt,)):
+            with self.subTest(cancelled=paths), self.assertRaises(TaskCancelled):
+                classify_selection(paths, self.SUFFIXES, cancel)
+
+    def test_selection_rules_only_filter_explorer_entries(self):
+        registry = ActionRegistry()
+        others = [a for a in registry.actions.values() if a.profile != 'explorer']
+        explorer = [a for a in registry.applicable('explorer') if a.profile == 'explorer']
+        # 通用、Photoshop、Unity 动作不受选区影响。
+        for selection in (None, PENDING_SELECTION, SelectionTraits()):
+            self.assertTrue(all(selection_allows(a, selection) for a in others))
+        def shown(selection):
+            return [a.id for a in explorer if selection_allows(a, selection)]
+        self.assertEqual(shown(None), [a.id for a in explorer])
+        self.assertEqual(shown(PENDING_SELECTION), self.COMMON)
+        self.assertEqual(shown(SelectionTraits()), [])
+        self.assertEqual(shown(SelectionTraits(count=1, single_image=True, photoshop=True)),
+                         self.COMMON + ['explorer.pin', 'explorer.photoshop'])
+        self.assertEqual(shown(SelectionTraits(count=1, spine_data=True)), self.COMMON + ['explorer.spine_bake'])
+
+    def test_type_entries_sort_after_common_file_entries(self):
+        registry = ActionRegistry()
+        types = ['explorer.pin', 'explorer.photoshop', 'explorer.video_gif', 'explorer.spine_export',
+                 'explorer.spine_bake']
+        self.assertEqual([a.id for a in registry.applicable('explorer')][-8:], self.COMMON + types)
+        # 收藏只在各自分组内靠前：类型入口始终排在复制路径、文件名和批量重命名之后。
+        favorites = ['explorer.photoshop', 'explorer.rename']
+        ids = [a.id for a in registry.applicable('explorer', favorites=favorites)][-8:]
+        self.assertEqual(ids, ['explorer.rename', 'explorer.paths', 'explorer.names', 'explorer.photoshop',
+                               'explorer.pin', 'explorer.video_gif', 'explorer.spine_export', 'explorer.spine_bake'])
 
 
 class PhotoshopActionTests(unittest.TestCase):
@@ -1267,9 +1389,10 @@ class PanelTests(unittest.TestCase):
         folder.mkdir()
         ids = {'explorer.spine_export', 'explorer.spine_bake'}
         QApplication.clipboard().setText('保留剪贴板')
+        # 读不到选区（None）时按未知处理，入口全部显示。
         for paths, visible in (((), False), ((str(image),), False), ((str(folder),), False),
                                ((str(root/'missing.spine'),), False), ((str(project),), True),
-                               ((str(image), str(project)), True), ((), False), (None, False)):
+                               ((str(image), str(project)), True), ((), False), (None, True)):
             with self.subTest(paths=paths):
                 self.native.selected_files = Mock(return_value=paths)
                 self.show()
@@ -1279,6 +1402,10 @@ class PanelTests(unittest.TestCase):
                 self.hub.panel.refresh()  # 收藏或排序刷新不能绕过筛选。
                 self.assertEqual(ids & {a.id for a in self.hub.panel.wheel.items}, ids if visible else set())
         self.assertEqual(QApplication.clipboard().text(), '保留剪贴板')
+        # 只选图片时执行烘焙会被拦下。
+        self.native.selected_files = Mock(return_value=(str(image),))
+        self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
         with patch.object(self.hub.selection, 'start') as capture:
             self.hub.run('explorer.spine_bake')
             capture.assert_not_called()
@@ -1307,8 +1434,8 @@ class PanelTests(unittest.TestCase):
         self.native.selected_files = Mock(return_value=(str(skel),))
         self.show()
         wait_until(lambda: not self.hub._visibility_task.busy)
-        self.assertTrue(self.hub.panel.spine_data_selected)
-        self.assertFalse(self.hub.panel.spine_selected)
+        self.assertTrue(self.hub.panel.selection.spine_data)
+        self.assertFalse(self.hub.panel.selection.spine)
         # 只选中 skel 时，执行单页导出会被拦下；烘焙 / 精简正常进入取选区流程。
         with patch.object(self.hub.selection, 'start') as capture:
             self.hub.run('explorer.spine_export')
@@ -1332,22 +1459,27 @@ class PanelTests(unittest.TestCase):
         wait_until(started.is_set)
         self.assertTrue(self.hub.panel.isVisible())
         self.assertFalse(self.hub.panel.busy)
-        self.assertFalse(self.hub.panel.spine_selected)
+        self.assertEqual(self.hub.panel.selection, PENDING_SELECTION)
         self.native.selected_files = Mock(return_value=())
         self.show()
         wait_until(lambda: not self.hub._visibility_task.busy)
         gate.set()
         wait_until(finished.is_set)
         QTest.qWait(30)
-        self.assertFalse(self.hub.panel.spine_selected)
+        self.assertEqual(self.hub.panel.selection.count, 0)
         self.assertNotIn('explorer.spine_export', [a.id for a in self.hub.panel.wheel.items])
 
-    def test_spine_visibility_read_failure_stays_hidden(self):
+    def test_selection_read_failure_shows_all_entries(self):
         self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
         self.native.selected_files = Mock(side_effect=RuntimeError('Explorer unavailable'))
         self.show()
         wait_until(lambda: not self.hub._visibility_task.busy)
-        self.assertFalse(self.hub.panel.spine_selected)
+        # 读取失败按未知处理：入口全部显示，不因为读不到选区而消失。
+        self.assertIsNone(self.hub.panel.selection)
+        ids = {a.id for a in self.hub.panel.wheel.items}
+        for action_id in ('explorer.pin', 'explorer.photoshop', 'explorer.video_gif',
+                          'explorer.spine_export', 'explorer.spine_bake'):
+            self.assertIn(action_id, ids)
         self.assertFalse(self.hub.panel.busy)
         self.assertFalse(self.hub.panel._retry_available)
 
@@ -1360,7 +1492,8 @@ class PanelTests(unittest.TestCase):
         folder.mkdir()
         gif = 'explorer.video_gif'
         # 只有存在的视频文件才显示「视频转 GIF」；同名目录、已删除的文件和其他类型都不显示，后缀不区分大小写。
-        for paths, visible in (((), False), (None, False), ((str(image),), False), ((str(folder),), False),
+        # 读不到选区（None）时按未知处理，入口全部显示。
+        for paths, visible in (((), False), (None, True), ((str(image),), False), ((str(folder),), False),
                                ((str(root/'missing.mp4'),), False), ((str(video),), True),
                                ((str(upper),), True), ((str(image), str(video)), True)):
             with self.subTest(paths=paths):
@@ -1387,6 +1520,133 @@ class PanelTests(unittest.TestCase):
         self.assertNotIn(gif, ids)
         self.assertIn('explorer.spine_bake', ids)
         self.assertEqual(self.hub.panel.wheel.pages, 1, ids)
+
+    def test_explorer_entries_follow_selection_types(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        root = Path(self.tmp.name)
+        files = [root/name for name in ('角色.png', '背景.png', '界面.psd', '片段.mp4', '角色.spine', '角色.skel',
+                                         '说明.txt', '动图.gif')]
+        for path in files:
+            path.write_bytes(b'\x00')
+        png, png2, psd, mp4, spine, skel, txt, gif = files
+        folder = root/'目录'
+        folder.mkdir()
+        common = ['explorer.paths', 'explorer.names', 'explorer.rename']
+        everything = common + ['explorer.pin', 'explorer.photoshop', 'explorer.video_gif',
+                               'explorer.spine_export', 'explorer.spine_bake']
+        cases = (((), [], 1), ((folder,), common, 1),
+                 ((png,), common + ['explorer.pin', 'explorer.photoshop'], 1),
+                 ((png, png2), common + ['explorer.photoshop'], 1), ((psd,), common + ['explorer.photoshop'], 1),
+                 ((mp4,), common + ['explorer.video_gif'], 1),
+                 ((spine,), common + ['explorer.spine_export', 'explorer.spine_bake'], 1),
+                 ((skel,), common + ['explorer.spine_bake'], 1), ((txt,), common, 1),
+                 ((gif,), common + ['explorer.pin', 'explorer.photoshop'], 1), (None, everything, 2))
+        for paths, expected, pages in cases:
+            with self.subTest(paths=paths):
+                self.native.selected_files = Mock(return_value=None if paths is None else tuple(map(str, paths)))
+                self.show()
+                wait_until(lambda: not self.hub._visibility_task.busy)
+                ids = [a.id for a in self.hub.panel.wheel.items]
+                # 前 9 个通用动作位置不变；资源管理器入口按选区类型排在后面。
+                self.assertEqual(ids[9:], expected)
+                self.assertEqual(self.hub.panel.wheel.pages, pages)
+                self.hub.panel.refresh()  # 收藏或排序刷新得到同样的顺序。
+                self.assertEqual([a.id for a in self.hub.panel.wheel.items], ids)
+        # 选中 txt 时贴图和 Photoshop 入口不显示，直接执行也会被拦下；复制路径正常进入取选区流程。
+        self.native.selected_files = Mock(return_value=(str(txt),))
+        self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        with patch.object(self.hub.selection, 'start') as capture:
+            self.hub.run('explorer.pin')
+            self.hub.run('explorer.photoshop')
+            capture.assert_not_called()
+            self.hub.run('explorer.paths')
+            capture.assert_called_once()
+
+    def test_selection_types_append_without_moving_shown_entries(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        image = Path(self.tmp.name)/'角色.png'
+        image.write_bytes(b'\x00')
+        self.config.set('Actions', dict(self.hub.settings, favorites=['explorer.photoshop']))
+        self.hub.apply_settings()
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.native.selected_files = lambda window, cancel: (gate.wait(3), (str(image),))[1]
+        self.show()
+        panel, wheel = self.hub.panel, self.hub.panel.wheel
+        # 读取选区期间只显示通用文件入口，类型入口还不能执行。
+        self.assertEqual(panel.selection, PENDING_SELECTION)
+        before = [a.id for a in wheel.items]
+        self.assertEqual(before[9:], ['explorer.paths', 'explorer.names', 'explorer.rename'])
+        self.assertEqual(len(before), 12)
+        with patch.object(self.hub.selection, 'start') as capture:
+            self.hub.run('explorer.photoshop')
+            capture.assert_not_called()
+        wheel.select_index(10)
+        gate.set()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        ids = [a.id for a in wheel.items]
+        # 结果到达后，已显示的入口和悬停位置都不变，类型入口只追加在末尾（收藏的 Photoshop 在前）。
+        self.assertEqual(ids[:12], before)
+        self.assertEqual(ids[12:], ['explorer.photoshop', 'explorer.pin'])
+        self.assertEqual(wheel.hovered, 10)
+        panel.refresh()
+        self.assertEqual([a.id for a in wheel.items], ids)
+
+    def test_empty_selection_keeps_general_entries_and_hover(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.native.selected_files = lambda window, cancel: (gate.wait(3), ())[1]
+        self.show()
+        wheel = self.hub.panel.wheel
+        before = [a.id for a in wheel.items]
+        wheel.select_index(3)
+        gate.set()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        # 确认没有选中项：复制和改名入口收起，前 9 个通用动作和悬停位置不变。
+        self.assertEqual([a.id for a in wheel.items], before[:9])
+        self.assertEqual(wheel.hovered, 3)
+
+    def test_selection_timeout_shows_all_entries_and_ignores_late_result(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        gate, finished = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+        def slow(window, cancel):
+            gate.wait(3)
+            finished.set()
+            return ()
+        self.native.selected_files = slow
+        self.hub._visibility_timer.setInterval(300)
+        self.show()
+        before = [a.id for a in self.hub.panel.wheel.items]
+        self.assertEqual(len(before), 12)
+        wait_until(lambda: self.hub.panel.selection is None)
+        # 读取超时按未知处理：已显示的入口不动，其余入口追加在后面，共 2 页。
+        ids = [a.id for a in self.hub.panel.wheel.items]
+        self.assertEqual(ids[:12], before)
+        self.assertEqual(len(ids), 17)
+        self.assertEqual(self.hub.panel.wheel.pages, 2)
+        gate.set()
+        wait_until(finished.is_set)
+        QTest.qWait(30)
+        self.assertIsNone(self.hub.panel.selection)
+        self.assertEqual([a.id for a in self.hub.panel.wheel.items], ids)
+
+    def test_type_entries_reorder_only_within_their_group(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        self.show()  # 测试替身没有选区读取器，入口全部显示。
+        panel = self.hub.panel
+        ids = [a.id for a in panel.wheel.items]
+        self.assertEqual(len(ids), 17)
+        rename, pin = ids.index('explorer.rename'), ids.index('explorer.pin')
+        self.assertEqual(pin, rename + 1)
+        previous = list(self.hub.settings['order'])
+        panel.move_action(rename, pin)  # 通用文件入口不能跨入类型入口组。
+        self.assertEqual(self.hub.settings['order'], previous)
+        panel.move_action(pin, pin + 1)
+        self.assertEqual(panel.wheel.items[pin].id, 'explorer.photoshop')
+        self.assertEqual(panel.wheel.items[pin + 1].id, 'explorer.pin')
 
     def test_conversion_entries_use_current_explorer_snapshot_with_pagination(self):
         self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')

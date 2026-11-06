@@ -4,6 +4,7 @@ from PyQt5.QtGui import QCursor, QGuiApplication
 from PyQt5.QtWidgets import QDialog, QVBoxLayout, QLabel, QPushButton, QPlainTextEdit, QMenu
 from ui_theme import S, is_dark_mode
 from action_wheel import ActionWheel
+from action_registry import selection_allows, order_group
 
 
 class ActionPanel(QDialog):
@@ -20,9 +21,8 @@ class ActionPanel(QDialog):
         super().__init__(parent)
         self.registry = registry
         self.profile, self.order, self.favorites = "general", [], []
-        self.spine_selected = False
-        self.spine_data_selected = False
-        self.video_selected = False
+        # 资源管理器选区的类型摘要（action_registry.SelectionTraits）；None 表示未知，入口全部显示。
+        self.selection = None
         self.busy = False
         self._menu_open = False
         self._presenting = False
@@ -61,9 +61,9 @@ class ActionPanel(QDialog):
         items = self.wheel.items
         if self.busy or not (0 <= source < len(items) and 0 <= target < len(items)):
             return
-        # 收藏优先、通用动作在前；只调整同一分组内的顺序。
+        # 收藏优先、通用动作在前；资源管理器的类型入口单独成组。只调整同一分组内的顺序。
         a, b = items[source], items[target]
-        if (a.profile, a.id in self.favorites) != (b.profile, b.id in self.favorites):
+        if order_group(a, self.favorites) != order_group(b, self.favorites):
             return
         ids = [a.id for a in items]
         ids.insert(target, ids.pop(source))
@@ -84,7 +84,8 @@ class ActionPanel(QDialog):
             for step, label in ((-1, "向前移动"), (1, "向后移动")):
                 target = index + step
                 neighbor = self.wheel.items[target] if 0 <= target < len(self.wheel.items) else None
-                enabled = neighbor is not None and (neighbor.profile, neighbor.id in self.favorites) == (action.profile, action.id in self.favorites)
+                enabled = (neighbor is not None
+                           and order_group(neighbor, self.favorites) == order_group(action, self.favorites))
                 add(label, lambda target=target: self.move_action(index, target), enabled)
             menu.addSeparator()
         if self.busy:
@@ -189,16 +190,29 @@ class ActionPanel(QDialog):
         super().hideEvent(event)
 
     def refresh(self):
-        actions = self.registry.applicable(self.profile, self.order, self.favorites)
-        # 视频转 GIF 只在选中视频文件时显示，避免选中 .spine 时把 Spine 入口挤到第二页。
-        if not self.video_selected:
-            actions = [a for a in actions if a.kind != 'video_gif']
-        # 单页导出只在选中 .spine 时显示；烘焙 / 精简在选中 .spine 或 3.8 导出的 skel / json 时显示。
-        if not self.spine_selected:
-            actions = [a for a in actions if a.kind != 'spine_export']
-        if not (self.spine_selected or self.spine_data_selected):
-            actions = [a for a in actions if a.kind != 'spine_bake']
+        # 资源管理器入口按选区类型显示，规则集中在 action_registry.SELECTION_RULES；收藏或排序刷新同样经过筛选。
+        actions = [a for a in self.registry.applicable(self.profile, self.order, self.favorites)
+                   if selection_allows(a, self.selection)]
         self.wheel.set_items(actions, self.favorites)
+
+    def update_selection(self, selection):
+        """后台读到选区类型后更新入口：已显示的入口和悬停项保持原位，新入口只追加在末尾，防止换位误触。"""
+        if selection == self.selection:
+            return
+        self.selection = selection
+        if not self.isVisible():
+            return  # 下次显示时 refresh 会按同样的顺序重新排列。
+        wheel = self.wheel
+        index = wheel.hovered
+        hovered = wheel.items[index].id if 0 <= index < len(wheel.items) else None
+        kept = [a for a in wheel.items if selection_allows(a, selection)]
+        shown = {a.id for a in kept}
+        added = [a for a in self.registry.applicable(self.profile, self.order, self.favorites)
+                 if a.id not in shown and selection_allows(a, selection)]
+        wheel.set_items(kept + added, self.favorites)
+        if hovered is not None and index < len(wheel.items) and wheel.items[index].id == hovered:
+            wheel.hovered = index
+            wheel.update()
 
     def run(self, index):
         if not self.busy and self.isVisible() and 0 <= index < len(self.wheel.items):

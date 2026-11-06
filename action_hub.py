@@ -4,10 +4,11 @@ import logging
 from pathlib import Path
 import time
 from PyQt5.QtCore import QObject, QPoint, QTimer, Qt, QEvent, pyqtSignal
-from PyQt5.QtGui import QImage, QCursor
+from PyQt5.QtGui import QImage, QCursor, QImageReader
 from PyQt5.QtWidgets import QApplication, QWidget
 from action_context import WindowsInput, WindowContext, ActionContext, SelectionCapture, clipboard_context
-from action_registry import ActionRegistry, EXECUTABLES, transform_text
+from action_registry import (ActionRegistry, EXECUTABLES, PENDING_SELECTION, SelectionTraits,
+                             selection_allows, transform_text)
 from action_mouse import PanelMouseHook
 from action_panel import ActionPanel, ActionTextResult
 from action_settings import action_settings, background_path
@@ -17,6 +18,39 @@ from photoshop_worker import run_photoshop_action
 from ui_theme import S
 
 CONVERSIONS = {'video_gif':'gif', 'spine_export':'spine', 'spine_bake':'bake'}
+
+
+def classify_selection(paths, image_suffixes, cancel=None):
+    """把资源管理器选区归纳成 SelectionTraits：主要看扩展名和是否为文件，.json 读前 4 KB 确认是 Spine 骨架。"""
+    from task_control import check_cancelled
+    from explorer_actions import PHOTOSHOP_EXTENSIONS
+    from spine_keyopt import is_spine_data_path
+    from video_gif import VIDEO_EXTENSIONS
+    items = [Path(value) for value in paths]
+    photoshop = any(path.suffix.lower() in PHOTOSHOP_EXTENSIONS for path in items)
+    if photoshop:
+        # Photoshop 打开时任一项不是文件都会报错（open_in_photoshop），所以要求全部是文件。
+        for path in items:
+            check_cancelled(cancel)
+            if not path.is_file():
+                photoshop = False
+                break
+    video = spine = spine_data = False
+    for path in items:
+        if video and spine and spine_data:
+            break
+        check_cancelled(cancel)
+        suffix = path.suffix.lower()
+        # 与转换队列使用同一份扩展名；同名目录或已删除的文件不算。
+        if suffix in VIDEO_EXTENSIONS:
+            video = video or path.is_file()
+        elif suffix == '.spine':
+            spine = spine or path.is_file()
+        elif not spine_data:
+            spine_data = is_spine_data_path(path)
+    single_image = len(items) == 1 and items[0].suffix.lower() in image_suffixes and items[0].is_file()
+    return SelectionTraits(count=len(items), single_image=single_image, photoshop=photoshop,
+                           video=video, spine=spine, spine_data=spine_data)
 
 
 class ActionHub(QObject):
@@ -40,11 +74,13 @@ class ActionHub(QObject):
         self.worker = LatestTask(self, "LumiAction")
         self._visibility_task = LatestTask(self, "LumiActionSelection")
         self._visibility_task.succeeded.connect(self._selection_visibility_ready)
-        self._visibility_task.failed.connect(lambda message: self._visibility_timer.stop())
+        self._visibility_task.failed.connect(self._selection_visibility_failed)
         self._visibility_timer = QTimer(self)
         self._visibility_timer.setSingleShot(True)
         self._visibility_timer.setInterval(1500)
-        self._visibility_timer.timeout.connect(self._visibility_task.cancel)
+        self._visibility_timer.timeout.connect(self._selection_visibility_timeout)
+        self._selection_generation = 0
+        self._image_suffix_cache = None
         self.settings = action_settings(controller.config)
         self.source = getattr(controller, "_action_initial_source", WindowContext())
         self.context = None
@@ -175,9 +211,10 @@ class ActionHub(QObject):
         self.context = ActionContext(self.source)
         self._visibility_task.cancel()
         self._visibility_timer.stop()
-        self.panel.spine_selected = False
-        self.panel.spine_data_selected = False
-        self.panel.video_selected = False
+        self._selection_generation += 1
+        # 资源管理器先显示通用文件入口，后台读到选区类型后再在末尾追加对应入口；其他程序不筛选。
+        explorer = self.source.executable == 'explorer.exe' and hasattr(self.native, 'selected_files')
+        self.panel.selection = PENDING_SELECTION if explorer else None
         self.last_action = None
         self.panel.set_busy(False, "移动选择 · 点击执行 · 滚轮翻页 · Esc 收起")
         self._present(point, mouse)
@@ -189,41 +226,40 @@ class ActionHub(QObject):
         reader = getattr(self.native, 'selected_files', None)
         if window.executable != 'explorer.exe' or reader is None:
             return
-        generation = self.panel._present_generation
+        generation, suffixes = self._selection_generation, self._image_suffixes()
         def inspect(cancel):
-            from task_control import check_cancelled
-            from spine_keyopt import is_spine_data_path
-            from video_gif import VIDEO_EXTENSIONS
             paths = reader(window, cancel)
-            has_spine = has_data = has_video = False
-            for value in paths or ():
-                check_cancelled(cancel)
-                path = Path(value)
-                suffix = path.suffix.lower()
-                if not has_spine and suffix == '.spine' and path.is_file():
-                    has_spine = True
-                elif not has_data and is_spine_data_path(path):
-                    # 3.8 导出的 .skel / .skel.bytes / .json 只开放「Spine 烘焙 / 精简」；.json 会读前 4 KB 确认是骨架。
-                    has_data = True
-                elif not has_video and suffix in VIDEO_EXTENSIONS and path.is_file():
-                    # 与转换队列使用同一份视频扩展名；同名目录或已删除的文件不算。
-                    has_video = True
-                if has_spine and has_data and has_video:
-                    break
-            return generation, has_spine, has_data, has_video
+            # 读不到选区（桌面、多标签认不准等）时返回 None，轮盘按未知处理并显示全部入口。
+            return generation, None if paths is None else classify_selection(paths, suffixes, cancel)
         self._visibility_task.start(inspect)
         self._visibility_timer.start()
 
+    def _image_suffixes(self):
+        # 在主线程查询一次 Qt 支持的图片格式并缓存；后台线程只读取这份扩展名集合。
+        if self._image_suffix_cache is None:
+            formats = QImageReader.supportedImageFormats()
+            suffixes = {'.' + f.data().decode('ascii', 'ignore').lower() for f in formats}
+            self._image_suffix_cache = frozenset(suffixes | {'.jfif', '.jpe'})
+        return self._image_suffix_cache
+
     def _selection_visibility_ready(self, result):
         self._visibility_timer.stop()
-        generation, has_spine, has_data, has_video = result
-        if (self.closed or self.panel.busy or not self.panel.isVisible()
-                or generation != self.panel._present_generation):
-            return
-        panel, flags = self.panel, (has_spine, has_data, has_video)
-        if (panel.spine_selected, panel.spine_data_selected, panel.video_selected) != flags:
-            panel.spine_selected, panel.spine_data_selected, panel.video_selected = flags
-            panel.refresh()
+        generation, selection = result
+        if not self.closed and generation == self._selection_generation:
+            self.panel.update_selection(selection)
+
+    def _selection_visibility_failed(self, message):
+        self._visibility_timer.stop()
+        self._selection_unknown()
+
+    def _selection_visibility_timeout(self):
+        self._visibility_task.cancel()
+        self._selection_unknown()
+
+    def _selection_unknown(self):
+        # 读取失败或超时按未知处理，补齐全部入口，不让入口因为读不到选区而消失。
+        if not self.closed and self.panel.selection == PENDING_SELECTION:
+            self.panel.update_selection(None)
 
     def _present(self, point=None, mouse=False):
         profile = EXECUTABLES.get(self.source.executable, "general")
@@ -288,12 +324,8 @@ class ActionHub(QObject):
         action = self.registry.resolve(action_id, EXECUTABLES.get(self.source.executable, 'general'))
         if action.profile not in ("general", EXECUTABLES.get(self.source.executable, "general")):
             return
-        # 视频转 GIF 只接受视频；单页导出只接受 .spine；烘焙 / 精简也接受 3.8 导出的 skel / json。
-        if action.kind == 'video_gif' and not self.panel.video_selected:
-            return
-        if action.kind == 'spine_export' and not self.panel.spine_selected:
-            return
-        if action.kind == 'spine_bake' and not (self.panel.spine_selected or self.panel.spine_data_selected):
+        # 与轮盘显示规则一致：没显示的资源管理器入口不执行；读取选区期间只放行通用文件入口。
+        if not selection_allows(action, self.panel.selection):
             return
         if action.kind in CONVERSIONS:
             kind = CONVERSIONS[action.kind]

@@ -81,6 +81,8 @@ class WindowsInput:
             ("GetClipboardSequenceNumber", [], wintypes.DWORD),
             ("GetClipboardOwner", [], wintypes.HWND),
             ("SendInput", [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int], wintypes.UINT),
+            ("FindWindowExW", [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR], wintypes.HWND),
+            ("IsWindowVisible", [wintypes.HWND], wintypes.BOOL),
         ):
             fn = getattr(u, name)
             fn.argtypes, fn.restype = args, result
@@ -195,28 +197,77 @@ class WindowsInput:
         if window.executable != "explorer.exe" or not self.valid(window):
             return None
         import pythoncom
-        import win32com.client
+        check_cancelled(cancel)
         pythoncom.CoInitialize()
         try:
-            check_cancelled(cancel)
-            shell = win32com.client.Dispatch("Shell.Application")
-            views = [view for view in shell.Windows() if int(view.HWND) == window.hwnd]
-            # 多标签无法唯一匹配时交给来源窗口复制，不拼接其他标签的选区。
+            # COM 对象都在辅助方法里创建，随方法返回一起释放，早于 CoUninitialize。
+            paths = self._explorer_selection(window, cancel)
+        finally:
+            pythoncom.CoUninitialize()
+        check_cancelled(cancel)
+        return paths
+
+    def _explorer_selection(self, window, cancel):
+        """在已初始化 COM 的线程里读取来源窗口的选中项；取消时直接返回，不在这里抛出异常。"""
+        import pythoncom
+        import win32com.client
+        errors = (pythoncom.com_error, AttributeError, TypeError, ValueError)
+        try:
+            views = []
+            for view in win32com.client.Dispatch("Shell.Application").Windows():
+                try:
+                    if int(view.HWND) == window.hwnd:
+                        views.append(view)
+                except errors:
+                    continue  # 已关闭窗口的残留条目读取 HWND 会报错，跳过即可。
+            if len(views) > 1:
+                # Win11 多标签共用同一个顶层窗口，按当前可见的标签找出对应视图。
+                views = self._active_tab_views(window.hwnd, views)
             if len(views) != 1:
-                return None
+                return None  # 认不准是哪个标签时交给来源窗口复制，不拼接其他标签的选区。
             items = views[0].Document.SelectedItems()
             paths = []
             for index in range(items.Count):
-                check_cancelled(cancel)
+                if cancel is not None and cancel.is_set():
+                    return None  # 不在这里抛出取消，避免异常回溯让 COM 对象活到 CoUninitialize 之后。
                 item = items.Item(index)
                 path = str(item.Path)
                 if item.IsFileSystem and os.path.isabs(path):
                     paths.append(os.path.normpath(path))
             return tuple(paths)
-        except (pythoncom.com_error, AttributeError):
+        except errors:
             return None
-        finally:
-            pythoncom.CoUninitialize()
+
+    def _active_tab_views(self, hwnd, views):
+        """多标签窗口：只保留当前可见标签对应的视图（IShellBrowser 窗口与可见标签一致）。"""
+        active = self._active_explorer_tab(hwnd)
+        if not active:
+            return []
+        import pythoncom
+        from win32com.shell import shell
+        matched = []
+        for view in views:
+            try:
+                browser = view._oleobj_.QueryInterface(pythoncom.IID_IServiceProvider).QueryService(
+                    shell.IID_IShellBrowser, shell.IID_IShellBrowser)
+                if int(browser.GetWindow()) == active:
+                    matched.append(view)
+            except (pythoncom.com_error, AttributeError, TypeError, ValueError):
+                continue
+        return matched
+
+    def _active_explorer_tab(self, hwnd):
+        """返回顶层窗口里唯一可见的 ShellTabWindowClass 子窗口；找不到或不唯一时返回 0。"""
+        if not hwnd:
+            return 0
+        visible, child = [], None
+        for _ in range(64):
+            child = self.user.FindWindowExW(hwnd, child, "ShellTabWindowClass", None)
+            if not child:
+                break
+            if self.user.IsWindowVisible(child):
+                visible.append(int(child))
+        return visible[0] if len(visible) == 1 else 0
 
 
 def clipboard_context(window, clipboard=None, files_only=False):

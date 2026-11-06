@@ -40,9 +40,9 @@ ACTIONS = (
     Action("text.clean", "整理文本空行", "text", "transform", "clean", input="clipboard_text", hint="结果复制到剪贴板", keywords="zhengli wenben konghang"),
     Action("explorer.paths", "复制文件路径", "copy", "paths", "paths", "selection_files", "explorer", "当前选中文件"),
     Action("explorer.names", "复制文件名称", "copy", "paths", "names", "selection_files", "explorer", "当前选中文件"),
+    Action("explorer.rename", "批量重命名", "text", "rename_files", input="selection_files", profile="explorer", hint="预览后应用 · 可撤销", keywords="piliang chongmingming"),
     Action("explorer.pin", "选中图片贴图", "pin", "pin_file", input="selection_files", profile="explorer", hint="一次处理一张图片"),
     Action("explorer.photoshop", "用 Photoshop 打开", "palette", "open_photoshop", input="selection_files", profile="explorer", hint="支持多选文件", keywords="ps dakai"),
-    Action("explorer.rename", "批量重命名", "text", "rename_files", input="selection_files", profile="explorer", hint="预览后应用 · 可撤销", keywords="piliang chongmingming"),
     Action("explorer.video_gif", "视频转 GIF", "gif", "video_gif", input="selection_files", profile="explorer", hint="支持多选 · 后台转换", keywords="shipin dongtu gif"),
     Action("explorer.spine_export", "Spine 单页导出", "save", "spine_export", input="selection_files", profile="explorer", hint="Spine 3.8.84 · 多骨架共用单页", keywords="spine daochu atlas"),
     Action("explorer.spine_bake", "Spine 烘焙 / 精简", "play", "spine_bake", input="selection_optional_files", profile="explorer", hint="物理骨骼烘焙 · 3.8 关键帧精简 · 多选", keywords="spine hongbei bake physics jingjian keyframe skel json youhua"),
@@ -57,6 +57,56 @@ ACTIONS = (
     Action("unity.duplicate", "复制选中对象", "copy", "keys", "Ctrl+D", profile="unity", hint="Ctrl+D", keywords="fuzhi duixiang"),
     Action("unity.paths", "复制资源路径", "copy", "unity_paths", input="selection_unity_paths", profile="unity", hint="Project 选中资源 · 支持多选", keywords="Unity ziyuan lujing"),
 )
+
+
+@dataclass(frozen=True)
+class SelectionTraits:
+    """资源管理器选区的类型摘要，后台读取选区后生成，决定轮盘显示哪些资源管理器入口。"""
+    count: int = 0              # 选中项数量（含文件夹）
+    single_image: bool = False  # 只选了一张 Qt 能读取的图片
+    photoshop: bool = False     # 全部是文件，且至少一项是 Photoshop 能打开的格式
+    video: bool = False         # 至少一项是视频文件
+    spine: bool = False         # 至少一项是 .spine 工程文件
+    spine_data: bool = False    # 至少一项是 3.8 导出的 .skel / .skel.bytes / 骨架 .json
+    pending: bool = False       # 唤出后选区还在读取中
+
+
+# 唤出轮盘后、选区读完之前使用；None 表示读不到选区，入口全部显示。
+PENDING_SELECTION = SelectionTraits(pending=True)
+
+# 资源管理器入口的显示条件，按动作 kind 登记；没有登记的动作不受选区影响。
+SELECTION_RULES = {
+    "paths": lambda s: s.count > 0,
+    "rename_files": lambda s: s.count > 0,
+    "pin_file": lambda s: s.single_image,
+    "open_photoshop": lambda s: s.photoshop,
+    "video_gif": lambda s: s.video,
+    "spine_export": lambda s: s.spine,
+    "spine_bake": lambda s: s.spine or s.spine_data,
+}
+# 读取选区期间先显示的通用文件入口；其余入口等类型读出后再追加到末尾。
+PENDING_KINDS = frozenset({"paths", "rename_files"})
+
+
+def selection_allows(action, selection):
+    """判断资源管理器入口在当前选区下是否显示 / 可执行；selection 为 None 时全部放行。"""
+    rule = SELECTION_RULES.get(action.kind)
+    if action.profile != "explorer" or selection is None or rule is None:
+        return True
+    if selection.pending:
+        return action.kind in PENDING_KINDS
+    return rule(selection)
+
+
+def needs_selection_type(action):
+    """需要等选区类型读出后才显示的资源管理器入口（贴图、Photoshop、视频、Spine 等）。"""
+    return (action.profile == "explorer" and action.kind in SELECTION_RULES
+            and action.kind not in PENDING_KINDS)
+
+
+def order_group(action, favorites):
+    """排序分组：软件分组 → 是否依赖选区类型 → 是否收藏；右键移动只在同一组内进行。"""
+    return action.profile, needs_selection_type(action), action.id in favorites
 
 
 class ActionRegistry:
@@ -78,7 +128,8 @@ class ActionRegistry:
         terms = query.casefold().split()
         items = [a for a in (self.resolve(key, profile) for key in self.actions) if a.profile in ("general", profile)
                  and all(t in f"{a.title} {a.hint} {a.keywords} {a.id}".casefold() for t in terms)]
-        return sorted(items, key=lambda a: (a.profile != "general", a.id not in favorites,
+        # 通用动作在前；资源管理器里依赖选区类型的入口排在通用文件入口之后，收藏只在各组内靠前。
+        return sorted(items, key=lambda a: (a.profile != "general", needs_selection_type(a), a.id not in favorites,
                                             rank.get(a.id, len(rank) + original[a.id])))
 
 
