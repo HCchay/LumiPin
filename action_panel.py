@@ -22,6 +22,7 @@ class ActionPanel(QDialog):
         self.profile, self.order, self.favorites = "general", [], []
         self.spine_selected = False
         self.spine_data_selected = False
+        self.video_selected = False
         self.busy = False
         self._menu_open = False
         self._presenting = False
@@ -189,6 +190,9 @@ class ActionPanel(QDialog):
 
     def refresh(self):
         actions = self.registry.applicable(self.profile, self.order, self.favorites)
+        # 视频转 GIF 只在选中视频文件时显示，避免选中 .spine 时把 Spine 入口挤到第二页。
+        if not self.video_selected:
+            actions = [a for a in actions if a.kind != 'video_gif']
         # 单页导出只在选中 .spine 时显示；烘焙 / 精简在选中 .spine 或 3.8 导出的 skel / json 时显示。
         if not self.spine_selected:
             actions = [a for a in actions if a.kind != 'spine_export']

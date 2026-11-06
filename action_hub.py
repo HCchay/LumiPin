@@ -177,6 +177,7 @@ class ActionHub(QObject):
         self._visibility_timer.stop()
         self.panel.spine_selected = False
         self.panel.spine_data_selected = False
+        self.panel.video_selected = False
         self.last_action = None
         self.panel.set_busy(False, "移动选择 · 点击执行 · 滚轮翻页 · Esc 收起")
         self._present(point, mouse)
@@ -192,31 +193,37 @@ class ActionHub(QObject):
         def inspect(cancel):
             from task_control import check_cancelled
             from spine_keyopt import is_spine_data_path
+            from video_gif import VIDEO_EXTENSIONS
             paths = reader(window, cancel)
-            has_spine = has_data = False
+            has_spine = has_data = has_video = False
             for value in paths or ():
                 check_cancelled(cancel)
                 path = Path(value)
-                if not has_spine and path.suffix.lower() == '.spine' and path.is_file():
+                suffix = path.suffix.lower()
+                if not has_spine and suffix == '.spine' and path.is_file():
                     has_spine = True
                 elif not has_data and is_spine_data_path(path):
                     # 3.8 导出的 .skel / .skel.bytes / .json 只开放「Spine 烘焙 / 精简」；.json 会读前 4 KB 确认是骨架。
                     has_data = True
-                if has_spine and has_data:
+                elif not has_video and suffix in VIDEO_EXTENSIONS and path.is_file():
+                    # 与转换队列使用同一份视频扩展名；同名目录或已删除的文件不算。
+                    has_video = True
+                if has_spine and has_data and has_video:
                     break
-            return generation, has_spine, has_data
+            return generation, has_spine, has_data, has_video
         self._visibility_task.start(inspect)
         self._visibility_timer.start()
 
     def _selection_visibility_ready(self, result):
         self._visibility_timer.stop()
-        generation, has_spine, has_data = result
+        generation, has_spine, has_data, has_video = result
         if (self.closed or self.panel.busy or not self.panel.isVisible()
                 or generation != self.panel._present_generation):
             return
-        if (self.panel.spine_selected, self.panel.spine_data_selected) != (has_spine, has_data):
-            self.panel.spine_selected, self.panel.spine_data_selected = has_spine, has_data
-            self.panel.refresh()
+        panel, flags = self.panel, (has_spine, has_data, has_video)
+        if (panel.spine_selected, panel.spine_data_selected, panel.video_selected) != flags:
+            panel.spine_selected, panel.spine_data_selected, panel.video_selected = flags
+            panel.refresh()
 
     def _present(self, point=None, mouse=False):
         profile = EXECUTABLES.get(self.source.executable, "general")
@@ -281,7 +288,9 @@ class ActionHub(QObject):
         action = self.registry.resolve(action_id, EXECUTABLES.get(self.source.executable, 'general'))
         if action.profile not in ("general", EXECUTABLES.get(self.source.executable, "general")):
             return
-        # 单页导出只接受 .spine；烘焙 / 精简也接受 3.8 导出的 skel / json。
+        # 视频转 GIF 只接受视频；单页导出只接受 .spine；烘焙 / 精简也接受 3.8 导出的 skel / json。
+        if action.kind == 'video_gif' and not self.panel.video_selected:
+            return
         if action.kind == 'spine_export' and not self.panel.spine_selected:
             return
         if action.kind == 'spine_bake' and not (self.panel.spine_selected or self.panel.spine_data_selected):

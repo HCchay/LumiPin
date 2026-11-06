@@ -1351,6 +1351,43 @@ class PanelTests(unittest.TestCase):
         self.assertFalse(self.hub.panel.busy)
         self.assertFalse(self.hub.panel._retry_available)
 
+    def test_video_gif_entry_only_shows_for_selected_videos(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        root = Path(self.tmp.name)
+        video, upper, image, folder = root/'片段.mp4', root/'录屏.MP4', root/'图片.png', root/'目录.mp4'
+        for path in (video, upper, image):
+            path.touch()
+        folder.mkdir()
+        gif = 'explorer.video_gif'
+        # 只有存在的视频文件才显示「视频转 GIF」；同名目录、已删除的文件和其他类型都不显示，后缀不区分大小写。
+        for paths, visible in (((), False), (None, False), ((str(image),), False), ((str(folder),), False),
+                               ((str(root/'missing.mp4'),), False), ((str(video),), True),
+                               ((str(upper),), True), ((str(image), str(video)), True)):
+            with self.subTest(paths=paths):
+                self.native.selected_files = Mock(return_value=paths)
+                self.show()
+                wait_until(lambda: not self.hub._visibility_task.busy)
+                self.assertEqual(gif in {a.id for a in self.hub.panel.wheel.items}, visible)
+                self.hub.panel.refresh()  # 收藏或排序刷新不能绕过筛选。
+                self.assertEqual(gif in {a.id for a in self.hub.panel.wheel.items}, visible)
+        # 没选视频时直接执行也会被拦下，不去读取选区。
+        self.native.selected_files = Mock(return_value=(str(image),))
+        self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        with patch.object(self.hub.selection, 'start') as capture:
+            self.hub.run(gif)
+            capture.assert_not_called()
+        # 只选 .spine 时「视频转 GIF」让出位置，「Spine 烘焙 / 精简」和其余动作都在双圈第一页。
+        project = root/'角色.spine'
+        project.touch()
+        self.native.selected_files = Mock(return_value=(str(project),))
+        self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        ids = [a.id for a in self.hub.panel.wheel.items]
+        self.assertNotIn(gif, ids)
+        self.assertIn('explorer.spine_bake', ids)
+        self.assertEqual(self.hub.panel.wheel.pages, 1, ids)
+
     def test_conversion_entries_use_current_explorer_snapshot_with_pagination(self):
         self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
         video = Path(self.tmp.name)/'中文 视频.mp4'
@@ -1394,6 +1431,7 @@ class PanelTests(unittest.TestCase):
         video = Path(self.tmp.name)/'视频.mp4'
         video.touch()
         self.native.copy_files = (str(video),)
+        self.native.selected_files = lambda window, cancel: self.native.copy_files
         def create(*args):
             dialog = ConversionDialog(*args)
             dialog.setAttribute(Qt.WA_DontShowOnScreen)
@@ -1403,15 +1441,18 @@ class PanelTests(unittest.TestCase):
             gate.wait(4)
             return GifBatchResult((GifFileResult(str(video), 'ok', str(video.with_suffix('.gif'))),))
         self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
         with patch('conversion_dialog.ConversionDialog', side_effect=create), \
                 patch('conversion_dialog.resolve_ffmpeg', return_value='ffmpeg'), \
                 patch('conversion_dialog.convert_batch', side_effect=work):
             self.hub.run('explorer.video_gif')
+            wait_until(lambda: 'gif' in self.hub._conversion_dialogs)
             dialog = self.hub._conversion_dialogs['gif']
             try:
                 dialog._start()
                 dialog.reject()
                 self.show()
+                wait_until(lambda: not self.hub._visibility_task.busy)
                 with patch.object(self.hub.selection, 'start') as capture:
                     self.hub.run('explorer.video_gif')
                     capture.assert_not_called()
@@ -1438,6 +1479,7 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(code, 0, error)
         self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
         self.native.copy_files = (str(source),)
+        self.native.selected_files = lambda window, cancel: self.native.copy_files
         self.config.set('Actions.mouse_button', 'x2')
         self.config.set('Actions.right_drag', False)
         self.config.set('Actions.order', ['explorer.paths', 'pin'])
@@ -1449,8 +1491,10 @@ class PanelTests(unittest.TestCase):
             dialog.setAttribute(Qt.WA_DontShowOnScreen)
             return dialog
         self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
         with patch('conversion_dialog.ConversionDialog', side_effect=create):
             self.hub.run('explorer.video_gif')
+            wait_until(lambda: 'gif' in self.hub._conversion_dialogs)
             dialog = self.hub._conversion_dialogs['gif']
             QTest.mouseClick(dialog.start_btn, Qt.LeftButton)
             self.assertTrue(dialog.job.busy)
@@ -1459,7 +1503,9 @@ class PanelTests(unittest.TestCase):
             wait_until(lambda: not dialog.job.busy, timeout=15)
             verify_gif(source.with_suffix('.gif'))
             self.show()
+            wait_until(lambda: not self.hub._visibility_task.busy)
             self.hub.run('explorer.video_gif')
+            wait_until(lambda: not self.hub.panel.busy)
             self.assertIs(self.hub._conversion_dialogs['gif'], dialog)
             self.assertEqual(dialog.table.item(0, 1).text(), '成功')
             self.assertTrue(dialog.open_btn.isEnabled())
