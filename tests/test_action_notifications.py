@@ -128,6 +128,24 @@ class ActionNotificationTests(unittest.TestCase):
                 self.assertTrue(self.hub.mouse.enabled)
         finally:dialog.close();dialog.deleteLater()
 
+    def test_selection_prewarm_is_scheduled_only_after_start(self):
+        from unittest.mock import patch
+        def prewarm_calls(single):
+            return [c.args for c in single.call_args_list if c.args and c.args[-1]==self.hub._prewarm_selection]
+        self.hub.close()
+        self.hub.worker._pool.shutdown(wait=True)
+        self.hub._visibility_task._pool.shutdown(wait=True)
+        self.hub.panel.deleteLater();APP.processEvents()
+        # 未启动（start=False）时不预加载。
+        with patch('action_hub.QTimer.singleShot') as single:
+            self.hub=ActionHub(self.controller,start=False,native=self.native)
+        self.hub.panel.setAttribute(Qt.WA_DontShowOnScreen)
+        self.assertEqual(prewarm_calls(single),[])
+        # 正常启动时，2 秒后在后台预加载一次。
+        with patch('action_hub.QTimer.singleShot') as single:
+            self.start_hub(FakeWinEvents())
+        self.assertEqual(prewarm_calls(single),[(2000,self.hub._prewarm_selection)])
+
 class NativeFunction:
     def __init__(self,call):self.call=call
     def __call__(self,*args):return self.call(*args)

@@ -13,7 +13,7 @@ import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from PyQt5.QtCore import Qt, QPoint, QPointF, QRect, QMimeData, QUrl, QEvent
+from PyQt5.QtCore import Qt, QPoint, QPointF, QRect, QMimeData, QUrl, QEvent, QEasingCurve
 from PyQt5.QtGui import QImage, QColor, QMouseEvent
 from PyQt5.QtWidgets import QApplication, QWidget, QPushButton
 from PyQt5.QtTest import QTest
@@ -329,6 +329,16 @@ class ContextTests(unittest.TestCase):
             with self.assertRaises(TaskCancelled):
                 native.selected_files(window, cancel)
             release.assert_called_once()
+
+    def test_selection_prewarm_only_creates_shell_object(self):
+        import pythoncom
+        native = WindowsInput()
+        with patch('win32com.client.Dispatch', return_value=Mock(spec=[])) as dispatch, \
+                patch('pythoncom.CoUninitialize', wraps=pythoncom.CoUninitialize) as release:
+            self.assertIsNone(native.prewarm_selection())
+        # 只创建一次 Shell 对象（不枚举窗口、不读取选区），COM 初始化与反初始化成对。
+        dispatch.assert_called_once_with('Shell.Application')
+        release.assert_called_once_with()
 
     def test_file_copy_fallback_waits_for_urls_and_does_not_decode_image(self):
         self.native.selected_files = Mock(return_value=None)
@@ -1482,6 +1492,9 @@ class PanelTests(unittest.TestCase):
             self.assertIn(action_id, ids)
         self.assertFalse(self.hub.panel.busy)
         self.assertFalse(self.hub.panel._retry_available)
+        # 读取失败时不再暂缓，轮盘照常显现。
+        wait_until(lambda: self.hub.panel.windowOpacity() == 1)
+        self.assertFalse(self.hub.panel.reveal_held)
 
     def test_video_gif_entry_only_shows_for_selected_videos(self):
         self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
@@ -1622,6 +1635,8 @@ class PanelTests(unittest.TestCase):
         before = [a.id for a in self.hub.panel.wheel.items]
         self.assertEqual(len(before), 12)
         wait_until(lambda: self.hub.panel.selection is None)
+        # 超时后轮盘已经显现（先按“读取中”显现，或超时时放行），不会一直保持透明。
+        wait_until(lambda: self.hub.panel.windowOpacity() == 1)
         # 读取超时按未知处理：已显示的入口不动，其余入口追加在后面，共 2 页。
         ids = [a.id for a in self.hub.panel.wheel.items]
         self.assertEqual(ids[:12], before)
@@ -1632,6 +1647,250 @@ class PanelTests(unittest.TestCase):
         QTest.qWait(30)
         self.assertIsNone(self.hub.panel.selection)
         self.assertEqual([a.id for a in self.hub.panel.wheel.items], ids)
+
+    def _record_reveals(self):
+        """记录每次显现（窗口透明度设为 1）那一刻的入口与淡入淡出状态。"""
+        panel, wheel = self.hub.panel, self.hub.panel.wheel
+        reveals, original = [], panel.setWindowOpacity
+        def spy(value):
+            if value == 1:
+                reveals.append(([a.id for a in wheel.items], dict(wheel._leaving), set(wheel._appearing)))
+            original(value)
+        self.enterContext(patch.object(panel, 'setWindowOpacity', side_effect=spy))
+        return reveals
+
+    def test_explorer_waits_for_selection_before_reveal(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        image = Path(self.tmp.name)/'角色.png'
+        image.write_bytes(b'\x00')
+        self.hub.REVEAL_WAIT_MS = 2000
+        panel, wheel = self.hub.panel, self.hub.panel.wheel
+        reveals = self._record_reveals()
+        common = ['explorer.paths', 'explorer.names', 'explorer.rename']
+        for paths, expected in (((), []), ((str(image),), common + ['explorer.pin', 'explorer.photoshop'])):
+            with self.subTest(paths=paths):
+                reveals.clear()
+                gate = threading.Event()
+                self.addCleanup(gate.set)
+                self.native.selected_files = lambda window, cancel, gate=gate, paths=paths: (gate.wait(3), paths)[1]
+                self.show()
+                QTest.qWait(60)
+                # 读取还没返回：窗口已经显示，但保持透明，不先露出“读取中”的入口。
+                self.assertTrue(panel.isVisible())
+                self.assertTrue(panel.reveal_held)
+                self.assertTrue(panel._presenting)
+                self.assertEqual(panel.windowOpacity(), 0)
+                self.assertEqual(reveals, [])
+                gate.set()
+                wait_until(lambda: panel.windowOpacity() == 1)
+                ids = [a.id for a in wheel.items]
+                self.assertEqual(ids[9:], expected)
+                # 只显现一次，显现时已是最终入口：没有入口先出现再消失，也不需要淡入淡出。
+                self.assertEqual(reveals, [(ids, {}, set())])
+                self.assertFalse(panel.reveal_held)
+                self.assertFalse(panel._presenting)
+                self.assertEqual(wheel.change_animation.state(), wheel.change_animation.Stopped)
+                panel.hide()
+
+    def test_slow_selection_reveals_pending_entries_then_fades_changes(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        image = Path(self.tmp.name)/'角色.png'
+        image.write_bytes(b'\x00')
+        panel, wheel = self.hub.panel, self.hub.panel.wheel
+        # 入口增减的淡入淡出：140 ms，OutCubic。
+        self.assertEqual(wheel.CHANGE_MS, 140)
+        self.assertEqual(wheel.change_animation.duration(), wheel.CHANGE_MS)
+        self.assertEqual(wheel.change_animation.easingCurve().type(), QEasingCurve.OutCubic)
+        wheel.motion_enabled = True
+        self.hub.REVEAL_WAIT_MS = 30
+        reveals = self._record_reveals()
+        common = ['explorer.paths', 'explorer.names', 'explorer.rename']
+        for paths in ((), (str(image),)):
+            with self.subTest(paths=paths):
+                reveals.clear()
+                gate = threading.Event()
+                self.addCleanup(gate.set)
+                self.native.selected_files = lambda window, cancel, gate=gate, paths=paths: (gate.wait(3), paths)[1]
+                self.show()
+                # 等满时限仍未读到：先按“读取中”的入口显现，展开动画照常播放。
+                wait_until(lambda: panel.windowOpacity() == 1
+                           and wheel.open_animation.state() == wheel.open_animation.Stopped)
+                pending = [a.id for a in wheel.items]
+                self.assertEqual(pending[9:], common)
+                self.assertEqual(reveals, [(pending, {}, set())])
+                self.assertEqual(panel.selection, PENDING_SELECTION)
+                wheel.change_animation.setDuration(5000)  # 拉长过渡，方便逐段检查
+                gate.set()
+                wait_until(lambda: not self.hub._visibility_task.busy)
+                self.assertEqual(wheel.change_animation.state(), wheel.change_animation.Running)
+                ids = [a.id for a in wheel.items]
+                if paths:
+                    # 新入口追加在末尾淡入，已有入口不动；淡入中的新入口可以直接点中。
+                    self.assertEqual(ids[:12], pending)
+                    self.assertEqual(ids[12:], ['explorer.pin', 'explorer.photoshop'])
+                    self.assertEqual(wheel._appearing, {'explorer.pin', 'explorer.photoshop'})
+                    self.assertEqual(wheel._leaving, {})
+                    self.assertEqual(wheel.index_at(wheel.slot_point(12)), 12)
+                    slots, leaving = (12, 13), False
+                else:
+                    # 没有选中项：三个文件入口在原位置淡出，淡出中的入口不能再点中。
+                    self.assertEqual(ids, pending[:9])
+                    self.assertEqual({i: a.id for i, a in wheel._leaving.items()}, dict(zip((9, 10, 11), common)))
+                    self.assertEqual(wheel._appearing, frozenset())
+                    self.assertEqual(wheel.index_at(wheel.slot_point(9)), -1)
+                    slots, leaving = (9, 10, 11), True
+                wheel.change_animation.pause()
+                track = []
+                for ms in (0, 1000, 2500, 4000, 4999):
+                    wheel.change_animation.setCurrentTime(ms)
+                    # 没有变化的入口全程完整显示。
+                    self.assertEqual(wheel._slot_weights(0)[1:], (1.0, None, 0.0, 0.0))
+                    weights = [wheel._slot_weights(slot) for slot in slots]
+                    for _, shown, _, fading, empty in weights:
+                        # 入口、淡出项与空槽占位此消彼长，合计始终为 1，不会叠出过亮或过暗的一帧。
+                        self.assertAlmostEqual(shown + fading + empty, 1)
+                    self.assertEqual(len({w[3] if leaving else w[1] for w in weights}), 1)
+                    track.append(weights[0][3] if leaving else weights[0][1])
+                    self.assertFalse(panel.grab().isNull())
+                self.assertEqual(track, sorted(set(track), reverse=leaving))
+                self.assertAlmostEqual(track[0], 1 if leaving else 0)
+                self.assertAlmostEqual(track[-1], 0 if leaving else 1, places=3)
+                # 播放到终点后回到没有过渡的状态。
+                wheel.change_animation.setCurrentTime(5000)
+                self.assertEqual(wheel.change_animation.state(), wheel.change_animation.Stopped)
+                self.assertEqual((wheel.change, wheel._leaving, wheel._appearing), (1.0, {}, frozenset()))
+                self.assertEqual(len(reveals), 1)
+                panel.hide()
+
+    def test_selection_changes_switch_directly_without_motion_or_when_hidden(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        panel, wheel = self.hub.panel, self.hub.panel.wheel
+        wheel.motion_enabled = False
+        self.hub.REVEAL_WAIT_MS = 0
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.native.selected_files = lambda window, cancel: (gate.wait(3), ())[1]
+        self.show()
+        wait_until(lambda: panel.windowOpacity() == 1)
+        self.assertEqual(len(wheel.items), 12)
+        gate.set()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        # Windows 关闭“动画效果”时直接切换，不做淡入淡出。
+        self.assertEqual(len(wheel.items), 9)
+        self.assertEqual(wheel.change_animation.state(), wheel.change_animation.Stopped)
+        self.assertEqual((wheel.change, wheel._leaving, wheel._appearing), (1.0, {}, frozenset()))
+        # 收藏、排序引起的刷新也直接切换，只有读到选区后的入口增减才淡入淡出。
+        wheel.motion_enabled = True
+        self.hub._favorite(wheel.items[3].id)
+        self.assertEqual(wheel.change_animation.state(), wheel.change_animation.Stopped)
+        # 轮盘没在显示时同样直接切换。
+        items = list(wheel.items)
+        panel.hide()
+        wheel.set_items(items[:5], panel.favorites, animate=True)
+        self.assertEqual(len(wheel.items), 5)
+        self.assertEqual(wheel.change_animation.state(), wheel.change_animation.Stopped)
+        self.assertEqual((wheel.change, wheel._leaving, wheel._appearing), (1.0, {}, frozenset()))
+
+    def test_hidden_or_stale_hold_never_reveals_later(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        panel = self.hub.panel
+        self.hub.REVEAL_WAIT_MS = 2000
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.native.selected_files = lambda window, cancel: (gate.wait(3), ())[1]
+        self.show()
+        QTest.qWait(30)
+        self.assertTrue(panel.reveal_held)
+        self.assertTrue(self.hub._reveal_timer.isActive())
+        # 上一次唤出的过期结果不能提前放行显现，也不能改动入口。
+        self.hub._selection_visibility_ready((self.hub._selection_generation-1, SelectionTraits(), (1.0, .1, 0)))
+        QTest.qWait(30)
+        self.assertTrue(panel.reveal_held)
+        self.assertEqual(panel.windowOpacity(), 0)
+        self.assertEqual(panel.selection, PENDING_SELECTION)
+        # 等待期间收起：之后到达的结果、等待时限和重复放行都不能再把轮盘显示出来。
+        panel.dismiss(False)
+        self.assertFalse(panel.isVisible())
+        self.assertFalse(panel.reveal_held)
+        self.assertFalse(self.hub._reveal_timer.isActive())
+        self.hub._reveal_timeout()
+        panel.release_reveal()
+        gate.set()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        QTest.qWait(30)
+        self.assertFalse(panel.isVisible())
+        self.assertEqual(panel.windowOpacity(), 0)
+        # 只隐藏、没走收起流程（例如退出时）也一样：等待时限到了不会再显示。
+        later = threading.Event()
+        self.addCleanup(later.set)
+        self.native.selected_files = lambda window, cancel: (later.wait(3), ())[1]
+        self.hub.REVEAL_WAIT_MS = 50
+        self.show()
+        panel.hide()
+        QTest.qWait(120)
+        self.assertFalse(panel.isVisible())
+        self.assertEqual(panel.windowOpacity(), 0)
+        later.set()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        self.assertFalse(panel.isVisible())
+
+    def test_selection_prewarm_runs_in_background_without_reading_selection(self):
+        self.native.prewarm_selection = Mock()
+        self.native.selected_files = Mock(side_effect=AssertionError('预加载不应读取选区'))
+        threads, real_thread = [], threading.Thread
+        def make(*args, **kwargs):
+            thread = real_thread(*args, **kwargs)
+            threads.append(thread)
+            return thread
+        with patch('action_hub.threading.Thread', side_effect=make):
+            self.hub._prewarm_selection()
+        self.assertEqual(len(threads), 1)
+        threads[0].join(5)
+        self.assertEqual((threads[0].name, threads[0].daemon, threads[0].is_alive()),
+                         ('LumiSelectionPrewarm', True, False))
+        self.native.prewarm_selection.assert_called_once_with()
+        self.native.selected_files.assert_not_called()
+        # 预加载失败只写一条 debug 日志，不影响之后照常读取。
+        threads.clear()
+        self.native.prewarm_selection = Mock(side_effect=OSError('COM 不可用'))
+        with patch('action_hub.threading.Thread', side_effect=make), self.assertLogs('action_hub', 'DEBUG') as logs:
+            self.hub._prewarm_selection()
+            threads[0].join(5)
+        self.assertEqual([r.levelname for r in logs.records], ['DEBUG'])
+        self.assertIn('预加载失败', logs.records[0].getMessage())
+        # 退出后不再预加载。
+        threads.clear()
+        self.hub.close()
+        with patch('action_hub.threading.Thread', side_effect=make):
+            self.hub._prewarm_selection()
+        self.assertEqual(threads, [])
+
+    def test_selection_timing_is_logged_at_info_for_first_reads_only(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        self.hub.REVEAL_WAIT_MS = 2000  # 结果一定先于等待时限到达，日志记录额外等待的时长
+        self.native.selected_files = Mock(return_value=())
+        with self.assertLogs('action_hub', 'DEBUG') as logs:
+            for _ in range(self.hub.SELECTION_INFO_LOGS + 1):
+                self.show()
+                wait_until(lambda: not self.hub._visibility_task.busy)
+            # 读取较慢、先按“读取中”显现的一次，和读取失败的一次。
+            gate = threading.Event()
+            self.addCleanup(gate.set)
+            self.native.selected_files = lambda window, cancel: (gate.wait(3), ())[1]
+            self.hub.REVEAL_WAIT_MS = 0
+            self.show()
+            wait_until(lambda: self.hub.panel.windowOpacity() == 1)
+            gate.set()
+            wait_until(lambda: not self.hub._visibility_task.busy)
+            self.native.selected_files = Mock(side_effect=RuntimeError('Explorer unavailable'))
+            self.show()
+            wait_until(lambda: not self.hub._visibility_task.busy)
+        lines = [(r.levelname, r.getMessage()) for r in logs.records if r.getMessage().startswith('资源管理器选区')]
+        # 前 5 次写 info，之后降为 debug。
+        self.assertEqual([level for level, _ in lines], ['INFO']*5 + ['DEBUG']*3, lines)
+        self.assertTrue(all('COM 读取' in text and '额外等待' in text for _, text in lines[:6]), lines)
+        self.assertIn('已先按“读取中”显示', lines[6][1])
+        self.assertIn('读取失败', lines[7][1])
 
     def test_type_entries_reorder_only_within_their_group(self):
         self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')

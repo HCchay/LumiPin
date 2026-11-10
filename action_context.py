@@ -236,6 +236,21 @@ class WindowsInput:
         from process_family import process_snapshot, same_app_family
         return same_app_family(window.pid, owner, window.executable, process_snapshot())
 
+    def prewarm_selection(self):
+        """预加载读取资源管理器选区要用的 pywin32 COM 组件，需在后台线程调用。
+        只创建一次 Shell.Application 对象并随即释放，不枚举、也不访问任何资源管理器窗口。
+        pywin32 首次 import pythoncom 时会在当前线程隐式初始化 COM，且没有配对的释放；
+        因此放在用完即退出的独立线程里调用，对其他线程没有影响。"""
+        import pythoncom
+        import win32com.client
+        from win32com.shell import shell  # noqa: F401  多标签窗口按可见标签匹配时要用，顺带加载
+        pythoncom.CoInitialize()
+        try:
+            # 返回的对象不保存，语句结束即释放，早于 CoUninitialize。
+            win32com.client.Dispatch("Shell.Application")
+        finally:
+            pythoncom.CoUninitialize()
+
     def selected_files(self, window, cancel):
         """后台读取来源 Explorer 的选区，不依赖文件复制的剪贴板格式。"""
         if window.executable != "explorer.exe" or not self.valid(window):

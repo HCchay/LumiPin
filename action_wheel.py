@@ -1,6 +1,7 @@
 """双圈八方向动作轮盘；绘制和命中共用几何，中心与扇区间隙不会执行动作。
 扇区四角为圆角，半径与玻璃材质的几何场共用（wheel_glass.corner_radius）；
-扇区边框用「原轮廓 + 内缩轮廓」奇偶填充的环形路径 fillPath 绘制，不用 QPen 描边。"""
+扇区边框用「原轮廓 + 内缩轮廓」奇偶填充的环形路径 fillPath 绘制，不用 QPen 描边。
+入口增减（例如资源管理器读到选区类型后补上或撤下入口）在原位置淡入淡出，不直接跳变。"""
 import math
 from PyQt5.QtCore import Qt, QPointF, QRectF, QSize, pyqtSignal, QVariantAnimation, QEasingCurve
 from PyQt5.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPixmap
@@ -63,6 +64,8 @@ class ActionWheel(QWidget):
     OPEN_MS = 100
     PAGE_MS = 130
     HOVER_MS = 90
+    # 入口增减的淡入淡出时长（OutCubic）；Windows 关闭“动画效果”时直接切换。
+    CHANGE_MS = 140
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -106,6 +109,18 @@ class ActionWheel(QWidget):
         self.hover_animation.setDuration(self.HOVER_MS)
         self.hover_animation.setEasingCurve(QEasingCurve.OutCubic)
         self.hover_animation.valueChanged.connect(self._highlight_changed)
+        # 入口增减的过渡：change 从 0 走到 1；_appearing 是新出现的入口 id，
+        # _leaving 是正在原位置淡出的入口（旧列表中的绝对索引 → 动作）。
+        self.change = 1.0
+        self._appearing = frozenset()
+        self._leaving = {}
+        self.change_animation = QVariantAnimation(self)
+        self.change_animation.setDuration(self.CHANGE_MS)
+        self.change_animation.setStartValue(0.0)
+        self.change_animation.setEndValue(1.0)
+        self.change_animation.setEasingCurve(QEasingCurve.OutCubic)
+        self.change_animation.valueChanged.connect(self._change_progress)
+        self.change_animation.finished.connect(self._change_finished)
         self.setMouseTracking(True)
         self.setMinimumSize(120, 120)
 
@@ -171,9 +186,20 @@ class ActionWheel(QWidget):
         return self._glass_brush
 
     def _slot_opacity(self, slot):
-        """单个扇区的绘制透明度：空槽更淡，忙碌或禁用时整体变淡。"""
+        """单个扇区的绘制透明度：空槽更淡，忙碌或禁用时整体变淡；入口淡入淡出时随进度过渡。"""
         opacity = self.ring_opacity(slot) * (1 if self.isEnabled() and not self.busy else .45)
-        return opacity * (.28 if self.page*self.PAGE_SIZE+slot >= len(self.items) else 1)
+        _, shown, _, fading, empty = self._slot_weights(slot)
+        return opacity * min(1.0, .28*empty + shown + fading)
+
+    def _slot_weights(self, slot):
+        """槽位的叠加权重：(入口, 入口显现度, 淡出中的入口, 淡出度, 空槽占位显现度)。
+        没有过渡时入口为 1、占位为 0（空槽反之）；淡入淡出期间三者按进度此消彼长，合计不超过 1。"""
+        index = self.page*self.PAGE_SIZE+slot
+        action = self.items[index] if index < len(self.items) else None
+        shown = 0.0 if action is None else (self.change if action.id in self._appearing else 1.0)
+        gone = self._leaving.get(index)
+        fading = 0.0 if gone is None else 1.0-self.change
+        return action, shown, gone, fading, max(0.0, 1.0-shown-fading)
 
     def _paint_glass_shadows(self, painter, opacity):
         """投影全部画在玻璃之前（相邻块的投影会互相覆盖到），透明度跟随所在块，并随块的生长淡入。"""
@@ -241,6 +267,7 @@ class ActionWheel(QWidget):
     def hideEvent(self, event):
         self.open_animation.stop()
         self.hover_animation.stop()
+        self._stop_change()
         super().hideEvent(event)
 
     def _logical_point(self, point):
@@ -254,12 +281,46 @@ class ActionWheel(QWidget):
     def pages(self):
         return max(1, math.ceil(len(self.items) / self.PAGE_SIZE))
 
-    def set_items(self, items, favorites):
+    def set_items(self, items, favorites, animate=False):
+        """替换入口。animate 为真且轮盘正在显示时，新出现的入口淡入、撤下的入口在原位置淡出；
+        Windows 关闭“动画效果”时直接切换。"""
+        previous = self.items
+        self._stop_change()
         self.items, self.favorites = list(items), list(favorites)
+        if animate and self.motion_enabled and self.isVisible():
+            self._begin_change(previous)
         self.page = min(self.page, self.pages - 1)
         self.hovered = -1
         self.pageChanged.emit(self.page, self.pages)
         self.update()
+
+    def _begin_change(self, previous):
+        """对比新旧入口：新出现的淡入；撤下的入口只在原位置空出或换成新入口时淡出，
+        被已有入口顶替的位置直接显示新内容，避免两段文字长时间叠在一起。"""
+        before = {a.id for a in previous}
+        after = {a.id for a in self.items}
+        appearing = frozenset(after - before)
+        leaving = {index: action for index, action in enumerate(previous)
+                   if action.id not in after
+                   and (index >= len(self.items) or self.items[index].id in appearing)}
+        if appearing or leaving:
+            self._appearing, self._leaving = appearing, leaving
+            self.change = 0.0
+            self.change_animation.start()
+
+    def _change_progress(self, value):
+        self.change = float(value)
+        self.update()
+
+    def _change_finished(self):
+        self._stop_change()
+        self.update()
+
+    def _stop_change(self):
+        """结束入口淡入淡出，回到没有过渡的状态（不触发重绘）。"""
+        self.change_animation.stop()
+        self._appearing, self._leaving = frozenset(), {}
+        self.change = 1.0
 
     def geometry_values(self):
         outer = max(1, min(self.width(), self.height()) / 2 - S(8))
@@ -361,6 +422,47 @@ class ActionWheel(QWidget):
             text = painter.fontMetrics().elidedText(text, Qt.ElideRight, max(1, math.ceil(rect.width())))
         painter.drawText(rect, flags, text)
 
+    def _paint_item(self, painter, slot, path, action, active, style):
+        """画一个入口：底色（玻璃 / 纯色 / 个人图片）、悬停效果、图标、标题和收藏星标；透明度由调用方设置。"""
+        dark, fg, surface, border, blue, factor, glass, textured = style
+        if glass is not None:
+            # 玻璃块不描边，边缘由材质自身的高光勾勒；悬停时叠一层淡蓝，并沿内侧描一圈蓝边。
+            painter.fillPath(path, glass)
+            if active:
+                tint = QColor(101, 179, 255) if dark else QColor(0, 113, 227)
+                tint.setAlpha(round((52 if dark else 34) * self.highlight))
+                painter.fillPath(path, tint)
+                painter.fillPath(self.sector_ring(slot, 1.5), QColor(blue))
+        else:
+            fill = QColor(surface)
+            if active:
+                target = QColor("#173f64" if dark else "#e2efff")
+                fill = QColor(*(round(a+(b-a)*self.highlight) for a, b in
+                                zip(fill.getRgb()[:3], target.getRgb()[:3])))
+            if textured:
+                fill.setAlpha(210 if active else (180 if dark else 150))
+            # 先填充扇区，再沿内侧叠一圈边框环；圆角处不会出现描边溢出或断裂。
+            painter.fillPath(path, fill)
+            painter.fillPath(self.sector_ring(slot, 1.5 if active else 1), QColor(blue if active else border))
+        painter.save()
+        # 文字与图标随扇区向外移动，尚未长出的部分不越过扇区边缘。
+        painter.setClipPath(path)
+        point = self.slot_point(slot)
+        icon_size = S(24)*factor*(1+.10*self.highlight if active else 1)
+        paint_vector_icon(painter, action.icon, blue,
+                          QRectF(point.x()-icon_size/2, point.y()-S(23)*factor, icon_size, icon_size))
+        painter.setFont(make_font(11*factor, True))
+        painter.setPen(QColor(fg))
+        width = S(88 if slot < 8 else 112)*factor
+        self._draw_text(painter, QRectF(point.x()-width/2, point.y()+S(7)*factor, width, S(22)*factor),
+                        Qt.AlignHCenter | Qt.AlignTop, action.title, elide=True)
+        if action.id in self.favorites:
+            painter.setPen(QColor(blue))
+            painter.setFont(make_font(9*factor))
+            painter.drawText(QRectF(point.x()+S(17)*factor, point.y()-S(25)*factor,
+                                   S(18)*factor, S(18)*factor), Qt.AlignCenter, "★")
+        painter.restore()
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
@@ -383,58 +485,27 @@ class ActionWheel(QWidget):
             self._paint_glass_shadows(painter, opacity)
         elif textured:
             self._paint_background(painter, center, outer)
+        style = (dark, fg, surface, border, blue, factor, glass, textured)
         for slot in range(self.PAGE_SIZE):
             index = self.page*self.PAGE_SIZE+slot
             ring_opacity = self.ring_opacity(slot) * (1 if self.isEnabled() and not self.busy else .45)
             path = self.sector(slot)
-            if index >= len(self.items):
-                painter.setOpacity(ring_opacity*.28)
+            action, shown, gone, fading, empty = self._slot_weights(slot)
+            if empty > 0:
+                # 空槽画一块淡淡的占位；入口淡入淡出时，占位与入口按进度此消彼长。
+                painter.setOpacity(ring_opacity*.28*empty)
                 if glass is not None:
                     painter.fillPath(path, glass)
-                    continue
-                painter.fillPath(path, QColor(surface))
-                painter.fillPath(self.sector_ring(slot, 1), QColor(border))
-                continue
-            painter.setOpacity(ring_opacity)
-            action = self.items[index]
-            active = index == self.hovered
-            if glass is not None:
-                # 玻璃块不描边，边缘由材质自身的高光勾勒；悬停时叠一层淡蓝，并沿内侧描一圈蓝边。
-                painter.fillPath(path, glass)
-                if active:
-                    tint = QColor(101, 179, 255) if dark else QColor(0, 113, 227)
-                    tint.setAlpha(round((52 if dark else 34) * self.highlight))
-                    painter.fillPath(path, tint)
-                    painter.fillPath(self.sector_ring(slot, 1.5), QColor(blue))
-            else:
-                fill = QColor(surface)
-                if active:
-                    target = QColor("#173f64" if dark else "#e2efff")
-                    fill = QColor(*(round(a+(b-a)*self.highlight) for a, b in
-                                    zip(fill.getRgb()[:3], target.getRgb()[:3])))
-                if textured:
-                    fill.setAlpha(210 if active else (180 if dark else 150))
-                # 先填充扇区，再沿内侧叠一圈边框环；圆角处不会出现描边溢出或断裂。
-                painter.fillPath(path, fill)
-                painter.fillPath(self.sector_ring(slot, 1.5 if active else 1), QColor(blue if active else border))
-            painter.save()
-            # 文字与图标随扇区向外移动，尚未长出的部分不越过扇区边缘。
-            painter.setClipPath(path)
-            point = self.slot_point(slot)
-            icon_size = S(24)*factor*(1+.10*self.highlight if active else 1)
-            paint_vector_icon(painter, action.icon, blue,
-                              QRectF(point.x()-icon_size/2, point.y()-S(23)*factor, icon_size, icon_size))
-            painter.setFont(make_font(11*factor, True))
-            painter.setPen(QColor(fg))
-            width = S(88 if slot < 8 else 112)*factor
-            self._draw_text(painter, QRectF(point.x()-width/2, point.y()+S(7)*factor, width, S(22)*factor),
-                            Qt.AlignHCenter | Qt.AlignTop, action.title, elide=True)
-            if action.id in self.favorites:
-                painter.setPen(QColor(blue))
-                painter.setFont(make_font(9*factor))
-                painter.drawText(QRectF(point.x()+S(17)*factor, point.y()-S(25)*factor,
-                                       S(18)*factor, S(18)*factor), Qt.AlignCenter, "★")
-            painter.restore()
+                else:
+                    painter.fillPath(path, QColor(surface))
+                    painter.fillPath(self.sector_ring(slot, 1), QColor(border))
+            if shown > 0:
+                painter.setOpacity(ring_opacity*shown)
+                self._paint_item(painter, slot, path, action, index == self.hovered, style)
+            if fading > 0:
+                # 正在淡出的入口画在最上层，不再显示悬停效果。
+                painter.setOpacity(ring_opacity*fading)
+                self._paint_item(painter, slot, path, gone, False, style)
         painter.setOpacity(opacity)
         if glass is not None:
             disc = QPainterPath()

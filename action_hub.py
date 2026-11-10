@@ -2,6 +2,7 @@
 import os
 import logging
 from pathlib import Path
+import threading
 import time
 from PyQt5.QtCore import QObject, QPoint, QTimer, Qt, QEvent, pyqtSignal
 from PyQt5.QtGui import QImage, QCursor, QImageReader
@@ -63,6 +64,10 @@ class ActionHub(QObject):
     FOREGROUND_GRACE_S = 0.6
     # 前几次唤出把来源窗口与前台变化写进日志（info），确认没有把前台从原程序切走；之后降为 debug。
     PRESENT_INFO_LOGS = 5
+    # 资源管理器唤出时先等选区读取结果再显现，入口一次到位；最多等这么久（从开始读取算起，玻璃截图的耗时也计入）。
+    REVEAL_WAIT_MS = 120
+    # 前几次读取资源管理器选区把耗时写进日志（info），之后降为 debug。
+    SELECTION_INFO_LOGS = 5
 
     mouseOpened = pyqtSignal(object, object)
     mouseReleased = pyqtSignal(object)
@@ -86,8 +91,17 @@ class ActionHub(QObject):
         self._visibility_timer.setSingleShot(True)
         self._visibility_timer.setInterval(1500)
         self._visibility_timer.timeout.connect(self._selection_visibility_timeout)
+        # 暂缓显现的时限：读取超过 REVEAL_WAIT_MS 仍未返回时，先按“读取中”的入口显现。
+        self._reveal_timer = QTimer(self)
+        self._reveal_timer.setSingleShot(True)
+        self._reveal_timer.timeout.connect(self._reveal_timeout)
         self._selection_generation = 0
         self._image_suffix_cache = None
+        # 选区读取的耗时日志：已记录次数、开始读取的时刻、开始读取到轮盘显示（仍透明）所用时间、是否已超时先显现。
+        self._selection_logs = 0
+        self._selection_started = 0.0
+        self._selection_present_ms = 0.0
+        self._selection_timed_out = False
         self.settings = action_settings(controller.config)
         self.source = getattr(controller, "_action_initial_source", WindowContext())
         self.context = None
@@ -148,6 +162,8 @@ class ActionHub(QObject):
                 self.watch.start()
             elif not self.foreground.start():
                 self._polling_fallback()
+            # 启动 2 秒后在后台预加载读取选区要用的组件，第一次在资源管理器唤出时不用现等。
+            QTimer.singleShot(2000, self._prewarm_selection)
 
     def _polling_fallback(self):
         if not self.closed and not self.watch.isActive():
@@ -276,28 +292,42 @@ class ActionHub(QObject):
         self.context = ActionContext(self.source)
         self._visibility_task.cancel()
         self._visibility_timer.stop()
+        self._reveal_timer.stop()
         self._selection_generation += 1
         # 资源管理器先显示通用文件入口，后台读到选区类型后再在末尾追加对应入口；其他程序不筛选。
         explorer = self.source.executable == 'explorer.exe' and hasattr(self.native, 'selected_files')
         self.panel.selection = PENDING_SELECTION if explorer else None
         self.last_action = None
         self.panel.set_busy(False, "移动选择 · 点击执行 · 滚轮翻页 · Esc 收起")
-        self._present(point, mouse)
-        self._check_selection_visibility()
+        # 资源管理器：先在后台开始读选区（与玻璃截图同时进行），轮盘显示后保持透明，
+        # 读到结果或等满 REVEAL_WAIT_MS 再显现，避免入口先出现又消失。
+        reading = self._check_selection_visibility()
+        self._present(point, mouse, hold=reading)
+        if reading:
+            self._selection_present_ms = (time.perf_counter()-self._selection_started)*1000
+            self._reveal_timer.start(max(0, round(self.REVEAL_WAIT_MS-self._selection_present_ms)))
         self.last_show_ms = (time.perf_counter()-start)*1000
 
     def _check_selection_visibility(self):
+        """资源管理器来源时在后台读取选区类型，返回是否开始了读取；其他程序不读取，入口也不筛选。"""
         window = self.source
         reader = getattr(self.native, 'selected_files', None)
         if window.executable != 'explorer.exe' or reader is None:
-            return
+            return False
         generation, suffixes = self._selection_generation, self._image_suffixes()
         def inspect(cancel):
+            started = time.perf_counter()
             paths = reader(window, cancel)
+            read = time.perf_counter()
             # 读不到选区（桌面、多标签认不准等）时返回 None，轮盘按未知处理并显示全部入口。
-            return generation, None if paths is None else classify_selection(paths, suffixes, cancel)
+            traits = None if paths is None else classify_selection(paths, suffixes, cancel)
+            timing = ((read-started)*1000, (time.perf_counter()-read)*1000, None if paths is None else len(paths))
+            return generation, traits, timing
+        self._selection_started = time.perf_counter()
+        self._selection_timed_out = False
         self._visibility_task.start(inspect)
         self._visibility_timer.start()
+        return True
 
     def _image_suffixes(self):
         # 在主线程查询一次 Qt 支持的图片格式并缓存；后台线程只读取这份扩展名集合。
@@ -307,29 +337,86 @@ class ActionHub(QObject):
             self._image_suffix_cache = frozenset(suffixes | {'.jfif', '.jpe'})
         return self._image_suffix_cache
 
+    def _prewarm_selection(self):
+        """在后台预加载读取选区要用的组件（pywin32 的 COM 模块、Shell.Application 和分类用到的模块），
+        第一次在资源管理器唤出时少等约 90 ms。只创建 Shell 对象，不枚举也不访问任何资源管理器窗口。"""
+        if self.closed:
+            return
+        prewarm = getattr(self.native, 'prewarm_selection', None)
+        suffixes = self._image_suffixes()  # Qt 图片格式只能在主线程查询，这里顺带缓存。
+        def run():
+            started = time.perf_counter()
+            try:
+                if prewarm is not None:
+                    prewarm()
+                classify_selection((), suffixes)
+            except Exception:  # noqa: BLE001  预加载失败不影响使用，读取时照常现加载
+                log.debug("选区读取组件预加载失败", exc_info=True)
+                return
+            log.debug("选区读取组件预加载完成，用时 %.0f ms", (time.perf_counter()-started)*1000)
+        threading.Thread(target=run, name="LumiSelectionPrewarm", daemon=True).start()
+
     def _selection_visibility_ready(self, result):
         self._visibility_timer.stop()
-        generation, selection = result
+        generation, selection, timing = result
         if not self.closed and generation == self._selection_generation:
+            self._reveal_timer.stop()
+            self._log_selection(timing)
+            # 还没显现时直接换成最终入口再显现；已超时先显现的，入口淡入淡出更新。
             self.panel.update_selection(selection)
+            self.panel.release_reveal()
 
     def _selection_visibility_failed(self, message):
         self._visibility_timer.stop()
+        self._reveal_timer.stop()
+        if not self.closed:
+            self._log_selection(None, failure=message)
         self._selection_unknown()
+        self.panel.release_reveal()
 
     def _selection_visibility_timeout(self):
         self._visibility_task.cancel()
+        if not self.closed:
+            self._log_selection(None, failure=f"超过 {self._visibility_timer.interval()/1000:g} s 仍未返回")
         self._selection_unknown()
+        self.panel.release_reveal()
+
+    def _reveal_timeout(self):
+        """选区读取超过 REVEAL_WAIT_MS 仍未返回：先按“读取中”的入口显现，结果到达后入口再淡入淡出更新。"""
+        if self.closed or not self.panel.reveal_held:
+            return
+        self._selection_timed_out = True
+        self.panel.release_reveal()
+
+    def _log_selection(self, timing, failure=None):
+        """前几次读取资源管理器选区把耗时写进日志（info），之后降为 debug；用来确认显现前的等待是否明显。"""
+        level = logging.INFO if self._selection_logs < self.SELECTION_INFO_LOGS else logging.DEBUG
+        self._selection_logs += 1
+        if not log.isEnabledFor(level):
+            return
+        elapsed = (time.perf_counter()-self._selection_started)*1000
+        if failure is not None:
+            log.log(level, "资源管理器选区读取失败（%s），唤出后 %.0f ms，按未知显示全部入口", failure, elapsed)
+            return
+        read_ms, classify_ms, count = timing
+        found = "读不到选区（按未知处理）" if count is None else f"共 {count} 项"
+        if self._selection_timed_out:
+            wait = f"超过 {self.REVEAL_WAIT_MS} ms 仍未拿到结果，已先按“读取中”显示，结果到达后淡入更新"
+        else:
+            wait = (f"玻璃与显示用了 {self._selection_present_ms:.0f} ms，"
+                    f"额外等待 {max(0.0, elapsed-self._selection_present_ms):.0f} ms")
+        log.log(level, "资源管理器选区：COM 读取 %.1f ms，分类 %.1f ms，%s；唤出后 %.0f ms 拿到结果（%s）",
+                read_ms, classify_ms, found, elapsed, wait)
 
     def _selection_unknown(self):
         # 读取失败或超时按未知处理，补齐全部入口，不让入口因为读不到选区而消失。
         if not self.closed and self.panel.selection == PENDING_SELECTION:
             self.panel.update_selection(None)
 
-    def _present(self, point=None, mouse=False):
+    def _present(self, point=None, mouse=False, hold=False):
         profile = EXECUTABLES.get(self.source.executable, "general")
         before = self._foreground()
-        self.panel.present(profile, self.settings["order"], self.settings["favorites"], point, mouse)
+        self.panel.present(profile, self.settings["order"], self.settings["favorites"], point, mouse, hold=hold)
         # 轮盘不再抢前台焦点（全屏程序失焦会闪一下），按键改由面板的导航热键接收。
         self._present_at = time.monotonic()
         self._present_foreground = self._foreground()
@@ -426,6 +513,7 @@ class ActionHub(QObject):
         panel.wheel.turn_page(-1 if delta > 0 else 1)
 
     def _dismissed(self, restore):
+        self._reveal_timer.stop()
         self.mouse.panel_visible = False
         self.mouse.wheel_target = 0
         if self.panel.busy:
@@ -758,6 +846,7 @@ class ActionHub(QObject):
         self.selection.close()
         self.worker.close()
         self._visibility_timer.stop()
+        self._reveal_timer.stop()
         self._visibility_task.close()
         self.mouse.stop()
         self.panel.hide()

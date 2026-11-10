@@ -44,6 +44,8 @@ class ActionPanel(QDialog):
         self._presenting = False
         self._present_generation = 0
         self._awaiting_first_paint = False
+        # 暂缓显现：资源管理器唤出时先等选区读取结果，首帧提交后也保持透明，由 hub 调用 release_reveal 放行。
+        self._reveal_held = False
         self._retry_available = False
         self._theme_key = None
         self._hidden_at = float("-inf")
@@ -292,13 +294,15 @@ class ActionPanel(QDialog):
             # 返回事件循环后，子控件绘制及原生合成位图提交才已完成。
             QTimer.singleShot(0, lambda: self._finish_present(generation))
 
-    def present(self, profile, order, favorites, point=None, mouse=False):
+    def present(self, profile, order, favorites, point=None, mouse=False, hold=False):
         # 仍在显示或刚隐藏（换位置重定位）时，玻璃截图前要先等合成器把旧轮盘撤下。
         recent = self.isVisible() or time.monotonic()-self._hidden_at < self.GLASS_SETTLE_S
         self.close_menu()
         self._presenting = True
         self._present_generation += 1
         self._awaiting_first_paint = True
+        # hold：首帧提交后先保持透明，等 release_reveal 再显现（资源管理器先等选区读取结果，入口一次到位）。
+        self._reveal_held = bool(hold)
         # Windows 会复用上次合成位图；等首帧提交后再显现，防止反复唤出闪烁。
         self.setWindowOpacity(0)
         self.wheel.prepare_open()
@@ -322,9 +326,27 @@ class ActionPanel(QDialog):
     def _finish_present(self, generation):
         if generation != self._present_generation or not self.isVisible():
             return
+        if self._reveal_held:
+            return  # 首帧已提交，但还在等选区读取结果：继续保持透明，release_reveal 时再显现。
         self.setWindowOpacity(1)
         self.wheel.start_open()
         self._presenting = False
+
+    @property
+    def reveal_held(self):
+        """是否正在暂缓显现（窗口已显示但保持透明，等选区读取结果）。"""
+        return self._reveal_held
+
+    def release_reveal(self):
+        """结束暂缓显现。入口可能刚按读取结果换过：作废已排队的首帧回调，按当前入口重新提交一帧后再显现，
+        不会露出换入口之前的画面（首帧还没画时，这一帧就是首帧）。"""
+        if not self._reveal_held:
+            return
+        self._reveal_held = False
+        if self._presenting and self.isVisible():
+            self._present_generation += 1
+            self._awaiting_first_paint = True
+            self.update()
 
     def hideEvent(self, event):
         self._hidden_at = time.monotonic()
@@ -332,6 +354,7 @@ class ActionPanel(QDialog):
         self._present_generation += 1
         self._awaiting_first_paint = False
         self._presenting = False
+        self._reveal_held = False
         self._nav.release()
         self.close_menu()
         super().hideEvent(event)
@@ -356,7 +379,8 @@ class ActionPanel(QDialog):
         shown = {a.id for a in kept}
         added = [a for a in self.registry.applicable(self.profile, self.order, self.favorites)
                  if a.id not in shown and selection_allows(a, selection)]
-        wheel.set_items(kept + added, self.favorites)
+        # 轮盘已显现时入口淡入淡出；还没显现（仍透明）时直接切换，显现时就是最终入口。
+        wheel.set_items(kept + added, self.favorites, animate=not self._presenting)
         if hovered is not None and index < len(wheel.items) and wheel.items[index].id == hovered:
             wheel.hovered = index
             wheel.update()
