@@ -17,6 +17,8 @@ from background_tasks import LatestTask
 from photoshop_worker import run_photoshop_action
 from ui_theme import S
 
+log = logging.getLogger(__name__)
+
 CONVERSIONS = {'video_gif':'gif', 'spine_export':'spine', 'spine_bake':'bake'}
 
 
@@ -57,11 +59,16 @@ class ActionHub(QObject):
     # 看门狗时限：读取 Explorer 选区（COM）与 Photoshop / 文字处理等后台动作卡住时自动取消。
     SELECTION_TIMEOUT_MS = 5000
     WORKER_TIMEOUT_MS = 30000
+    # 轮盘不抢焦点后，唤出瞬间前台还可能变化（热键松开、来源程序切换子窗口），这段时间内只更新基准窗口。
+    FOREGROUND_GRACE_S = 0.6
+    # 前几次唤出把来源窗口与前台变化写进日志（info），确认没有把前台从原程序切走；之后降为 debug。
+    PRESENT_INFO_LOGS = 5
 
     mouseOpened = pyqtSignal(object, object)
     mouseReleased = pyqtSignal(object)
     mouseFailed = pyqtSignal(str)
     outsideClicked = pyqtSignal(object)
+    wheelForwarded = pyqtSignal(int)
 
     def __init__(self, controller, start=True, native=None):
         super().__init__()
@@ -87,6 +94,11 @@ class ActionHub(QObject):
         self.last_action = None
         self.closed = False
         self.last_show_ms = 0
+        # 前台守卫：唤出时刻与当时的前台窗口；忙碌期间切走时暂停导航热键。
+        self._present_at = float("-inf")
+        self._present_foreground = 0
+        self._nav_paused = False
+        self._present_logs = 0
         self._active_dialogs = set()
         self._rename_dialog = None
         self._conversion_dialogs = {}
@@ -113,7 +125,9 @@ class ActionHub(QObject):
         self.mouseReleased.connect(self._mouse_release)
         self.mouseFailed.connect(lambda text: controller.hud_toast.show_toast("动作台", text, duration_ms=4000))
         self.outsideClicked.connect(self._outside_clicked)
-        self.mouse = PanelMouseHook(self.mouseOpened.emit, self.mouseReleased.emit, self.mouseFailed.emit, self.outsideClicked.emit)
+        self.wheelForwarded.connect(self._wheel_forwarded)
+        self.mouse = PanelMouseHook(self.mouseOpened.emit, self.mouseReleased.emit, self.mouseFailed.emit, self.outsideClicked.emit,
+                                    wheel=self.wheelForwarded.emit)
         self.watch = QTimer(self)
         self.watch.setInterval(150)
         self.watch.timeout.connect(self._watch)
@@ -167,6 +181,50 @@ class ActionHub(QObject):
             window = self.native.snapshot()
             if window.hwnd and window.pid != os.getpid():
                 self.source = window
+        self._guard_foreground()
+
+    def _foreground(self):
+        reader = getattr(self.native, "foreground", None)
+        try:
+            return int(reader() or 0) if reader else 0
+        except Exception:  # noqa: BLE001  读取失败按未知处理
+            return 0
+
+    def _native_panel(self):
+        """轮盘是否为真实显示的原生窗口；测试里的 WA_DontShowOnScreen 面板不做前台守卫和滚轮转交。"""
+        return self.panel._native()
+
+    def _guard_foreground(self):
+        """轮盘不抢焦点，失焦收起改由这里完成：切到其他窗口时收起轮盘，忙碌时只暂停导航热键。"""
+        panel = self.panel
+        if not panel.isVisible() or not self._native_panel():
+            return
+        foreground = self._foreground()
+        if not foreground:
+            return  # 切换过程中前台可能短暂为空，等下一次通知。
+        menu = panel._menu
+        # effectiveWinId 只读取已有的原生句柄，不会像 winId 那样顺带创建窗口（PyQt5 没有 internalWinId）。
+        try:
+            menu_id = int(menu.effectiveWinId()) if menu is not None else 0
+        except RuntimeError:  # 菜单已被删除
+            menu_id = 0
+        # 来源窗口重新回到前台（例如中途短暂切到别处又切回来）同样视为没有离开。
+        allowed = {self._present_foreground, int(self.source.hwnd or 0), int(panel.effectiveWinId()), menu_id}
+        if foreground in allowed:
+            if self._nav_paused:
+                self._nav_paused = False
+                panel.set_navigation(True)
+            return
+        if time.monotonic()-self._present_at < self.FOREGROUND_GRACE_S:
+            self._present_foreground = foreground
+            return
+        if panel.busy:
+            if not self._nav_paused:
+                self._nav_paused = True
+                panel.set_navigation(False)
+            return
+        log.debug("前台已切到其他窗口 0x%X，收起轮盘", foreground)
+        panel.dismiss(False)
 
     def apply_settings(self):
         self.settings = action_settings(self.controller.config)
@@ -270,10 +328,58 @@ class ActionHub(QObject):
 
     def _present(self, point=None, mouse=False):
         profile = EXECUTABLES.get(self.source.executable, "general")
+        before = self._foreground()
         self.panel.present(profile, self.settings["order"], self.settings["favorites"], point, mouse)
-        if not self.panel.testAttribute(Qt.WA_DontShowOnScreen):
-            self.native.activate_panel(int(self.panel.winId()))
+        # 轮盘不再抢前台焦点（全屏程序失焦会闪一下），按键改由面板的导航热键接收。
+        self._present_at = time.monotonic()
+        self._present_foreground = self._foreground()
+        self._nav_paused = False
         self.mouse.panel_visible = True
+        self.mouse.wheel_target = self._wheel_target()
+        self._log_present(before)
+
+    def _wheel_target(self):
+        """系统没有开启“滚轮发给鼠标下的窗口”时，由鼠标钩子把落在轮盘上的滚轮转交给轮盘。"""
+        if not self._native_panel():
+            return 0
+        reader = getattr(self.native, "wheel_routing", None)
+        try:
+            routing = reader() if reader else None
+        except Exception:  # noqa: BLE001  读取失败按“发给焦点窗口”处理
+            routing = None
+        return 0 if routing == 2 else int(self.panel.winId())
+
+    def _log_present(self, before):
+        """前几次唤出记录来源窗口与前台变化（info），用于确认轮盘没有把前台从原程序切走；之后降为 debug。"""
+        if not self._native_panel():
+            return
+        level = logging.INFO if self._present_logs < self.PRESENT_INFO_LOGS else logging.DEBUG
+        self._present_logs += 1
+        if not log.isEnabledFor(level):
+            return
+        source, after = self.source, self._present_foreground
+        try:
+            reader = getattr(self.native, "window_class", None)
+            window_class = reader(source.hwnd) if reader else ""
+            covers = getattr(self.native, "covers_monitor", None)
+            fullscreen = bool(covers(source.hwnd)) if covers else False
+        except Exception:  # noqa: BLE001  诊断信息取不到不影响唤出
+            window_class, fullscreen = "", False
+        log.log(level, "轮盘唤出：来源 %s（类名 %s，hwnd 0x%X，铺满显示器：%s）；前台 唤出前 0x%X → 唤出后 0x%X（%s）",
+                source.executable or "?", window_class or "?", source.hwnd, "是" if fullscreen else "否",
+                before, after, "未变" if before == after else "有变化")
+        QTimer.singleShot(300, lambda: self._log_present_later(level, before))
+
+    def _log_present_later(self, level, before):
+        try:
+            if self.closed:
+                return
+            now = self._foreground()
+            log.log(level, "轮盘唤出 300 ms 后：前台 0x%X（%s），轮盘%s", now,
+                    "与唤出前一致" if now == before else "与唤出前不同",
+                    "仍在显示" if self.panel.isVisible() else "已收起")
+        except Exception:  # noqa: BLE001  定时回调里的异常不能拖垮常驻进程
+            pass
 
     def _mouse_open(self, window, point):
         if self.closed or self._blocked() or self.panel.busy:
@@ -284,9 +390,8 @@ class ActionHub(QObject):
             if (point-self.panel._opening_point).manhattanLength() < S(12):
                 self.panel.dismiss(True)
                 return
-            popup = QApplication.activePopupWidget()
-            if popup and self.panel.isAncestorOf(popup):
-                popup.close()
+            # 右键菜单是独立的 Tool 窗口（isAncestorOf 判断不到），交给面板关闭。
+            self.panel.close_menu()
             # 不走 dismissed/restore，避免先抢回旧来源的焦点再重新唤出。
             # 复用同一窗口，hide 会作废旧首帧回调，present 在新位置重新展开。
             self.panel.hide()
@@ -297,12 +402,32 @@ class ActionHub(QObject):
             self.panel.release_at(QPoint(*point))
 
     def _outside_clicked(self, point):
-        if (self.panel.isVisible() and not self.panel.busy and not self.panel._menu_open and
-                not self.panel.contains_global(QPoint(*point))):
-            self.panel.dismiss(False)
+        panel = self.panel
+        if not panel.isVisible():
+            return
+        point = QPoint(*point)
+        if panel._menu_open:
+            # 右键菜单不抢焦点：点在菜单上交给菜单，点在轮盘上由面板的事件过滤器处理；
+            # 两者之外关闭菜单，不忙时一并收起轮盘（这一下点击照常落到原程序）。
+            if panel.menu_contains(point) or panel.contains_global(point):
+                return
+            panel.close_menu()
+            if not panel.busy:
+                panel.dismiss(False)
+            return
+        if not panel.busy and not panel.contains_global(point):
+            panel.dismiss(False)
+
+    def _wheel_forwarded(self, delta):
+        """鼠标钩子转交来的滚轮：系统把滚轮发给焦点窗口时，不抢焦点的轮盘自己收不到。"""
+        panel = self.panel
+        if self.closed or not delta or not panel.isVisible() or panel.busy or panel._menu_open:
+            return
+        panel.wheel.turn_page(-1 if delta > 0 else 1)
 
     def _dismissed(self, restore):
         self.mouse.panel_visible = False
+        self.mouse.wheel_target = 0
         if self.panel.busy:
             self.cancel()
         if restore:

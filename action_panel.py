@@ -1,13 +1,15 @@
 """快捷动作只使用透明轮盘；收藏、顺序和重试通过轮盘操作。"""
 import logging
 import time
+from ctypes import wintypes
 from PyQt5.QtCore import Qt, QEvent, QPoint, QPointF, QTimer, pyqtSignal
-from PyQt5.QtGui import QCursor, QGuiApplication
-from PyQt5.QtWidgets import QDialog, QVBoxLayout, QLabel, QPushButton, QPlainTextEdit, QMenu
+from PyQt5.QtGui import QCursor, QGuiApplication, QKeyEvent
+from PyQt5.QtWidgets import QApplication, QDialog, QVBoxLayout, QLabel, QPushButton, QPlainTextEdit, QMenu
 from ui_theme import S, is_dark_mode
 from action_wheel import ActionWheel
 from action_registry import selection_allows, order_group
 import wheel_glass
+from panel_focus import WM_HOTKEY, NavigationHotkeys, ensure_no_activate, native_windows_available
 
 log = logging.getLogger(__name__)
 
@@ -34,6 +36,11 @@ class ActionPanel(QDialog):
         self.selection = None
         self.busy = False
         self._menu_open = False
+        self._menu = None
+        # 菜单打开时点在轮盘上：这一下只用来关闭菜单，配对的松开（右键还有随后的 ContextMenu）一并吞掉。
+        self._eat_click = None
+        # 轮盘不抢焦点，显示期间改用导航热键接收 Esc / Enter / 方向键 / 翻页。
+        self._nav = NavigationHotkeys()
         self._presenting = False
         self._present_generation = 0
         self._awaiting_first_paint = False
@@ -46,8 +53,13 @@ class ActionPanel(QDialog):
         self.last_glass_timing = None
         self.last_glass_ms = 0.0
         self.setWindowTitle("LumiPin · 快捷轮盘")
-        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        # 不抢焦点：全屏程序（如全屏 Spine）一失去前台就会切换显示状态，看起来就是“闪一下”。
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                            | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        # 轮盘不再是活动窗口，提示文字要显式允许在非活动窗口上显示。
+        self.setAttribute(Qt.WA_AlwaysShowToolTips)
         self.installEventFilter(self)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -85,7 +97,15 @@ class ActionPanel(QDialog):
         self.orderChanged.emit(ids)
 
     def _wheel_menu(self, pos):
+        if self._menu_open:
+            return
         menu = QMenu(self)
+        # 菜单同样不抢焦点：用置顶的 Tool 窗口代替 Popup。点菜单外由事件过滤器和 hub 负责关闭，
+        # 键盘经导航热键转发；选中后由 triggered 关闭，exec_ 照常返回所选动作。
+        menu.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                            | Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint)
+        menu.setAttribute(Qt.WA_ShowWithoutActivating)
+        menu.triggered.connect(menu.close)
         handlers = {}
         def add(label, callback, enabled=True):
             entry = menu.addAction(label)
@@ -110,11 +130,15 @@ class ActionPanel(QDialog):
         add("触发方式与设置…", self.settingsRequested.emit, not self.busy)
         menu.addSeparator()
         add("关闭轮盘", lambda: self.dismiss(True))
+        if self._native():
+            ensure_no_activate(int(menu.winId()))
+        self._menu = menu
         self._menu_open = True
         try:
             selected = menu.exec_(self.wheel.mapToGlobal(pos))
         finally:
             self._menu_open = False
+            self._menu = None
             menu.deleteLater()
         if selected in handlers:
             handlers[selected]()
@@ -124,6 +148,44 @@ class ActionPanel(QDialog):
         center, outer, _ = self.wheel.geometry_values()
         delta = QPointF(local)-center
         return delta.x()**2+delta.y()**2 <= (outer+4)**2
+
+    def menu_contains(self, point):
+        """右键菜单打开时，全局逻辑坐标 point 是否落在菜单上。"""
+        menu = self._menu
+        if menu is None or not self._menu_open:
+            return False
+        try:
+            return menu.isVisible() and menu.frameGeometry().contains(point)
+        except RuntimeError:  # 菜单已被删除
+            return False
+
+    def close_menu(self):
+        """关闭右键菜单（若打开）；exec_ 随之返回 None。"""
+        menu = self._menu
+        if menu is None:
+            return
+        try:
+            menu.close()
+        except RuntimeError:  # 菜单已被删除
+            self._menu = None
+
+    def _native(self):
+        """是否为真实的原生窗口：测试里的 WA_DontShowOnScreen 或 offscreen 平台不做原生调用。"""
+        return not self.testAttribute(Qt.WA_DontShowOnScreen) and native_windows_available()
+
+    def set_navigation(self, enabled):
+        """开启或暂停导航热键；hub 在前台切到其他程序时暂停，切回来时恢复。"""
+        if enabled and self.isVisible() and self._native():
+            hwnd = int(self.winId())
+            ensure_no_activate(hwnd)
+            self._nav.bind(hwnd)
+            self._nav.register()
+        else:
+            self._nav.release()
+
+    @property
+    def navigation_active(self):
+        return self._nav.active
 
     @staticmethod
     def _popup_screen(pos):
@@ -233,6 +295,7 @@ class ActionPanel(QDialog):
     def present(self, profile, order, favorites, point=None, mouse=False):
         # 仍在显示或刚隐藏（换位置重定位）时，玻璃截图前要先等合成器把旧轮盘撤下。
         recent = self.isVisible() or time.monotonic()-self._hidden_at < self.GLASS_SETTLE_S
+        self.close_menu()
         self._presenting = True
         self._present_generation += 1
         self._awaiting_first_paint = True
@@ -246,10 +309,14 @@ class ActionPanel(QDialog):
         self._opening_point = QPoint(pos)
         self._fit_popup(pos)
         self._prepare_glass(pos, recent)
+        if self._native():
+            # 显示前就带上 WS_EX_NOACTIVATE：弹出和点击都不会把前台从原程序抢过来。
+            ensure_no_activate(int(self.winId()))
+        # show / raise_ 对 Tool 窗口都带 SWP_NOACTIVATE；不再调用 activateWindow。
         self.show()
         self.raise_()
-        self.activateWindow()
         self.setFocus()
+        self.set_navigation(True)
         self.update()
 
     def _finish_present(self, generation):
@@ -265,6 +332,8 @@ class ActionPanel(QDialog):
         self._present_generation += 1
         self._awaiting_first_paint = False
         self._presenting = False
+        self._nav.release()
+        self.close_menu()
         super().hideEvent(event)
 
     def refresh(self):
@@ -330,31 +399,96 @@ class ActionPanel(QDialog):
             self.dismiss(False)
         super().changeEvent(event)
 
-    def eventFilter(self, obj, event):
-        if event.type() == QEvent.KeyPress:
-            key = event.key()
+    def nativeEvent(self, event_type, message):
+        # 导航热键：RegisterHotKey 绑定在轮盘窗口上，WM_HOTKEY 直接投递到这里。
+        if event_type == b"windows_generic_MSG" or event_type == "windows_generic_MSG":
+            try:
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == WM_HOTKEY and self._nav.key_for(msg.wParam) is not None:
+                    self._on_hotkey(int(msg.wParam))
+                    return True, 0
+            except Exception:  # noqa: BLE001  解析失败交给 Qt 默认处理
+                log.debug("轮盘导航热键消息解析失败", exc_info=True)
+        return super().nativeEvent(event_type, message)
+
+    def _on_hotkey(self, hotkey_id):
+        key = self._nav.key_for(hotkey_id)
+        if key is None or not self.isVisible():
+            return
+        try:
+            self._navigate(key)
+        except Exception:  # noqa: BLE001  按键处理出错不能拖垮常驻进程
+            log.exception("轮盘导航热键处理失败")
+
+    def _navigate(self, key, text="", modifiers=Qt.NoModifier):
+        """处理一次导航按键（键盘事件与导航热键共用）；返回 True 表示已处理。"""
+        menu = self._menu
+        if menu is not None and self._menu_open:
+            # 右键菜单打开时：Esc 只关菜单，上下和回车转给菜单，其余导航键忽略。
             if key == Qt.Key_Escape:
-                self.dismiss(True)
+                self.close_menu()
+            elif key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Return, Qt.Key_Enter):
+                QApplication.sendEvent(menu, QKeyEvent(QEvent.KeyPress, key, Qt.NoModifier))
+            return True
+        if key == Qt.Key_Escape:
+            self.dismiss(True)
+            return True
+        if self.busy:
+            return True
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            if self._retry_available and self.wheel.hovered < 0:
+                self.retryRequested.emit()
+            else:
+                self.run(self.wheel.hovered)
+            return True
+        if key in (Qt.Key_Down, Qt.Key_Up, Qt.Key_Left, Qt.Key_Right):
+            step = 1 if key in (Qt.Key_Down, Qt.Key_Right) else -1
+            self.wheel.select_index(max(0, min(len(self.wheel.items)-1, self.wheel.hovered+step)))
+            return True
+        if key in (Qt.Key_PageDown, Qt.Key_PageUp):
+            self.wheel.turn_page(1 if key == Qt.Key_PageDown else -1)
+            return True
+        # 字母、空格及 Ctrl+F 不再隐式打开另一种动作界面。
+        if text.isprintable() or key == Qt.Key_F and modifiers & Qt.ControlModifier:
+            return True
+        return False
+
+    def _filter_menu_click(self, kind, event):
+        """菜单打开时点在轮盘上：这一下只关闭菜单，配对的松开与右键菜单事件一并吞掉。"""
+        if kind in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick):
+            if self._menu_open:
+                self._eat_click = event.button()
+                self.close_menu()
                 return True
-            if self.busy:
+            self._eat_click = None
+            return False
+        if kind == QEvent.MouseMove:
+            return self._menu_open
+        if self._eat_click is None:
+            return False
+        if kind == QEvent.MouseButtonRelease:
+            if event.button() != self._eat_click:
+                return False
+            if self._eat_click != Qt.RightButton:
+                self._eat_click = None
+            return True
+        # ContextMenu：只吞右键松开后紧跟的那一次。
+        if self._eat_click == Qt.RightButton:
+            self._eat_click = None
+            return True
+        return False
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        if kind == QEvent.KeyPress:
+            if self._navigate(event.key(), event.text(), event.modifiers()):
                 return True
-            if key in (Qt.Key_Return, Qt.Key_Enter):
-                if self._retry_available and self.wheel.hovered < 0:
-                    self.retryRequested.emit()
-                else:
-                    self.run(self.wheel.hovered)
-                return True
-            if key in (Qt.Key_Down, Qt.Key_Up, Qt.Key_Left, Qt.Key_Right):
-                step = 1 if key in (Qt.Key_Down, Qt.Key_Right) else -1
-                self.wheel.select_index(max(0, min(len(self.wheel.items)-1, self.wheel.hovered+step)))
-                return True
-            if key in (Qt.Key_PageDown, Qt.Key_PageUp):
-                self.wheel.turn_page(1 if key == Qt.Key_PageDown else -1)
-                return True
-            # 字母、空格及 Ctrl+F 不再隐式打开另一种动作界面。
-            if event.text().isprintable() or key == Qt.Key_F and event.modifiers() & Qt.ControlModifier:
-                return True
+        elif kind in self._MENU_CLICK_EVENTS and self._filter_menu_click(kind, event):
+            return True
         return super().eventFilter(obj, event)
+
+    _MENU_CLICK_EVENTS = (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick, QEvent.MouseButtonRelease,
+                          QEvent.MouseMove, QEvent.ContextMenu)
 
 
 class ActionTextResult(QDialog):

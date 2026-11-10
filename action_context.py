@@ -29,6 +29,11 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("value", INPUTUNION)]
 
 
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD)]
+
+
 def parse_shortcut(sequence):
     parts = [p.strip().upper() for p in sequence.split("+")]
     modifier = {"CTRL": 0x11, "ALT": 0x12, "SHIFT": 0x10, "WIN": 0x5B}
@@ -76,7 +81,13 @@ class WindowsInput:
             ("IsWindow", [wintypes.HWND], wintypes.BOOL),
             ("SetForegroundWindow", [wintypes.HWND], wintypes.BOOL),
             ("BringWindowToTop", [wintypes.HWND], wintypes.BOOL),
-            ("AttachThreadInput", [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL], wintypes.BOOL),
+            ("WindowFromPoint", [wintypes.POINT], wintypes.HWND),
+            ("GetAncestor", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+            ("GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+            ("GetWindowRect", [wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL),
+            ("MonitorFromWindow", [wintypes.HWND, wintypes.DWORD], wintypes.HMONITOR),
+            ("GetMonitorInfoW", [wintypes.HMONITOR, ctypes.c_void_p], wintypes.BOOL),
+            ("SystemParametersInfoW", [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT], wintypes.BOOL),
             ("GetAsyncKeyState", [ctypes.c_int], ctypes.c_short),
             ("GetClipboardSequenceNumber", [], wintypes.DWORD),
             ("GetClipboardOwner", [], wintypes.HWND),
@@ -124,23 +135,56 @@ class WindowsInput:
         if not self.valid(window):
             return False
         if self.foreground() != window.hwnd:
-            self.activate_panel(window.hwnd)
+            self._bring_to_front(window.hwnd)
         return self.foreground() == window.hwnd
 
-    def activate_panel(self, hwnd):
-        """仅在明确唤出或执行时短暂连接输入线程，finally 保证分离。"""
-        foreground_thread = self.user.GetWindowThreadProcessId(self.foreground(), None)
-        current_thread = self.kernel.GetCurrentThreadId()
-        attached = False
-        try:
-            if foreground_thread and foreground_thread != current_thread:
-                attached = bool(self.user.AttachThreadInput(foreground_thread, current_thread, True))
-            self.user.BringWindowToTop(hwnd)
-            self.user.SetForegroundWindow(hwnd)
-        finally:
-            if attached:
-                self.user.AttachThreadInput(foreground_thread, current_thread, False)
+    def _bring_to_front(self, hwnd):
+        """把窗口切回前台：只用 BringWindowToTop + SetForegroundWindow，不再连接输入线程（AttachThreadInput）。
+
+        轮盘不抢焦点后来源窗口通常一直在前台，这里基本不会真正切换；系统不允许时如实返回 False。
+        """
+        self.user.BringWindowToTop(hwnd)
+        self.user.SetForegroundWindow(hwnd)
         return self.foreground() == hwnd
+
+    def wheel_routing(self):
+        """读取滚轮路由（SPI_GETMOUSEWHEELROUTING）：2 表示滚轮发给鼠标下的窗口；读取失败返回 None。"""
+        value = wintypes.UINT()
+        try:
+            if self.user.SystemParametersInfoW(0x201C, 0, ctypes.byref(value), 0):
+                return int(value.value)
+        except (OSError, ctypes.ArgumentError):
+            pass
+        return None
+
+    def window_class(self, hwnd):
+        """窗口类名（诊断日志用）；取不到时返回空字符串。"""
+        if not hwnd:
+            return ""
+        buffer = ctypes.create_unicode_buffer(256)
+        try:
+            length = self.user.GetClassNameW(hwnd, buffer, 256)
+        except (OSError, ctypes.ArgumentError):
+            return ""
+        return buffer.value[:length] if length > 0 else ""
+
+    def covers_monitor(self, hwnd):
+        """窗口是否铺满所在显示器（全屏程序通常如此，诊断日志用）。"""
+        if not hwnd:
+            return False
+        rect = wintypes.RECT()
+        info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+        try:
+            if not self.user.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return False
+            monitor = self.user.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+            if not monitor or not self.user.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                return False
+        except (OSError, ctypes.ArgumentError):
+            return False
+        screen = info.rcMonitor
+        return (rect.left <= screen.left and rect.top <= screen.top
+                and rect.right >= screen.right and rect.bottom >= screen.bottom)
 
     def modifiers_down(self):
         return any(self.user.GetAsyncKeyState(k) & 0x8000 for k in (0x10, 0x11, 0x12, 0x5B, 0x5C))

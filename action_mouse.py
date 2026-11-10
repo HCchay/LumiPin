@@ -11,14 +11,17 @@ import input_hook_client
 
 
 class PanelMouseHook:
-    def __init__(self, opened, released, failed, outside=lambda point: None):
+    def __init__(self, opened, released, failed, outside=lambda point: None, wheel=lambda delta: None):
         # _bridge 必须最先设置：下面给属性赋值时会触发状态同步。
         self._bridge = None
         self.opened, self.released, self.failed = opened, released, failed
         self.outside = outside
+        self.wheel = wheel
         self._settings = {}
         self._enabled = True
         self._panel_visible = False
+        # 系统把滚轮发给焦点窗口时，落在这个窗口（轮盘）上的滚轮由钩子转交；0 表示不转交。
+        self._wheel_target = 0
         self.stopped = threading.Event()
         self.ready = threading.Event()
         self.thread_id = 0
@@ -26,7 +29,7 @@ class PanelMouseHook:
         self.gesture = MouseGesture()
         self.source = None
 
-    # 以下三个属性在独立钩子进程模式下需要同步给子进程；值不变时不产生通信。
+    # 以下四个属性在独立钩子进程模式下需要同步给子进程；值不变时不产生通信。
     @property
     def settings(self):
         return self._settings
@@ -54,6 +57,17 @@ class PanelMouseHook:
     def panel_visible(self, value):
         if self._panel_visible != value:
             self._panel_visible = value
+            self._sync()
+
+    @property
+    def wheel_target(self):
+        return self._wheel_target
+
+    @wheel_target.setter
+    def wheel_target(self, value):
+        value = int(value or 0)
+        if self._wheel_target != value:
+            self._wheel_target = value
             self._sync()
 
     def _sync(self):
@@ -89,6 +103,8 @@ class PanelMouseHook:
             self.released(tuple(message[1]))
         elif kind == "outside":
             self.outside(tuple(message[1]))
+        elif kind == "wheel":
+            self.wheel(int(message[1]))
 
     def _run(self):
         native = WindowsInput()
@@ -113,6 +129,12 @@ class PanelMouseHook:
                 if message == 0x200 and not self.gesture.right:
                     return user.CallNextHookEx(hook, code, message, pointer)
                 event = ctypes.cast(pointer, ctypes.POINTER(MOUSE)).contents
+                target = self._wheel_target
+                if message == 0x20A and target and self.panel_visible:
+                    # 与独立钩子进程一致：落在轮盘上的滚轮转交给轮盘翻页（合成输入同样转交）。
+                    if int(user.GetAncestor(user.WindowFromPoint(event.point), 2) or 0) == target:
+                        self.wheel(ctypes.c_short(event.data >> 16).value)
+                        return 1
                 if not event.flags & 1:  # 合成输入（包括补发普通右键）不再参与识别。
                     names = {0x200: "move", 0x204: "right_down", 0x205: "right_up",
                              0x207: "side_down", 0x208: "side_up",

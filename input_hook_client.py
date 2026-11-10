@@ -135,6 +135,8 @@ class InputHookBridge:
             state["panel"] = {
                 "enabled": bool(panel.enabled),
                 "panel_visible": bool(panel.panel_visible),
+                # 系统把滚轮发给焦点窗口时，落在这个窗口（轮盘）上的滚轮由钩子转交；0 表示不转交。
+                "wheel_target": int(getattr(panel, "wheel_target", 0) or 0),
                 "settings": {
                     "mouse_button": settings.get("mouse_button"),
                     "right_drag": bool(settings.get("right_drag")),
@@ -343,7 +345,7 @@ class InputHookBridge:
             if explorer is not None and not info.get("mouse"):
                 explorer.error = "鼠标钩子注册失败"
             return
-        target = {"open": "panel", "release": "panel", "outside": "panel",
+        target = {"open": "panel", "release": "panel", "outside": "panel", "wheel": "panel",
                   "double_ctrl": "keyboard", "ctrl_g": "keyboard",
                   "explorer_middle": "explorer"}.get(kind)
         consumer = consumers.get(target) if target else None

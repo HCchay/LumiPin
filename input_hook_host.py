@@ -314,6 +314,8 @@ class HookHost:
             return False
         panel = state.get("panel")
         swallow = False
+        if panel is not None and message == 0x20A and self._wheel_to_panel(panel, event):
+            return True
         if panel is not None and not (message == 0x200 and not self.gesture.right):
             swallow = self._panel(panel, state.get("main_pid", self.main_pid), message, event, point)
         if not swallow and message == 0x207:
@@ -326,6 +328,16 @@ class HookHost:
                 if name.value in ("CabinetWClass", "ExploreWClass"):
                     self.emit(("explorer_middle", point[0], point[1], int(hwnd or 0)))
         return swallow
+
+    def _wheel_to_panel(self, panel, event):
+        """系统把滚轮发给焦点窗口时，不抢焦点的轮盘自己收不到滚轮：落在轮盘上的滚轮转交主进程翻页。"""
+        target = int(panel.get("wheel_target") or 0)
+        if not target or not panel.get("panel_visible"):
+            return False
+        if int(user32.GetAncestor(user32.WindowFromPoint(event.pt), 2) or 0) != target:
+            return False
+        self.emit(("wheel", ctypes.c_short(event.mouseData >> 16).value))
+        return True
 
     def _panel(self, panel, main_pid, message, event, point):
         if event.flags & LLMHF_INJECTED:  # 合成输入（包括补发普通右键）不再参与识别。
