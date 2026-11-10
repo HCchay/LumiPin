@@ -151,8 +151,10 @@ class _DataAssertions:
 # 真实样例（文件不存在时跳过）
 # ---------------------------------------------------------------------------
 class _SampleChecks(_DataAssertions):
-    """样例测试的公共部分；子类给出 PATH / FORMAT / KEYS / KINDS。"""
-    PATH = FORMAT = KEYS = KINDS = None
+    """样例测试的公共部分；子类给出 PATH / FORMAT / SIZE / KEYS / KINDS。
+    样例是日常在用的 Spine 工程，重新导出后内容会变：往返与速度检查照常运行，
+    写死的计数只在文件大小仍等于 SIZE（记录计数时那一版）时核对。"""
+    PATH = FORMAT = SIZE = KEYS = KINDS = None
 
     @classmethod
     def setUpClass(cls):
@@ -166,8 +168,19 @@ class _SampleChecks(_DataAssertions):
     def test_load_roundtrip_and_speed(self):
         data, seconds = self.load()
         self.assertLess(seconds, 0.5)
-        self.assertEqual((data.format, data.version, data.fps), (self.FORMAT, '3.8.84', 60.0))
+        self.assertEqual(data.format, self.FORMAT)
+        self.assertTrue(data.version.startswith('3.8.'), data.version)
         self.assertEqual(data.encode(), self.raw)
+        for anim in data.animations:
+            for channel in anim.channels:
+                self.assertEqual(len(channel.curves), len(channel))
+                self.assertIsNone(channel.curves[-1])
+
+    def test_recorded_counts(self):
+        if len(self.raw) != self.SIZE:
+            self.skipTest(f'样例已重新导出（现 {len(self.raw)} 字节，记录计数时为 {self.SIZE} 字节），跳过写死的计数检查')
+        data, _ = self.load()
+        self.assertEqual((data.version, data.fps), ('3.8.84', 60.0))
         self.assertEqual((len(data.bones), len(data.slots), len(data.attachments)), (21, 21, 21))
         self.assertEqual(collections.Counter(att.type for att in data.attachments), {'region': 19, 'mesh': 2})
         self.assertEqual(data.skins, ['default'])
@@ -177,8 +190,6 @@ class _SampleChecks(_DataAssertions):
         for anim in data.animations:
             for channel in anim.channels:
                 kinds[channel.kind] += len(channel)
-                self.assertEqual(len(channel.curves), len(channel))
-                self.assertIsNone(channel.curves[-1])
         self.assertEqual(kinds, self.KINDS)
 
     def test_full_commit_keeps_bytes(self):
@@ -199,6 +210,7 @@ class SampleBinaryTest(_SampleChecks, unittest.TestCase):
     """pet_lottery.skel.bytes（v10，3.8.84 二进制，48 672 字节）。"""
     PATH = _SAMPLE_BIN
     FORMAT = 'binary'
+    SIZE = 48672
     KEYS = 3797
     KINDS = {'rotate': 1734, 'translate': 1961, 'color': 66, 'attachment': 36}
 
@@ -208,6 +220,7 @@ class SampleJsonTest(_SampleChecks, unittest.TestCase):
     """pet_lottery.json（v10，3.8.84 压缩单行 JSON，140 107 字节）。"""
     PATH = _SAMPLE_JSON
     FORMAT = 'json'
+    SIZE = 140107
     KEYS = 3801
     KINDS = {'rotate': 1735, 'translate': 1963, 'color': 66, 'attachment': 37}
 
