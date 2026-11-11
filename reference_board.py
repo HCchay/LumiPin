@@ -5,20 +5,34 @@ from pathlib import Path
 import shutil
 import uuid
 
-from PyQt5.QtCore import QBuffer, QEvent, QIODevice, QPoint, QPointF, QRectF, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPen
+from PyQt5.QtCore import QBuffer, QEvent, QIODevice, QPoint, QPointF, QRect, QRectF, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPainterPathStroker, QPen
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QFileDialog, QGraphicsItem, QGraphicsObject, QGraphicsScene, QGraphicsView,
     QHBoxLayout, QInputDialog, QLabel, QMessageBox, QShortcut, QSizeGrip, QUndoCommand, QUndoStack, QVBoxLayout,
 )
 from pro_features import ProHudDialog, RecorderVectorButton
-from ui_theme import S, is_dark_mode
+from ui_theme import S, SF, is_dark_mode, ui_scale
 from reference_document import load_document, save_document, MAX_IMAGE_BYTES
 from reference_layout import pack_for_viewport
 from background_tasks import LatestTask
 from reference_export import export_png
 from reference_jobs import ReferenceJobs
 from reference_preview import DetailCache, THUMB_BUDGET, decode_preview as decode_image
+from reference_annotations import (
+    ANNOTATION_TOOLS,
+    ReferenceAnnotationBar,
+    ReferenceAnnotationItem,
+    ReferencePaletteBar,
+    VectorTextEditorPopup,
+    apply_shift_constraint,
+    bind_annotation_anchors,
+    build_callout_bubble_path,
+    default_callout_tip,
+    effective_callout_tip,
+    measure_text_layout,
+    sync_annotations_with_image_transforms,
+)
 from task_control import TaskCancelled, check_cancelled
 from actions_bar import MacVectorMenu
 
@@ -130,17 +144,74 @@ class ReferenceView(QGraphicsView):
         self.board = board
         self.setFrameShape(QGraphicsView.NoFrame)
         self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
-        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setTransformationAnchor(QGraphicsView.NoAnchor)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
         self.setDragMode(QGraphicsView.RubberBandDrag)
         self.setAcceptDrops(True)
+        self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self._pan = None
+        self._wheel_anchor = None
         self._before = None
+        self._before_img_transforms = None
+        self._before_ann_map = None
         self._space = False
         self._group_drag = None
+        self._handle_drag = None
+        self._callout_body_drag = None
+        self._callout_draft = None
+        self._drawing_item = None
+        self._draw_before = None
+        self._erasing = False
+        self._erase_before = None
+        self._erased_any = False
+        self._last_erase_pt = None
+        self._suppress_next_context_menu = False
         self._drop_items = ()
         self._drop_target = None
+
+    def apply_tool_cursor(self):
+        if self._space:
+            self.setCursor(Qt.OpenHandCursor)
+            return
+        tool = getattr(self.board, 'active_tool', 'select')
+        if tool == 'select':
+            self.setDragMode(QGraphicsView.RubberBandDrag)
+            self.unsetCursor()
+            self.viewport().unsetCursor()
+        elif tool == 'text':
+            self.setDragMode(QGraphicsView.NoDrag)
+            is_callout = hasattr(self.board, 'palette_bar') and self.board.palette_bar.text_backdrop == 'callout'
+            self.viewport().setCursor(Qt.CrossCursor if is_callout else Qt.IBeamCursor)
+        elif tool == 'eraser':
+            self.setDragMode(QGraphicsView.NoDrag)
+            self.viewport().setCursor(Qt.PointingHandCursor)
+        else:
+            self.setDragMode(QGraphicsView.NoDrag)
+            self.viewport().setCursor(Qt.CrossCursor)
+
+    def cancel_active_stroke(self):
+        if self._callout_draft is not None:
+            self._callout_draft = None
+            self.viewport().update()
+        self._callout_body_drag = None
+        if self._drawing_item is not None:
+            self.scene().removeItem(self._drawing_item)
+            self._drawing_item.deleteLater()
+            self._drawing_item = None
+            self._draw_before = None
+        if self._erasing:
+            self._erasing = False
+            self._last_erase_pt = None
+            if self._erased_any and self._erase_before is not None:
+                self.board.apply_board_state(self._erase_before['items'], self._erase_before['annotations'])
+            self._erase_before = None
+            self._erased_any = False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self.board, '_reposition_floating_bars'):
+            self.board._reposition_floating_bars()
 
     def drawBackground(self, painter, rect):
         dark = is_dark_mode()
@@ -189,6 +260,45 @@ class ReferenceView(QGraphicsView):
         return not remove
 
     def drawForeground(self, painter, rect):
+        if self._callout_draft is not None:
+            press_vp, press_scene, cur_scene = self._callout_draft
+            cur_vp = self.mapFromScene(cur_scene)
+            if math.hypot(cur_vp.x() - press_vp.x(), cur_vp.y() - press_vp.y()) >= S(5):
+                fs = self.board._ui_px_to_scene(self.board.palette_bar.current_font_size)
+                _, _, _, box, rad = measure_text_layout('  #FFFFFF  ', fs, cur_scene, backdrop='callout')
+                preview_path = build_callout_bubble_path(box, rad, press_scene, fs)
+                painter.save()
+                painter.setRenderHint(QPainter.Antialiasing, True)
+                painter.fillPath(preview_path.translated(fs * 0.03, fs * 0.13), QColor(0, 0, 0, 56))
+                col = QColor(self.board.palette_bar.current_color)
+                col.setAlpha(215)
+                painter.fillPath(preview_path, col)
+                painter.restore()
+
+        if (
+            hasattr(self.board, 'text_editor')
+            and self.board.text_editor.isVisible()
+            and self.board.palette_bar.text_backdrop == 'callout'
+            and self.board._editing_text_state is not None
+        ):
+            ed_geom = self.board.text_editor.geometry()
+            vp_tl = self.viewport().mapFrom(self.board.view, ed_geom.topLeft())
+            ed_scene_rc = self.mapToScene(QRect(vp_tl, ed_geom.size())).boundingRect()
+            fs = self.board._ui_px_to_scene(self.board.palette_bar.current_font_size)
+            ctx = self.board._editing_text_state
+            if ctx[0] == 'new':
+                callout_tip = ctx[3] if len(ctx) > 3 else None
+                tip_scene = callout_tip if callout_tip is not None else default_callout_tip(ed_scene_rc, fs)
+            else:
+                tip_scene = ctx[1].callout_box_and_tip()[2]
+            rad = SF(7.5) / max(0.02, self.transform().m11())
+            live_path = build_callout_bubble_path(ed_scene_rc, rad, tip_scene, fs)
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.fillPath(live_path.translated(fs * 0.03, fs * 0.13), QColor(0, 0, 0, 68))
+            painter.fillPath(live_path, QColor(self.board.palette_bar.current_color))
+            painter.restore()
+
         if self.scene().items():
             return
         painter.save()
@@ -204,26 +314,125 @@ class ReferenceView(QGraphicsView):
         painter.drawText(area.adjusted(15, 38, -15, 38), Qt.AlignCenter, '也可粘贴图片，或从 LumiPin 截图与贴图加入')
         painter.restore()
 
+    def _erase_at(self, scene_pt, prev_pt=None):
+        # 按自上而下顺序擦除命中的标注图元；支持连续扫掠路径相交，快速划过细边框也不漏判
+        zoom = max(0.02, self.transform().m11())
+        tol = 8.0 / zoom
+        sweep = QPainterPath()
+        if prev_pt is not None and math.hypot(scene_pt.x() - prev_pt.x(), scene_pt.y() - prev_pt.y()) > 1e-4:
+            seg = QPainterPath(prev_pt)
+            seg.lineTo(scene_pt)
+            stroker = QPainterPathStroker()
+            stroker.setWidth(tol * 2.0)
+            stroker.setCapStyle(Qt.RoundCap)
+            sweep = stroker.createStroke(seg)
+        else:
+            sweep.addEllipse(scene_pt, tol, tol)
+        for item in self.scene().items(Qt.DescendingOrder):
+            if not isinstance(item, ReferenceAnnotationItem):
+                continue
+            local_sweep = item.mapFromScene(sweep)
+            if item.hit_point(scene_pt, zoom) or item.shape().intersects(local_sweep):
+                self.scene().removeItem(item)
+                item.deleteLater()
+                self._erased_any = True
+
     def mousePressEvent(self, event):
         self._drop_items = ()
         self._set_drop_target(None)
-        item = None
+        if hasattr(self.board, 'text_editor') and self.board.text_editor.isVisible():
+            self.board.text_editor.commit()
+            event.accept()
+            return
         if event.button() == Qt.MiddleButton or (self._space and event.button() == Qt.LeftButton):
             self._pan = event.pos()
             self.setCursor(Qt.ClosedHandCursor)
             event.accept()
             return
-        self._before = self.board.item_states()
+
+        active_tool = getattr(self.board, 'active_tool', 'select')
+        scene_pt = self.mapToScene(event.pos())
+
+        if active_tool != 'select':
+            if event.button() == Qt.RightButton:
+                self.cancel_active_stroke()
+                self._suppress_next_context_menu = True
+                self.board.set_active_tool('select')
+                event.accept()
+                return
+            if event.button() != Qt.LeftButton:
+                event.accept()
+                return
+            if active_tool == 'text':
+                hit = self.itemAt(event.pos())
+                if isinstance(hit, ReferenceAnnotationItem) and hit.tool == 'text':
+                    self.board.edit_text_annotation(hit)
+                elif self.board.palette_bar.text_backdrop == 'callout':
+                    self._callout_draft = (QPoint(event.pos()), scene_pt, scene_pt)
+                else:
+                    self.board.begin_new_text_annotation(event.pos(), scene_pt)
+                event.accept()
+                return
+            if active_tool == 'eraser':
+                self._erase_before = self.board.board_snapshot()
+                self._erased_any = False
+                self._erasing = True
+                self._last_erase_pt = scene_pt
+                self._erase_at(scene_pt)
+                event.accept()
+                return
+            if active_tool in ANNOTATION_TOOLS:
+                self._draw_before = self.board.board_snapshot()
+                self.scene().clearSelection()
+                self._drawing_item = self.board.create_drawing_annotation(active_tool, scene_pt)
+                event.accept()
+                return
+
+        item = None
         if event.button() == Qt.LeftButton:
-            members = self.group_at_header(self.mapToScene(event.pos()))
+            sel_anns = self.board.selected_annotation_items()
+            if len(sel_anns) == 1 and not self.board.selected_image_items():
+                ann = sel_anns[0]
+                hid = ann.handle_at(ann.mapFromScene(scene_pt), self.transform().m11())
+                if hid != ReferenceAnnotationItem.HANDLE_NONE:
+                    self._before = self.board.board_snapshot()
+                    self._handle_drag = (ann, hid)
+                    event.accept()
+                    return
+
+            if not (event.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)):
+                hit_ann = self.itemAt(event.pos())
+                if (
+                    isinstance(hit_ann, ReferenceAnnotationItem)
+                    and hit_ann.tool == 'text'
+                    and hit_ann.backdrop == 'callout'
+                    and (not hit_ann.isSelected() or len(self.scene().selectedItems()) == 1)
+                ):
+                    if not hit_ann.isSelected():
+                        self.scene().clearSelection()
+                        hit_ann.setSelected(True)
+                    hit_ann.bake_pos()
+                    self._before = self.board.board_snapshot()
+                    self._callout_body_drag = (hit_ann, scene_pt, QPointF(hit_ann.start), False)
+                    event.accept()
+                    return
+
+        self._before = self.board.board_snapshot()
+        self._before_img_transforms = self.board._image_transform_map()
+        self._before_ann_map = {a['id']: a for a in self._before['annotations']}
+        if event.button() == Qt.LeftButton:
+            members = self.group_at_header(scene_pt)
             if members:
-                if self.select_group(members,event.modifiers()):
-                    self._group_drag = (self.mapToScene(event.pos()), [(i,QPointF(i.pos())) for i in self.scene().selectedItems()])
+                if self.select_group(members, event.modifiers()):
+                    self._group_drag = (
+                        scene_pt,
+                        [(i, QPointF(i.pos())) for i in self.scene().selectedItems()],
+                    )
                 event.accept()
                 return
             item = self.itemAt(event.pos())
-            if isinstance(item,ReferenceItem) and item.group_id:
-                if not self.select_group(self.board.groups()[item.group_id],event.modifiers()):
+            if isinstance(item, ReferenceItem) and item.group_id:
+                if not self.select_group(self.board.groups()[item.group_id], event.modifiers()):
                     event.accept()
                     return
                 # 组已按 Ctrl 语义处理选择，避免 Qt 再把被点中的单张取消选中。
@@ -233,9 +442,9 @@ class ReferenceView(QGraphicsView):
         super().mousePressEvent(event)
         if (event.button() == Qt.LeftButton and isinstance(item, ReferenceItem)
                 and not item.group_id and item._resize_origin is None):
-            selected = self.scene().selectedItems()
-            if selected and all(not member.group_id for member in selected):
-                self._drop_items = tuple(member.uid for member in selected)
+            selected_imgs = self.board.selected_image_items()
+            if selected_imgs and all(not member.group_id for member in selected_imgs):
+                self._drop_items = tuple(member.uid for member in selected_imgs)
 
     def _set_drop_target(self, group_id):
         if group_id != self._drop_target:
@@ -243,14 +452,6 @@ class ReferenceView(QGraphicsView):
             self.viewport().update()
 
     def mouseMoveEvent(self, event):
-        if self._group_drag is not None:
-            start, positions = self._group_drag
-            delta = self.mapToScene(event.pos())-start
-            for item,position in positions:
-                item.setPos(position+delta)
-            self.viewport().update()
-            event.accept()
-            return
         if self._pan is not None:
             delta = event.pos()-self._pan
             self._pan = event.pos()
@@ -258,7 +459,96 @@ class ReferenceView(QGraphicsView):
             self.verticalScrollBar().setValue(self.verticalScrollBar().value()-delta.y())
             event.accept()
             return
+        if self._callout_draft is not None:
+            press_vp, press_scene, _ = self._callout_draft
+            self._callout_draft = (press_vp, press_scene, self.mapToScene(event.pos()))
+            self.viewport().update()
+            event.accept()
+            return
+        if self._callout_body_drag is not None:
+            ann, origin_scene, orig_start, moved = self._callout_body_drag
+            delta = self.mapToScene(event.pos()) - origin_scene
+            if not moved and math.hypot(delta.x(), delta.y()) * max(0.1, self.transform().m11()) < 2.0:
+                event.accept()
+                return
+            self._callout_body_drag = (ann, origin_scene, orig_start, True)
+            ann.prepareGeometryChange()
+            ann.start = orig_start + delta
+            ann.invalidate_backdrop_cache()
+            ann.update()
+            event.accept()
+            return
+        if self._drawing_item is not None:
+            scene_pt = self.mapToScene(event.pos())
+            ann = self._drawing_item
+            shift = bool(event.modifiers() & Qt.ShiftModifier)
+            ann.prepareGeometryChange()
+            if ann.tool in ('pencil', 'marker'):
+                min_step = 1.5 / max(0.1, self.transform().m11())
+                if not ann.points or math.hypot(scene_pt.x() - ann.points[-1].x(), scene_pt.y() - ann.points[-1].y()) >= min_step:
+                    ann.points.append(scene_pt)
+                ann.end = scene_pt
+            else:
+                constraint_tool = 'arrow' if ann.tool == 'serial' else ann.tool
+                ann.end = apply_shift_constraint(constraint_tool, ann.start, scene_pt) if shift else scene_pt
+            ann.invalidate_backdrop_cache()
+            ann.update()
+            event.accept()
+            return
+        if self._erasing:
+            cur_pt = self.mapToScene(event.pos())
+            self._erase_at(cur_pt, self._last_erase_pt)
+            self._last_erase_pt = cur_pt
+            event.accept()
+            return
+        if self._handle_drag is not None:
+            ann, hid = self._handle_drag
+            ann.move_handle(hid, ann.mapFromScene(self.mapToScene(event.pos())), bool(event.modifiers() & Qt.ShiftModifier))
+            event.accept()
+            return
+        if self._group_drag is not None:
+            start, positions = self._group_drag
+            delta = self.mapToScene(event.pos())-start
+            for item, position in positions:
+                item.setPos(position+delta)
+            if self._before_img_transforms is not None and self._before_ann_map is not None:
+                sync_annotations_with_image_transforms(
+                    self._before_img_transforms,
+                    self.board._image_transform_map(),
+                    self._before_ann_map,
+                    self.board.annotation_items(),
+                )
+            self.viewport().update()
+            event.accept()
+            return
+
+        if getattr(self.board, 'active_tool', 'select') != 'select':
+            event.accept()
+            return
+
         super().mouseMoveEvent(event)
+        if event.buttons() & Qt.LeftButton and self._before_img_transforms is not None and self._before_ann_map is not None:
+            sync_annotations_with_image_transforms(
+                self._before_img_transforms,
+                self.board._image_transform_map(),
+                self._before_ann_map,
+                self.board.annotation_items(),
+            )
+        elif not event.buttons() and not self._space:
+            sel_anns = self.board.selected_annotation_items()
+            if len(sel_anns) == 1 and not self.board.selected_image_items():
+                ann = sel_anns[0]
+                hid = ann.handle_at(ann.mapFromScene(self.mapToScene(event.pos())), self.transform().m11())
+                if hid in (ReferenceAnnotationItem.HANDLE_TL, ReferenceAnnotationItem.HANDLE_BR):
+                    self.viewport().setCursor(Qt.SizeFDiagCursor)
+                elif hid in (ReferenceAnnotationItem.HANDLE_TR, ReferenceAnnotationItem.HANDLE_BL):
+                    self.viewport().setCursor(Qt.SizeBDiagCursor)
+                elif hid in (ReferenceAnnotationItem.HANDLE_START, ReferenceAnnotationItem.HANDLE_END):
+                    self.viewport().setCursor(Qt.CrossCursor)
+                else:
+                    self.viewport().unsetCursor()
+            else:
+                self.viewport().unsetCursor()
         if self._drop_items:
             self._set_drop_target(self.board.group_at(self.mapToScene(event.pos())))
         if self.board.groups():
@@ -267,7 +557,67 @@ class ReferenceView(QGraphicsView):
     def mouseReleaseEvent(self, event):
         if self._pan is not None:
             self._pan = None
-            self.unsetCursor()
+            self.apply_tool_cursor()
+            event.accept()
+            return
+        if self._callout_draft is not None and event.button() == Qt.LeftButton:
+            press_vp, press_scene, _ = self._callout_draft
+            self._callout_draft = None
+            release_vp = event.pos()
+            release_scene = self.mapToScene(release_vp)
+            self.viewport().update()
+            if math.hypot(release_vp.x() - press_vp.x(), release_vp.y() - press_vp.y()) >= S(6):
+                self.board.begin_new_text_annotation(release_vp, release_scene, callout_tip=press_scene)
+            else:
+                self.board.begin_new_text_annotation(press_vp, press_scene, callout_tip=None)
+            event.accept()
+            return
+        if self._callout_body_drag is not None and event.button() == Qt.LeftButton:
+            ann, _, _, moved = self._callout_body_drag
+            self._callout_body_drag = None
+            if moved:
+                bind_annotation_anchors(ann, self.board.image_items())
+                self.board.record_board_change(self._before, '移动气泡框')
+            self._before = None
+            event.accept()
+            return
+        if self._drawing_item is not None and event.button() == Qt.LeftButton:
+            ann = self._drawing_item
+            before = self._draw_before
+            self._drawing_item = None
+            self._draw_before = None
+            min_drag = 3.0 / max(0.1, self.transform().m11())
+            dist = math.hypot(ann.end.x() - ann.start.x(), ann.end.y() - ann.start.y())
+            if ann.tool in ('rect', 'ellipse', 'highlight', 'arrow', 'line') and dist < min_drag:
+                self.scene().removeItem(ann)
+                ann.deleteLater()
+            else:
+                if ann.tool == 'serial' and not ann.has_dual_anchors():
+                    ann.end = QPointF(ann.start)
+                bind_annotation_anchors(ann, self.board.image_items())
+                ann.invalidate_backdrop_cache()
+                ann.update()
+                self.board.record_board_change(before, '添加标注')
+            event.accept()
+            return
+        if self._erasing and event.button() == Qt.LeftButton:
+            self._erasing = False
+            self._last_erase_pt = None
+            if self._erased_any and self._erase_before is not None:
+                self.board.record_board_change(self._erase_before, '擦除标注')
+            self._erase_before = None
+            self._erased_any = False
+            event.accept()
+            return
+        if self._handle_drag is not None and event.button() == Qt.LeftButton:
+            ann, _ = self._handle_drag
+            self._handle_drag = None
+            bind_annotation_anchors(ann, self.board.image_items())
+            self.board.record_board_change(self._before, '调整标注')
+            self._before = None
+            event.accept()
+            return
+        if getattr(self.board, 'active_tool', 'select') != 'select':
             event.accept()
             return
         if self._group_drag is not None:
@@ -275,22 +625,53 @@ class ReferenceView(QGraphicsView):
             event.accept()
         else:
             super().mouseReleaseEvent(event)
+
+        if self._before_img_transforms is not None and self._before_ann_map is not None:
+            sync_annotations_with_image_transforms(
+                self._before_img_transforms,
+                self.board._image_transform_map(),
+                self._before_ann_map,
+                self.board.annotation_items(),
+            )
+        for ann in self.board.annotation_items():
+            if ann.pos() != QPointF(0.0, 0.0):
+                bind_annotation_anchors(ann, self.board.image_items())
+
         joined = False
         if self._before is not None and self._drop_items and event.button() == Qt.LeftButton:
-            before = {item['id']:item for item in self._before}
-            members = [item for item in self.scene().items() if item.uid in self._drop_items]
-            moved = any(item.uid in before and
-                        (item.x(),item.y()) != (before[item.uid]['x'],before[item.uid]['y']) for item in members)
+            before_items = {item['id']: item for item in self._before['items']}
+            members = [item for item in self.board.image_items() if item.uid in self._drop_items]
+            moved = any(
+                item.uid in before_items and (item.x(), item.y()) != (before_items[item.uid]['x'], before_items[item.uid]['y'])
+                for item in members
+            )
             if moved:
-                joined = self.board._assign_group(members,self.board.group_at(self.mapToScene(event.pos())))
-                if joined:self.board._selection_changed()
+                joined = self.board._assign_group(members, self.board.group_at(self.mapToScene(event.pos())))
+                if joined:
+                    self.board._selection_changed()
         self._drop_items = ()
         self._set_drop_target(None)
         if self._before is not None:
-            self.board.record_change(self._before, '加入分组' if joined else '移动或缩放图片')
+            img_changed = self.board.item_states() != self._before['items']
+            label = '加入分组' if joined else ('移动或缩放图片' if img_changed else '移动标注')
+            self.board.record_board_change(self._before, label)
             self._before = None
+        self._before_img_transforms = None
+        self._before_ann_map = None
 
     def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            hit = self.itemAt(event.pos())
+            if isinstance(hit, ReferenceAnnotationItem):
+                self._group_drag = self._before = self._handle_drag = self._callout_body_drag = None
+                if hit.tool == 'text':
+                    self.board.edit_text_annotation(hit)
+                    event.accept()
+                    return
+                if hit.tool == 'arrow':
+                    self.board.edit_arrow_label(hit)
+                    event.accept()
+                    return
         members = self.group_at_header(self.mapToScene(event.pos()))
         if members and event.button() == Qt.LeftButton:
             self.scene().clearSelection()
@@ -302,50 +683,110 @@ class ReferenceView(QGraphicsView):
         super().mouseDoubleClickEvent(event)
 
     def contextMenuEvent(self, event):
+        if self._suppress_next_context_menu:
+            self._suppress_next_context_menu = False
+            event.accept()
+            return
         members = self.group_at_header(self.mapToScene(event.pos()))
         item = self.itemAt(event.pos())
         if members:
             self.select_group(members)
-        elif isinstance(item,ReferenceItem) and not item.isSelected():
+        elif item is not None and not item.isSelected():
             self.scene().clearSelection()
             item.setSelected(True)
         self.board.show_group_menu(event.globalPos())
         event.accept()
 
     def wheelEvent(self, event):
-        factor = 1.0015 ** event.angleDelta().y()
-        selected = self.scene().selectedItems()
-        if event.modifiers() & Qt.ControlModifier and selected:
-            before = self.board.item_states()
-            for members in self.board.layout_units(selected):
-                applied = max(max(.05/i.scale() for i in members), min(factor,min(20/i.scale() for i in members)))
-                anchor = item_bounds(members).topLeft()
-                for item in members:
-                    if item.group_id:
-                        item.setPos(anchor+(item.pos()-anchor)*applied)
-                    item.setScale(item.scale()*applied)
-            self.board.record_change(before, '缩放图片')
+        dy = event.angleDelta().y()
+        if dy == 0:
+            event.accept()
+            return
+        factor = 1.0015 ** dy
+        sel_imgs = self.board.selected_image_items()
+        sel_anns = self.board.selected_annotation_items()
+        if event.modifiers() & Qt.ControlModifier and (sel_imgs or sel_anns):
+            before = self.board.board_snapshot()
+            if sel_imgs:
+                before_transforms = self.board._image_transform_map()
+                before_anns = {a['id']: a for a in before['annotations']}
+                for members in self.board.layout_units(sel_imgs):
+                    applied = max(max(.05/i.scale() for i in members), min(factor, min(20/i.scale() for i in members)))
+                    anchor = item_bounds(members).topLeft()
+                    for item in members:
+                        if item.group_id:
+                            item.setPos(anchor+(item.pos()-anchor)*applied)
+                        item.setScale(item.scale()*applied)
+                sync_annotations_with_image_transforms(
+                    before_transforms,
+                    self.board._image_transform_map(),
+                    before_anns,
+                    self.board.annotation_items(),
+                )
+                self.board.record_board_change(before, '缩放图片')
+            else:
+                bounds = QRectF()
+                for ann in sel_anns:
+                    ann.bake_pos()
+                    bounds = bounds.united(ann.visual_rect())
+                anchor = bounds.topLeft()
+                applied = max(0.5, min(2.0, factor))
+                for ann in sel_anns:
+                    ann.prepareGeometryChange()
+                    ann.start = anchor + (ann.start - anchor) * applied
+                    ann.end = anchor + (ann.end - anchor) * applied
+                    if ann.points:
+                        ann.points = [anchor + (pt - anchor) * applied for pt in ann.points]
+                    ann.width = max(0.05, min(1500.0, ann.width * applied))
+                    ann.font_size = max(0.4, min(4000.0, ann.font_size * applied))
+                    ann.invalidate_backdrop_cache()
+                    ann.update()
+                self.board.record_board_change(before, '缩放标注')
+                self.board._sync_palette_from_selection()
         else:
+            vp_pos_f = QPointF(event.posF())
+            scene_anchor = None
+            if self._wheel_anchor is not None:
+                saved_vp, saved_scene = self._wheel_anchor
+                if (saved_vp - vp_pos_f).manhattanLength() <= 0.5:
+                    proj_vp = self.viewportTransform().map(saved_scene)
+                    if abs(proj_vp.x() - vp_pos_f.x()) <= 1.5 and abs(proj_vp.y() - vp_pos_f.y()) <= 1.5:
+                        scene_anchor = saved_scene
+            if scene_anchor is None:
+                inv_tf, ok = self.viewportTransform().inverted()
+                scene_anchor = inv_tf.map(vp_pos_f) if ok else self.mapToScene(event.pos())
+                self._wheel_anchor = (QPointF(vp_pos_f), scene_anchor)
+
             zoom = self.transform().m11()
-            target = max(.02, min(8, zoom*factor))
-            self.scale(target/zoom, target/zoom)
+            target = max(.02, min(8.0, zoom * factor))
+            if abs(target - zoom) > 1e-12:
+                self.scale(target / zoom, target / zoom)
+                cur_vp = self.viewportTransform().map(scene_anchor)
+                hs = self.horizontalScrollBar()
+                vs = self.verticalScrollBar()
+                hs.setValue(hs.value() + int(round(cur_vp.x() - vp_pos_f.x())))
+                vs.setValue(vs.value() + int(round(cur_vp.y() - vp_pos_f.y())))
+            if self.board.active_tool == 'select' and self.board.selected_annotation_items():
+                self.board._sync_palette_from_selection()
         self.board.update_status()
         event.accept()
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Space:
-            self._space = True
-            self.setCursor(Qt.OpenHandCursor)
-            event.accept()
-            return
+        if event.key() == Qt.Key_Space and not event.isAutoRepeat():
+            if not (hasattr(self.board, 'text_editor') and self.board.text_editor.isVisible()):
+                self._space = True
+                self.setCursor(Qt.OpenHandCursor)
+                event.accept()
+                return
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event):
-        if event.key() == Qt.Key_Space:
-            self._space = False
-            self.unsetCursor()
-            event.accept()
-            return
+        if event.key() == Qt.Key_Space and not event.isAutoRepeat():
+            if self._space:
+                self._space = False
+                self.apply_tool_cursor()
+                event.accept()
+                return
         super().keyReleaseEvent(event)
 
     def focusOutEvent(self, event):
@@ -354,7 +795,8 @@ class ReferenceView(QGraphicsView):
         self._space = False
         self._pan = None
         self._group_drag = None
-        self.unsetCursor()
+        self._handle_drag = None
+        self.apply_tool_cursor()
         super().focusOutEvent(event)
 
     def dragEnterEvent(self, event):
@@ -379,18 +821,20 @@ class ReferenceView(QGraphicsView):
 class LayoutCommand(QUndoCommand):
     def __init__(self, board, before, after, label):
         super().__init__(label)
-        self.board, self.before, self.after = board, before, after
+        self.board = board
+        self.before = board._normalize_snapshot(before)
+        self.after = board._normalize_snapshot(after)
         self.first = True
 
     def redo(self):
         if self.first:
             self.first = False
         else:
-            self.board.apply_items(self.after)
+            self.board.apply_board_state(self.after['items'], self.after['annotations'])
         self.board.update_status()
 
     def undo(self):
-        self.board.apply_items(self.before)
+        self.board.apply_board_state(self.before['items'], self.before['annotations'])
         self.board.update_status()
 
 
@@ -426,8 +870,32 @@ class ReferenceBoard(ProHudDialog):
         self.stack.setUndoLimit(50)
         self.stack.indexChanged.connect(self.update_status)
         self._selecting_group = False
+        self._syncing_palette = False
+        self.active_tool = 'select'
+        self._bar_user_offset = QPoint(0, 0)
+        self._editing_text_state = None
+        self._edited_text_style_dirty = False
         self.scene.selectionChanged.connect(self._selection_changed)
         self.view = ReferenceView(self)
+        self.annotation_bar = ReferenceAnnotationBar(self.view)
+        self.palette_bar = ReferencePaletteBar(parent=self.view)
+        self.palette_bar.hide()
+        self.text_editor = VectorTextEditorPopup(self.view)
+        self.annotation_bar.toolSelected.connect(self._on_bar_tool_selected)
+        self.annotation_bar.undoRequested.connect(self.stack.undo)
+        self.annotation_bar.redoRequested.connect(self.stack.redo)
+        self.annotation_bar.barDragged.connect(self._on_annotation_bar_dragged)
+        self.palette_bar.colorChanged.connect(self._on_palette_color_changed)
+        self.palette_bar.widthChanged.connect(self._on_palette_width_changed)
+        self.palette_bar.fontSizeChanged.connect(self._on_palette_font_size_changed)
+        self.palette_bar.fillToggled.connect(self._on_palette_fill_toggled)
+        self.palette_bar.rectBackdropToggled.connect(self._on_palette_rect_backdrop_toggled)
+        self.palette_bar.textBackdropChanged.connect(self._on_palette_text_backdrop_changed)
+        self.palette_bar.arrowModeChanged.connect(self._on_palette_arrow_mode_changed)
+        self.text_editor.committed.connect(self._on_text_editor_committed)
+        self.text_editor.cancelled.connect(self._on_text_editor_cancelled)
+        self.text_editor.visibilityChanged.connect(lambda vis: self._set_board_shortcuts_enabled(not vis))
+        self.text_editor.editor.textChanged.connect(self.view.viewport().update)
         self.top_button = RecorderVectorButton('置顶', self, icon_name='pin')
         self.top_button.setCheckable(True)
         self.top_button.setChecked(True)
@@ -473,16 +941,29 @@ class ReferenceBoard(ProHudDialog):
         footer.addWidget(grip)
         root.addLayout(footer)
         self._shortcuts = []
-        for key, callback in (('Ctrl+V', self.paste), ('Ctrl+O', self.open), ('Ctrl+S', self.save),
-                              ('Ctrl+Shift+S', self.save_as), ('Ctrl+N', self.new), ('Ctrl+Z', self.stack.undo),
-                              ('Ctrl+Shift+Z', self.stack.redo), ('Ctrl+Y', self.stack.redo),
-                              ('Delete', self.delete_selected), ('Ctrl+A', self.select_all), ('F', self.fit_all),
-                              ('Ctrl+P', self.arrange), ('Ctrl+E', self.export_all),
-                              ('Ctrl+Shift+E', self.export_selected), ('Ctrl+G', self.create_group),
-                              ('Ctrl+Shift+G', self.ungroup_selected), ('F2', self.rename_group)):
+        for key, callback in (
+            ('Ctrl+V', self.paste), ('Ctrl+O', self.open), ('Ctrl+S', self.save),
+            ('Ctrl+Shift+S', self.save_as), ('Ctrl+N', self.new), ('Ctrl+Z', self.stack.undo),
+            ('Ctrl+Shift+Z', self.stack.redo), ('Ctrl+Y', self.stack.redo),
+            ('Delete', self.delete_selected), ('Ctrl+A', self.select_all), ('F', self.fit_all),
+            ('Ctrl+P', self.arrange), ('Ctrl+E', self.export_all),
+            ('Ctrl+Shift+E', self.export_selected), ('Ctrl+G', self.create_group),
+            ('Ctrl+Shift+G', self.ungroup_selected), ('F2', self.rename_group),
+            ('V', lambda: self.set_active_tool('select')),
+            ('1', lambda: self.set_active_tool('rect')),
+            ('2', lambda: self.set_active_tool('ellipse')),
+            ('3', lambda: self.set_active_tool('highlight')),
+            ('4', lambda: self.set_active_tool('pencil')),
+            ('5', lambda: self.set_active_tool('marker')),
+            ('6', lambda: self.set_active_tool(self.palette_bar.arrow_subtool)),
+            ('8', lambda: self.set_active_tool('text')),
+            ('9', lambda: self.set_active_tool('serial')),
+            ('E', lambda: self.set_active_tool('eraser')),
+        ):
             shortcut = QShortcut(QKeySequence(key), self)
             shortcut.activated.connect(callback)
             self._shortcuts.append(shortcut)
+        self._reposition_floating_bars()
         self.update_status()
 
     def ensure_loaded(self):
@@ -495,6 +976,7 @@ class ReferenceBoard(ProHudDialog):
     def showEvent(self, event):
         self._pending_close = None
         self.ensure_loaded()
+        self._reposition_floating_bars()
         # 系统发出的显示事件（从任务栏恢复、重新露出）可能连续到达多次，
         # 只有程序主动 show() 才播放入场动画，否则每次恢复都会把窗口下移一段。
         if event.spontaneous() or self.isMinimized() or self._restore_without_animation:
@@ -505,6 +987,19 @@ class ReferenceBoard(ProHudDialog):
             QDialog.showEvent(self,event)
             return
         super().showEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            if self.text_editor.isVisible():
+                self.text_editor.cancel()
+            elif self.active_tool != 'select':
+                self.view.cancel_active_stroke()
+                self.set_active_tool('select')
+            elif self.scene.selectedItems():
+                self.scene.clearSelection()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def changeEvent(self, event):
         if event.type() == QEvent.WindowStateChange and self.isMinimized():
@@ -524,12 +1019,461 @@ class ReferenceBoard(ProHudDialog):
         self._restore_without_animation = True
         self.showMinimized()
 
+    def _set_board_shortcuts_enabled(self, enabled):
+        for shortcut in getattr(self, '_shortcuts', ()):
+            shortcut.setEnabled(bool(enabled))
+
+    def image_items(self):
+        return [item for item in self.scene.items() if isinstance(item, ReferenceItem)]
+
+    def annotation_items(self):
+        return [item for item in self.scene.items() if isinstance(item, ReferenceAnnotationItem)]
+
+    def selected_image_items(self):
+        return [item for item in self.scene.selectedItems() if isinstance(item, ReferenceItem)]
+
+    def selected_annotation_items(self):
+        return [item for item in self.scene.selectedItems() if isinstance(item, ReferenceAnnotationItem)]
+
     def item_states(self):
-        return [item.state() for item in sorted(self.scene.items(), key=lambda i: i.uid)]
+        return [item.state() for item in sorted(self.image_items(), key=lambda i: i.uid)]
+
+    def annotation_states(self):
+        return [ann.state() for ann in sorted(self.annotation_items(), key=lambda a: (a.z_order, a.uid))]
+
+    def board_snapshot(self):
+        return {'items': self.item_states(), 'annotations': self.annotation_states()}
+
+    def _normalize_snapshot(self, snap):
+        if isinstance(snap, dict):
+            return {'items': list(snap.get('items', [])), 'annotations': list(snap.get('annotations', []))}
+        return {'items': list(snap), 'annotations': self.annotation_states()}
+
+    def _image_transform_map(self):
+        return {it.uid: (it.x(), it.y(), it.scale()) for it in self.image_items()}
+
+    def _current_view_zoom(self):
+        return max(0.02, self.view.transform().m11())
+
+    def _ui_px_to_scene(self, ui_px):
+        return SF(float(ui_px)) / self._current_view_zoom()
+
+    def _scene_to_ui_px(self, scene_val):
+        return float(scene_val) * self._current_view_zoom() / max(1.0, ui_scale())
+
+    def _sample_canvas_backdrop(self, scene_box, prev_key=None):
+        """采样底层参考图片的局部区域供模糊压暗底衬使用；几何未变时直接命中缓存。"""
+        bw, bh = scene_box.width(), scene_box.height()
+        if bw < 0.08 or bh < 0.08:
+            return ((), None)
+        overlapping = [
+            it for it in self.image_items()
+            if it.sceneBoundingRect().intersects(scene_box) and it.asset in self._images
+        ]
+        if not overlapping:
+            return ((), None)
+        overlapping.sort(key=lambda i: (i.zValue(), i.uid))
+        qbox = (round(scene_box.x(), 3), round(scene_box.y(), 3), round(bw, 3), round(bh, 3))
+        img_sig = tuple(
+            (it.uid, it.asset, round(it.x(), 2), round(it.y(), 2), round(it.scale(), 4), round(it.zValue(), 2))
+            for it in overlapping
+        )
+        sig = (qbox, img_sig)
+        if prev_key is not None and sig == prev_key:
+            return (sig, None)
+        scale_f = min(32.0, 200.0 / max(0.2, max(bw, bh)))
+        pw = max(2, int(round(bw * scale_f)))
+        ph = max(2, int(round(bh * scale_f)))
+        patch = QImage(pw, ph, QImage.Format_ARGB32_Premultiplied)
+        patch.fill(Qt.transparent)
+        painter = QPainter(patch)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        painter.scale(pw / bw, ph / bh)
+        painter.translate(-scene_box.x(), -scene_box.y())
+        for it in overlapping:
+            rect = it.mapRectToScene(it.body)
+            src = self._images[it.asset].image
+            painter.drawImage(rect, src, QRectF(src.rect()))
+        painter.end()
+        return (sig, patch)
+
+    def _reposition_floating_bars(self):
+        if not hasattr(self, 'annotation_bar') or not hasattr(self, 'palette_bar'):
+            return
+        self.annotation_bar.adjustSize()
+        vw = max(1, self.view.width())
+        vh = max(1, self.view.height())
+        bw, bh = self.annotation_bar.width(), self.annotation_bar.height()
+        base_x = (vw - bw) // 2 + self._bar_user_offset.x()
+        base_y = vh - bh - S(6) + self._bar_user_offset.y()
+        ax = max(S(2), min(base_x, max(S(2), vw - bw - S(2))))
+        ay = max(S(2), min(base_y, max(S(2), vh - bh - S(2))))
+        self.annotation_bar.move(ax, ay)
+        self.annotation_bar.raise_()
+
+        if self.palette_bar.isVisible():
+            self.palette_bar.adjustSize()
+            pw, ph = self.palette_bar.width(), self.palette_bar.height()
+            px = max(S(2), min(ax + (bw - pw) // 2, max(S(2), vw - pw - S(2))))
+            py = ay - ph + S(10)
+            if py < S(2):
+                py = min(max(S(2), vh - ph - S(2)), ay + bh - S(10))
+            self.palette_bar.move(px, py)
+            self.palette_bar.raise_()
+        if hasattr(self, 'text_editor') and self.text_editor.isVisible():
+            self.text_editor.raise_()
+
+    def _on_annotation_bar_dragged(self, delta):
+        self._bar_user_offset += delta
+        self._reposition_floating_bars()
+
+    def set_active_tool(self, tool_name):
+        if self.text_editor.isVisible():
+            self.text_editor.commit()
+        self.view.cancel_active_stroke()
+        if tool_name == 'arrow':
+            tool_name = self.palette_bar.arrow_subtool
+        self.active_tool = tool_name
+        self.annotation_bar.select_tool(tool_name, emit_signal=False)
+        self.view.apply_tool_cursor()
+        self._refresh_palette_visibility()
+        self.update_status()
+
+    def _on_bar_tool_selected(self, tool_name):
+        if tool_name == 'arrow':
+            tool_name = self.palette_bar.arrow_subtool
+        if self.text_editor.isVisible():
+            self.text_editor.commit()
+        self.view.cancel_active_stroke()
+        self.active_tool = tool_name
+        self.view.apply_tool_cursor()
+        self._refresh_palette_visibility()
+        self.update_status()
+
+    def _refresh_palette_visibility(self):
+        if self.active_tool in ANNOTATION_TOOLS:
+            self.palette_bar.configure_for_tool(self.active_tool)
+            self.palette_bar.show()
+        elif self.active_tool == 'select':
+            sel_anns = self.selected_annotation_items()
+            if sel_anns:
+                self._sync_palette_from_selection()
+                self.palette_bar.show()
+            else:
+                self.palette_bar.hide()
+        else:
+            self.palette_bar.hide()
+        self._reposition_floating_bars()
+
+    def _sync_palette_from_selection(self):
+        sel_anns = self.selected_annotation_items()
+        if not sel_anns:
+            if self.active_tool == 'select':
+                self.palette_bar.hide()
+            return
+        ann = sel_anns[-1]
+        self._syncing_palette = True
+        try:
+            ui_w = max(1, min(24, int(round(self._scene_to_ui_px(ann.width)))))
+            ui_fs = max(10, min(72, int(round(self._scene_to_ui_px(ann.font_size)))))
+            if ann.tool != 'text':
+                self.palette_bar.current_width = ui_w
+            self.palette_bar.set_color(ann.color, emit_signal=False)
+            if ann.tool == 'rect':
+                self.palette_bar.rect_blur_backdrop = (ann.backdrop == 'blur_dark')
+                self.palette_bar.is_filled = bool(ann.fill) and not self.palette_bar.rect_blur_backdrop
+            elif ann.tool == 'ellipse':
+                self.palette_bar.is_filled = bool(ann.fill)
+            elif ann.tool == 'text':
+                self.palette_bar.text_backdrop = ann.backdrop
+            elif ann.tool in ('arrow', 'line'):
+                self.palette_bar.arrow_subtool = ann.tool
+            self.palette_bar.configure_for_tool(ann.tool, font_size=ui_fs if ann.tool == 'text' else None)
+            if self.active_tool == 'select':
+                self.palette_bar.show()
+                self._reposition_floating_bars()
+        finally:
+            self._syncing_palette = False
+
+    def _apply_style_to_selected_annotations(self, mutator):
+        if self._syncing_palette:
+            return
+        sel_anns = self.selected_annotation_items()
+        if self.active_tool == 'select' and sel_anns:
+            before = self.board_snapshot()
+            for ann in sel_anns:
+                ann.prepareGeometryChange()
+                mutator(ann)
+                ann.sync_z_value()
+                ann.invalidate_backdrop_cache()
+                ann.update()
+            self.record_board_change(before, '修改标注样式')
+
+    def _on_palette_color_changed(self, hex_code):
+        if self._syncing_palette:
+            return
+        if self.text_editor.isVisible():
+            self._edited_text_style_dirty = True
+            self.text_editor.update_live_style(
+                hex_code,
+                SF(self.palette_bar.current_font_size),
+                self.palette_bar.text_backdrop,
+            )
+            self.view.viewport().update()
+            self.text_editor.editor.setFocus()
+        self._apply_style_to_selected_annotations(lambda ann: setattr(ann, 'color', hex_code))
+
+    def _on_palette_width_changed(self, val):
+        if self._syncing_palette:
+            return
+        scene_w = self._ui_px_to_scene(val)
+        def mutate(ann):
+            if ann.tool == 'text':
+                return
+            ann.width = scene_w
+            if ann.tool == 'serial':
+                ann.font_size = self._ui_px_to_scene(11.0 + val * 1.4)
+            elif ann.tool in ('arrow', 'line'):
+                ann.font_size = self._ui_px_to_scene(max(12.0, 11.0 + val * 0.75))
+        self._apply_style_to_selected_annotations(mutate)
+
+    def _on_palette_font_size_changed(self, fs_px):
+        if self._syncing_palette:
+            return
+        if self.text_editor.isVisible():
+            self._edited_text_style_dirty = True
+            self.text_editor.update_live_style(
+                self.palette_bar.current_color,
+                SF(fs_px),
+                self.palette_bar.text_backdrop,
+            )
+            self.view.viewport().update()
+            self.text_editor.editor.setFocus()
+        scene_fs = self._ui_px_to_scene(fs_px)
+        def mutate(ann):
+            if ann.tool == 'text':
+                ann.font_size = scene_fs
+        self._apply_style_to_selected_annotations(mutate)
+
+    def _on_palette_fill_toggled(self, checked):
+        if self._syncing_palette:
+            return
+        def mutate(ann):
+            if ann.tool in ('rect', 'ellipse'):
+                ann.fill = bool(checked)
+                if checked and ann.tool == 'rect' and ann.backdrop == 'blur_dark':
+                    ann.backdrop = 'none'
+        self._apply_style_to_selected_annotations(mutate)
+
+    def _on_palette_rect_backdrop_toggled(self, checked):
+        if self._syncing_palette:
+            return
+        def mutate(ann):
+            if ann.tool == 'rect':
+                ann.backdrop = 'blur_dark' if checked else 'none'
+                if checked:
+                    ann.fill = False
+        self._apply_style_to_selected_annotations(mutate)
+
+    def _on_palette_text_backdrop_changed(self, mode):
+        if self._syncing_palette:
+            return
+        if self.active_tool == 'text':
+            self.view.apply_tool_cursor()
+        if self.text_editor.isVisible():
+            self._edited_text_style_dirty = True
+            self.text_editor.update_live_style(
+                self.palette_bar.current_color,
+                SF(self.palette_bar.current_font_size),
+                mode,
+            )
+            self.view.viewport().update()
+            self.text_editor.editor.setFocus()
+        def mutate(ann):
+            if ann.tool == 'text':
+                ann.backdrop = mode
+                if mode == 'callout':
+                    _, _, _, box, _ = measure_text_layout(ann.text, ann.font_size, ann.start, backdrop='callout')
+                    ann.end = effective_callout_tip(box, ann.start, ann.end, ann.font_size)
+                bind_annotation_anchors(ann, self.image_items())
+        self._apply_style_to_selected_annotations(mutate)
+
+    def _on_palette_arrow_mode_changed(self, subtool):
+        if self._syncing_palette:
+            return
+        if self.active_tool in ('arrow', 'line'):
+            self.active_tool = subtool
+            self.annotation_bar.select_tool(subtool, emit_signal=False)
+        def mutate(ann):
+            if ann.tool in ('arrow', 'line'):
+                ann.tool = subtool
+        self._apply_style_to_selected_annotations(mutate)
+
+    def next_annotation_z(self):
+        anns = self.annotation_items()
+        return (max(a.z_order for a in anns) + 1.0) if anns else 1.0
+
+    def next_serial_number(self):
+        serials = [a.serial_num for a in self.annotation_items() if a.tool == 'serial']
+        return (max(serials) + 1) if serials else 1
+
+    def create_drawing_annotation(self, tool_name, scene_pt):
+        backdrop = 'blur_dark' if (tool_name == 'rect' and self.palette_bar.rect_blur_backdrop) else 'none'
+        fill = bool(self.palette_bar.is_filled) and backdrop == 'none'
+        ui_w = float(self.palette_bar.current_width)
+        if tool_name == 'serial':
+            scene_fs = self._ui_px_to_scene(11.0 + ui_w * 1.4)
+        elif tool_name in ('arrow', 'line'):
+            scene_fs = self._ui_px_to_scene(max(12.0, 11.0 + ui_w * 0.75))
+        else:
+            scene_fs = self._ui_px_to_scene(self.palette_bar.current_font_size)
+        state = {
+            'id': uuid.uuid4().hex,
+            'tool': tool_name,
+            'color': self.palette_bar.current_color,
+            'width': self._ui_px_to_scene(ui_w),
+            'fill': fill,
+            'backdrop': backdrop,
+            'start': [scene_pt.x(), scene_pt.y()],
+            'end': [scene_pt.x(), scene_pt.y()],
+            'points': [[scene_pt.x(), scene_pt.y()]] if tool_name in ('pencil', 'marker') else [],
+            'text': '',
+            'font_size': scene_fs,
+            'serial_num': self.next_serial_number() if tool_name == 'serial' else 1,
+            'z': self.next_annotation_z(),
+        }
+        ann = ReferenceAnnotationItem(state, backdrop_provider=self._sample_canvas_backdrop)
+        self.scene.addItem(ann)
+        return ann
+
+    def begin_new_text_annotation(self, viewport_pt, scene_pt, callout_tip=None):
+        if self.text_editor.isVisible():
+            self.text_editor.commit()
+        self._edited_text_style_dirty = False
+        tip_copy = QPointF(callout_tip) if callout_tip is not None else None
+        self._editing_text_state = ('new', QPointF(scene_pt), self.board_snapshot(), tip_copy)
+        font_px = SF(self.palette_bar.current_font_size)
+        pos_in_view = self.view.viewport().mapTo(self.view, viewport_pt)
+        self.text_editor.open_at(
+            pos_in_view,
+            '',
+            self.palette_bar.current_color,
+            font_px,
+            self.palette_bar.text_backdrop,
+        )
+        self.view.viewport().update()
+
+    def edit_text_annotation(self, ann):
+        if self.text_editor.isVisible():
+            self.text_editor.commit()
+        ann.bake_pos()
+        before = self.board_snapshot()
+        self._edited_text_style_dirty = False
+        self._editing_text_state = ('edit', ann, before)
+        ann.setVisible(False)
+        visual_ui_fs = max(10, min(72, int(round(self._scene_to_ui_px(ann.font_size)))))
+        self._syncing_palette = True
+        try:
+            self.palette_bar.set_color(ann.color, emit_signal=False)
+            self.palette_bar.text_backdrop = ann.backdrop
+            self.palette_bar.configure_for_tool('text', font_size=visual_ui_fs)
+        finally:
+            self._syncing_palette = False
+        vp_pt = self.view.mapFromScene(ann.start)
+        pos_in_view = self.view.viewport().mapTo(self.view, vp_pt)
+        font_px = ann.font_size * self._current_view_zoom()
+        self.text_editor.open_at(pos_in_view, ann.text, ann.color, font_px, ann.backdrop)
+        self.view.viewport().update()
+
+    def _on_text_editor_committed(self, text):
+        ctx = self._editing_text_state
+        style_dirty = self._edited_text_style_dirty
+        self._editing_text_state = None
+        self._edited_text_style_dirty = False
+        self.view.viewport().update()
+        if ctx is None:
+            return
+        mode = ctx[0]
+        if mode == 'new':
+            scene_pt, before = ctx[1], ctx[2]
+            callout_tip = ctx[3] if len(ctx) > 3 else None
+            if not text.strip():
+                return
+            bd = self.palette_bar.text_backdrop
+            scene_fs = self._ui_px_to_scene(self.palette_bar.current_font_size)
+            if bd == 'callout':
+                _, _, _, box, _ = measure_text_layout(text, scene_fs, scene_pt, backdrop='callout')
+                end_pt = callout_tip if callout_tip is not None else default_callout_tip(box, scene_fs)
+            else:
+                end_pt = QPointF(scene_pt)
+            state = {
+                'id': uuid.uuid4().hex,
+                'tool': 'text',
+                'color': self.palette_bar.current_color,
+                'width': self._ui_px_to_scene(self.palette_bar.current_width),
+                'fill': False,
+                'backdrop': bd,
+                'start': [scene_pt.x(), scene_pt.y()],
+                'end': [end_pt.x(), end_pt.y()],
+                'points': [],
+                'text': text,
+                'font_size': scene_fs,
+                'serial_num': 1,
+                'z': self.next_annotation_z(),
+            }
+            ann = ReferenceAnnotationItem(state, backdrop_provider=self._sample_canvas_backdrop)
+            self.scene.addItem(ann)
+            bind_annotation_anchors(ann, self.image_items())
+            ann.invalidate_backdrop_cache()
+            ann.update()
+            self.record_board_change(before, '添加文字标注')
+        elif mode == 'edit':
+            _, ann, before = ctx
+            if ann.scene() is None:
+                return
+            ann.setVisible(True)
+            if text.strip():
+                ann.prepareGeometryChange()
+                ann.text = text
+                if style_dirty:
+                    ann.color = self.palette_bar.current_color
+                    ann.font_size = self._ui_px_to_scene(self.palette_bar.current_font_size)
+                ann.backdrop = self.palette_bar.text_backdrop
+                if ann.backdrop == 'callout':
+                    _, _, _, box, _ = measure_text_layout(ann.text, ann.font_size, ann.start, backdrop='callout')
+                    ann.end = effective_callout_tip(box, ann.start, ann.end, ann.font_size)
+                bind_annotation_anchors(ann, self.image_items())
+                ann.invalidate_backdrop_cache()
+                ann.update()
+                self.record_board_change(before, '编辑文字标注')
+            else:
+                self.scene.removeItem(ann)
+                ann.deleteLater()
+                self.record_board_change(before, '移除文字标注')
+
+    def _on_text_editor_cancelled(self):
+        ctx = self._editing_text_state
+        self._editing_text_state = None
+        self._edited_text_style_dirty = False
+        self.view.viewport().update()
+        if ctx is not None and ctx[0] == 'edit':
+            ann = ctx[1]
+            if ann.scene() is not None:
+                ann.setVisible(True)
+                ann.update()
+
+    def edit_arrow_label(self, ann):
+        text, ok = QInputDialog.getText(self, '箭头说明文字', '在箭头中部显示说明胶囊（留空则移除）：', text=ann.text)
+        if ok:
+            before = self.board_snapshot()
+            ann.prepareGeometryChange()
+            ann.text = text.strip()
+            ann.update()
+            self.record_board_change(before, '编辑箭头说明')
 
     def groups(self):
         groups = {}
-        for item in self.scene.items():
+        for item in self.image_items():
             if item.group_id:
                 groups.setdefault(item.group_id,[]).append(item)
         return groups
@@ -550,7 +1494,7 @@ class ReferenceBoard(ProHudDialog):
         name = members[0].group_name
         changed = False
         for item in items:
-            if not item.group_id:
+            if isinstance(item, ReferenceItem) and not item.group_id:
                 item.group_id,item.group_name = group_id,name
                 item.refresh_tooltip()
                 changed = True
@@ -558,7 +1502,8 @@ class ReferenceBoard(ProHudDialog):
 
     def layout_units(self, items):
         units = {}
-        for item in sorted(items,key=lambda i:(i.zValue(),i.uid)):
+        img_only = [i for i in items if isinstance(i, ReferenceItem)]
+        for item in sorted(img_only,key=lambda i:(i.zValue(),i.uid)):
             key = ('group',item.group_id) if item.group_id else ('image',item.uid)
             units.setdefault(key,[]).append(item)
         return list(units.values())
@@ -568,16 +1513,17 @@ class ReferenceBoard(ProHudDialog):
             return
         self._selecting_group = True
         try:
-            selected = {i.group_id for i in self.scene.selectedItems() if i.group_id}
-            for item in self.scene.items():
+            selected = {i.group_id for i in self.selected_image_items() if i.group_id}
+            for item in self.image_items():
                 if item.group_id in selected:
                     item.setSelected(True)
         finally:
             self._selecting_group = False
+        self._sync_palette_from_selection()
         self.update_status()
 
     def create_group(self):
-        members = self.scene.selectedItems()
+        members = self.selected_image_items()
         if len(members) < 2:
             self.status.setText('请先选中至少两张图片，再打组')
             return
@@ -587,18 +1533,23 @@ class ReferenceBoard(ProHudDialog):
 
     def group_selected(self, name):
         name = name.strip()
-        members = self.scene.selectedItems()
+        members = self.selected_image_items()
         if len(members) < 2 or not name or len(name)>80:
             self.status.setText('请选择至少两张图片，名称需为 1～80 个字符')
             return False
-        before = self.item_states()
+        before = self.board_snapshot()
+        before_transforms = self._image_transform_map()
+        before_anns = {a['id']: a for a in before['annotations']}
         group_id = uuid.uuid4().hex
         for item in members:
             item.group_id, item.group_name = group_id,name
             item.refresh_tooltip()
-        # 创建分组同时收紧成员间距；一次撤销可恢复打组前的全部位置。
+        # 创建分组同时收紧成员间距；一次撤销可恢复打组前的全部位置与附着标注。
         self._compact_members(members)
-        self.record_change(before,'创建分组')
+        sync_annotations_with_image_transforms(
+            before_transforms, self._image_transform_map(), before_anns, self.annotation_items()
+        )
+        self.record_board_change(before,'创建分组')
         return True
 
     def _compact_members(self, members):
@@ -617,21 +1568,28 @@ class ReferenceBoard(ProHudDialog):
             item.setPos(item.pos()+delta)
 
     def compact_selected_groups(self):
-        selected_ids = {i.group_id for i in self.scene.selectedItems() if i.group_id}
+        selected_ids = {i.group_id for i in self.selected_image_items() if i.group_id}
         if not selected_ids:
             self.status.setText('请先选中需要整理的分组')
             return
-        before = self.item_states()
+        before = self.board_snapshot()
+        before_transforms = self._image_transform_map()
+        before_anns = {a['id']: a for a in before['annotations']}
         members = []
         for group_id, group in self.groups().items():
             if group_id in selected_ids:
                 self._compact_members(group)
                 members.extend(group)
-        self.record_change(before,'整理组内图片')
-        self.fit_items(members)
+        sync_annotations_with_image_transforms(
+            before_transforms, self._image_transform_map(), before_anns, self.annotation_items()
+        )
+        self.record_board_change(before,'整理组内图片')
+        member_uids = {i.uid for i in members}
+        attached = [a for a in self.annotation_items() if a.anchor_id in member_uids or a.end_anchor_id in member_uids]
+        self.fit_items(list(members) + attached)
 
     def selected_group_id(self):
-        selected = self.scene.selectedItems()
+        selected = self.selected_image_items()
         groups = {i.group_id for i in selected}
         return next(iter(groups)) if len(groups)==1 and '' not in groups else None
 
@@ -650,36 +1608,50 @@ class ReferenceBoard(ProHudDialog):
         if not group_id or not name or len(name)>80:
             self.status.setText('请选择一个分组，名称需为 1～80 个字符')
             return False
-        before = self.item_states()
+        before = self.board_snapshot()
         for item in self.groups()[group_id]:
             item.group_name = name
             item.refresh_tooltip()
-        self.record_change(before,'重命名分组')
+        self.record_board_change(before,'重命名分组')
         return True
 
     def ungroup_selected(self):
-        groups = {i.group_id for i in self.scene.selectedItems() if i.group_id}
-        before = self.item_states()
-        for item in self.scene.items():
+        groups = {i.group_id for i in self.selected_image_items() if i.group_id}
+        before = self.board_snapshot()
+        for item in self.image_items():
             if item.group_id in groups:
                 item.group_id = item.group_name = ''
                 item.refresh_tooltip()
-        self.record_change(before,'解散分组')
+        self.record_board_change(before,'解散分组')
 
     def show_group_menu(self, position):
         menu = MacVectorMenu(parent=self)
+        sel_imgs = self.selected_image_items()
+        sel_anns = self.selected_annotation_items()
+        if len(sel_anns) == 1 and not sel_imgs and sel_anns[0].tool in ('text', 'arrow'):
+            target_ann = sel_anns[0]
+            edit_act = menu.add_vector_action('编辑标注文字…', icon_name='text')
+            if target_ann.tool == 'text':
+                edit_act.triggered.connect(lambda: self.edit_text_annotation(target_ann))
+            else:
+                edit_act.triggered.connect(lambda: self.edit_arrow_label(target_ann))
+            menu.addSeparator()
         create = menu.add_vector_action('打组…  Ctrl+G',icon_name='table')
-        create.setEnabled(len(self.scene.selectedItems())>=2)
+        create.setEnabled(len(sel_imgs)>=2)
         create.triggered.connect(self.create_group)
         rename = menu.add_vector_action('重命名分组…  F2',icon_name='edit')
         rename.setEnabled(bool(self.selected_group_id()))
         rename.triggered.connect(self.rename_group)
         compact = menu.add_vector_action('整理组内图片',icon_name='table')
-        compact.setEnabled(any(i.group_id for i in self.scene.selectedItems()))
+        compact.setEnabled(any(i.group_id for i in sel_imgs))
         compact.triggered.connect(self.compact_selected_groups)
         dissolve = menu.add_vector_action('解散组  Ctrl+Shift+G',icon_name='table')
-        dissolve.setEnabled(any(i.group_id for i in self.scene.selectedItems()))
+        dissolve.setEnabled(any(i.group_id for i in sel_imgs))
         dissolve.triggered.connect(self.ungroup_selected)
+        if sel_imgs or sel_anns:
+            menu.addSeparator()
+            del_act = menu.add_vector_action('删除选中项  Delete', icon_name='close')
+            del_act.triggered.connect(self.delete_selected)
         menu.exec_(position)
         menu.deleteLater()
 
@@ -697,21 +1669,39 @@ class ReferenceBoard(ProHudDialog):
         return self.preview_cache.image_for(key, side, self._images[key])
 
     def _preview_changed(self, key):
-        for item in self.scene.items():
+        for item in self.image_items():
             if item.asset == key:
                 item.update()
 
-    def apply_items(self, states):
+    def apply_board_state(self, item_states, annotation_states=()):
+        if hasattr(self, 'text_editor') and self.text_editor.isVisible():
+            self._editing_text_state = None
+            self.text_editor.hide()
         self.scene.blockSignals(True)
         try:
             self.scene.clear()
-            for state in states:
+            for state in item_states:
                 self.scene.addItem(ReferenceItem(state, self.image_for(state['asset']), self.preview_for))
+            for ann_state in annotation_states:
+                self.scene.addItem(ReferenceAnnotationItem(ann_state, backdrop_provider=self._sample_canvas_backdrop))
         finally:
             self.scene.blockSignals(False)
+        self._refresh_palette_visibility()
+
+    def apply_items(self, states):
+        self.apply_board_state(states, self.annotation_states())
 
     def record_change(self, before, label):
         after = self.item_states()
+        if before != after:
+            self.preview_cache.new_view()
+            self.stack.push(LayoutCommand(self, {'items': before, 'annotations': self.annotation_states()}, self.board_snapshot(), label))
+
+    def record_board_change(self, before_snapshot, label):
+        if before_snapshot is None:
+            return
+        before = self._normalize_snapshot(before_snapshot)
+        after = self.board_snapshot()
         if before != after:
             self.preview_cache.new_view()
             self.stack.push(LayoutCommand(self, before, after, label))
@@ -719,10 +1709,17 @@ class ReferenceBoard(ProHudDialog):
     def update_status(self, *args):
         if not hasattr(self, 'status'):
             return
-        count = len(self.scene.items())
+        if hasattr(self, 'annotation_bar'):
+            self.annotation_bar.set_undo_redo_enabled(self.stack.canUndo(), self.stack.canRedo())
+        count = len(self.image_items())
+        ann_count = len(self.annotation_items())
         selected = len(self.scene.selectedItems())
         groups = self.groups()
-        self.status.setText(f'{count} 张 · {len(groups)} 组 · 选中 {selected} · {self.view.transform().m11():.0%}   |   滚轮缩放 · 空格/中键平移 · Ctrl+G 打组')
+        ann_part = f' · {ann_count} 标注' if ann_count else ''
+        mode_hint = 'Esc 退回选择' if getattr(self, 'active_tool', 'select') != 'select' else 'V/1-9 标注 · Ctrl+G 打组'
+        self.status.setText(
+            f'{count} 张 · {len(groups)} 组{ann_part} · 选中 {selected} · {self.view.transform().m11():.0%}   |   滚轮缩放 · 空格/中键平移 · {mode_hint}'
+        )
         self.view.viewport().update()
         title = self.file_path.stem if self.file_path else '参考画布'
         self.hud_title_lbl.setText(title + (' · 已修改' if not self.stack.isClean() else ''))
@@ -739,14 +1736,14 @@ class ReferenceBoard(ProHudDialog):
 
     def add_image(self, image, name='截图', point=None):
         self.ensure_loaded()
-        if len(self.scene.items()) >= 1000:
+        if len(self.image_items()) >= 1000:
             raise ValueError('画布最多容纳 1000 张图片')
         data = encode_image(image)
         position,group_id = self._import_destination(point)
         return self._add_prepared(data, hashlib.sha256(data).hexdigest(), decode_image(data), name, position, group_id)
 
     def _add_prepared(self, data, key, preview, name, point, group_id=None):
-        if len(self.scene.items()) >= 1000:
+        if len(self.image_items()) >= 1000:
             raise ValueError('画布最多容纳 1000 张图片')
         if key not in self.assets and sum(map(len, self.assets.values()))+len(data) > 512*1024*1024:
             raise ValueError('画布图片总大小超过 512 MiB，请另建画布')
@@ -756,16 +1753,20 @@ class ReferenceBoard(ProHudDialog):
             raise ValueError('画布预览内存已达上限，请另建画布')
         self.assets[key] = data
         self._images[key] = preview
-        before = self.item_states()
+        before = self.board_snapshot()
         point = point if point is not None else self.view.mapToScene(self.view.viewport().rect().center())
-        item = ReferenceItem(dict(id=uuid.uuid4().hex, asset=key, name=name, x=point.x(), y=point.y(), scale=1, z=len(before)), preview, self.preview_for)
+        item = ReferenceItem(
+            dict(id=uuid.uuid4().hex, asset=key, name=name, x=point.x(), y=point.y(), scale=1, z=len(before['items'])),
+            preview,
+            self.preview_for,
+        )
         self.scene.clearSelection()
         self.scene.addItem(item)
         self._assign_group([item],group_id)
         item.setSelected(True)
-        if not before:
+        if not before['items'] and not before['annotations']:
             self.view.centerOn(item.sceneBoundingRect().center())
-        self.record_change(before, '加入图片')
+        self.record_board_change(before, '加入图片')
         self.update_status()
         return item
 
@@ -844,23 +1845,45 @@ class ReferenceBoard(ProHudDialog):
             item.setSelected(True)
 
     def delete_selected(self):
-        before = self.item_states()
-        for item in self.scene.selectedItems():
+        sel_imgs = self.selected_image_items()
+        sel_anns = self.selected_annotation_items()
+        if not sel_imgs and not sel_anns:
+            return
+        before = self.board_snapshot()
+        deleted_img_ids = {img.uid for img in sel_imgs}
+        to_remove = list(sel_imgs) + list(sel_anns)
+        removed_ids = {it.uid for it in to_remove}
+        if deleted_img_ids:
+            for ann in self.annotation_items():
+                if ann.uid in removed_ids:
+                    continue
+                if ann.anchor_id in deleted_img_ids and (not ann.end_anchor_id or ann.end_anchor_id in deleted_img_ids):
+                    to_remove.append(ann)
+                    removed_ids.add(ann.uid)
+                else:
+                    if ann.anchor_id in deleted_img_ids:
+                        ann.anchor_id = ''
+                    if ann.end_anchor_id in deleted_img_ids:
+                        ann.end_anchor_id = ''
+        for item in to_remove:
             self.scene.removeItem(item)
             item.deleteLater()
-        self.record_change(before, '移除图片')
+        self.record_board_change(before, '移除图片' if sel_imgs else '移除标注')
+        self._refresh_palette_visibility()
 
     def arrange(self):
         # 只选中一个组时，按钮直接整理组内，避免对整组零位移而看起来无效。
         if self.selected_group_id():
             self.compact_selected_groups()
             return
-        items = self.scene.selectedItems()
+        items = self.selected_image_items()
         if len(items) < 2:
-            items = self.scene.items()
+            items = self.image_items()
         if not items:
             return
-        before = self.item_states()
+        before = self.board_snapshot()
+        before_transforms = self._image_transform_map()
+        before_anns = {a['id']: a for a in before['annotations']}
         # 固定排序使连续点击结果稳定，不受上一轮排列后坐标变化影响。
         units = self.layout_units(items)
         bounds = [group_frame(unit) if unit[0].group_id else item_bounds(unit) for unit in units]
@@ -872,8 +1895,13 @@ class ReferenceBoard(ProHudDialog):
             delta = origin+QPointF(x,y)-rect.topLeft()
             for item in unit:
                 item.setPos(item.pos()+delta)
-        self.record_change(before, '排列图片')
-        self.fit_items(items)
+        sync_annotations_with_image_transforms(
+            before_transforms, self._image_transform_map(), before_anns, self.annotation_items()
+        )
+        self.record_board_change(before, '排列图片')
+        img_uids = {i.uid for i in items}
+        attached = [a for a in self.annotation_items() if a.anchor_id in img_uids or a.end_anchor_id in img_uids]
+        self.fit_items(list(items) + attached)
 
     def fit_all(self):
         self.fit_items(self.scene.items())
@@ -882,12 +1910,15 @@ class ReferenceBoard(ProHudDialog):
         if items:
             bounds = QRectF()
             for item in items:
-                bounds = bounds.united(item.sceneBoundingRect())
+                if isinstance(item, ReferenceAnnotationItem):
+                    bounds = bounds.united(item.mapRectToScene(item.visual_rect()))
+                else:
+                    bounds = bounds.united(item.sceneBoundingRect())
             for unit in self.layout_units(items):
                 if unit[0].group_id:
                     bounds = bounds.united(group_frame(unit))
             viewport = self.view.viewport().size()
-            zoom = min(max(1, viewport.width()-32)/bounds.width(), max(1, viewport.height()-32)/bounds.height())
+            zoom = min(max(1, viewport.width()-32)/max(1.0, bounds.width()), max(1, viewport.height()-32)/max(1.0, bounds.height()))
             target = max(.02, min(8, zoom))
             self.view.resetTransform()
             self.view.scale(target, target)
@@ -895,6 +1926,8 @@ class ReferenceBoard(ProHudDialog):
         else:
             self.view.resetTransform()
             self.view.centerOn(0, 0)
+        if self.active_tool == 'select' and self.selected_annotation_items():
+            self._sync_palette_from_selection()
         self.update_status()
 
     def toggle_top(self, checked):
@@ -909,10 +1942,21 @@ class ReferenceBoard(ProHudDialog):
 
     def document(self):
         center = self.view.mapToScene(self.view.viewport().rect().center())
-        return dict(version=2 if self.groups() else 1, items=self.item_states(), view={'center':[center.x(),center.y()], 'zoom':self.view.transform().m11()},
-                    always_on_top=self.top_button.isChecked())
+        anns = self.annotation_states()
+        version = 3 if anns else (2 if self.groups() else 1)
+        doc = dict(
+            version=version,
+            items=self.item_states(),
+            view={'center': [center.x(), center.y()], 'zoom': self.view.transform().m11()},
+            always_on_top=self.top_button.isChecked(),
+        )
+        if anns:
+            doc['annotations'] = anns
+        return doc
 
     def save_to(self, path):
+        if self.text_editor.isVisible():
+            self.text_editor.commit()
         save_document(path, self.document(), self.assets)
         self.file_path = Path(path)
         self.stack.setClean()
@@ -952,23 +1996,41 @@ class ReferenceBoard(ProHudDialog):
     def export_to(self, path, selected_only=False):
         if self.export_task.busy:
             return False
+        if self.text_editor.isVisible():
+            self.text_editor.commit()
         # GUI 线程只取不可变快照；后台不读取图元，也不使用低分辨率预览缓存。
-        items = [item for item in self.scene.items(Qt.AscendingOrder) if not selected_only or item.isSelected()]
-        if not items:
+        ordered_scene = self.scene.items(Qt.AscendingOrder)
+        img_items = [
+            item for item in ordered_scene
+            if isinstance(item, ReferenceItem) and (not selected_only or item.isSelected())
+        ]
+        if selected_only:
+            sel_img_uids = {item.uid for item in img_items}
+            ann_items = [
+                ann for ann in ordered_scene
+                if isinstance(ann, ReferenceAnnotationItem) and (
+                    ann.isSelected()
+                    or (ann.anchor_id in sel_img_uids and (not ann.end_anchor_id or ann.end_anchor_id in sel_img_uids))
+                )
+            ]
+        else:
+            ann_items = [ann for ann in ordered_scene if isinstance(ann, ReferenceAnnotationItem)]
+        if not img_items and not ann_items:
             self.status.setText('没有可导出的图片')
             return False
         layers = []
         grouped = {}
-        for item in items:
+        for item in img_items:
             rect = item.mapRectToScene(item.body)
             layers.append((item.asset,rect.x(),rect.y(),rect.width(),rect.height()))
             if item.group_id:
                 name,bounds = grouped.get(item.group_id,(item.group_name,QRectF()))
                 grouped[item.group_id] = (name,bounds.united(rect))
         groups = tuple((name,r.x(),r.y(),r.width(),r.height()) for name,r in grouped.values())
-        assets = {item.asset:self.assets[item.asset] for item in items}
+        annotations = tuple(ann.state() for ann in ann_items)
+        assets = {item.asset:self.assets[item.asset] for item in img_items}
         self.status.setText('正在导出 PNG…')
-        self.export_task.start(lambda cancel: export_png(path,layers,assets,cancel,groups=groups))
+        self.export_task.start(lambda cancel: export_png(path,layers,assets,cancel,groups=groups,annotations=annotations))
         return True
 
     def _export_ready(self, result):
@@ -976,6 +2038,8 @@ class ReferenceBoard(ProHudDialog):
         self.status.setText(f"已导出 {Path(result['path']).name} · {result['width']} × {result['height']}{suffix}")
 
     def save_async(self, path, on_saved=None):
+        if self.text_editor.isVisible():
+            self.text_editor.commit()
         snapshot = {}
         def prepare():
             document = self.document()
@@ -988,8 +2052,11 @@ class ReferenceBoard(ProHudDialog):
         def ready(_):
             self.file_path = Path(path)
             # 写盘期间的新编辑仍须保存，不能让较早快照把它标记为已保存。
-            unchanged = (self.stack.index() == snapshot['index'] and
-                         self.item_states() == snapshot['document']['items'])
+            unchanged = (
+                self.stack.index() == snapshot['index']
+                and self.item_states() == snapshot['document']['items']
+                and self.annotation_states() == snapshot['document'].get('annotations', [])
+            )
             if unchanged:
                 self.stack.setClean()
             self.update_status()
@@ -1034,7 +2101,7 @@ class ReferenceBoard(ProHudDialog):
         self.status.setText('正在恢复画布…' if session else '正在打开画布…')
         snapshot = {}
         def prepare():
-            snapshot.update(items=self.item_states(), index=self.stack.index(), protected=False)
+            snapshot.update(items=self.item_states(), annotations=self.annotation_states(), index=self.stack.index(), protected=False)
             def read(cancel):
                 try:
                     return self._read_project(path, cancel)
@@ -1056,7 +2123,11 @@ class ReferenceBoard(ProHudDialog):
             else:
                 self.status.setText(f'打开失败：{message}')
         def ready(project):
-            if self.item_states() != snapshot['items'] or self.stack.index() != snapshot['index']:
+            if (
+                self.item_states() != snapshot['items']
+                or self.annotation_states() != snapshot['annotations']
+                or self.stack.index() != snapshot['index']
+            ):
                 failed('读取期间画布有修改，已保留当前内容，请重新打开')
                 return
             visible = self.isVisible()
@@ -1069,7 +2140,8 @@ class ReferenceBoard(ProHudDialog):
         document, assets, images = project
         self.preview_cache.clear()
         self.assets, self._images = assets, images
-        self.apply_items(document['items'])
+        self.apply_board_state(document['items'], document.get('annotations', []))
+        self.set_active_tool('select')
         self.stack.clear()
         self.file_path = Path(document['file_path']) if session and document.get('file_path') else (None if session else Path(path))
         if session and document.get('dirty'):
@@ -1109,6 +2181,10 @@ class ReferenceBoard(ProHudDialog):
             self._new_empty()
 
     def _new_empty(self):
+        if self.text_editor.isVisible():
+            self.text_editor.cancel()
+        self.view.cancel_active_stroke()
+        self.set_active_tool('select')
         self.scene.clear()
         self.stack.clear()
         self.assets.clear()
@@ -1132,6 +2208,8 @@ class ReferenceBoard(ProHudDialog):
     def save_session(self):
         if self.import_jobs.busy:
             raise RuntimeError('画布仍在处理图片或保存，请稍后再退出')
+        if self.text_editor.isVisible():
+            self.text_editor.commit()
         document = self._session_document()
         if document is not None:
             save_document(self.session_path, document, self.assets)
@@ -1166,6 +2244,9 @@ class ReferenceBoard(ProHudDialog):
         self.import_jobs.submit(prepare, ready, on_failed, prepare=True)
 
     def done(self, result):
+        if self.text_editor.isVisible():
+            self.text_editor.commit()
+        self.view.cancel_active_stroke()
         self.export_task.cancel()
         if self._pending_close is not None:
             return

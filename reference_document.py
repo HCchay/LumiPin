@@ -4,15 +4,73 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import tempfile
 import zipfile
 
 MAX_IMAGE_BYTES = 64 * 1024 * 1024
 MAX_DOCUMENT_BYTES = 512 * 1024 * 1024
+_ALLOWED_ANNOTATION_TOOLS = {
+    'rect', 'ellipse', 'highlight', 'arrow', 'line', 'pencil', 'marker', 'text', 'serial',
+}
+_ALLOWED_BACKDROPS = {'none', 'blur_dark', 'solid', 'callout'}
+_HEX_COLOR_RE = re.compile(r'^#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?$')
+
+
+def _is_num(value, lower, upper):
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and lower <= value <= upper
+
+
+def _is_point(pt):
+    return isinstance(pt, list) and len(pt) == 2 and all(_is_num(v, -1e7, 1e7) for v in pt)
+
+
+def validate_annotations(annotations, seen_ids=None):
+    if not isinstance(annotations, list) or len(annotations) > 5000:
+        raise ValueError('画布标注数量无效（最多 5000 项）')
+    ids = set() if seen_ids is None else seen_ids
+    for ann in annotations:
+        if not isinstance(ann, dict):
+            raise ValueError('画布标注项目无效')
+        aid = ann.get('id')
+        if not isinstance(aid, str) or not 1 <= len(aid) <= 64 or aid in ids:
+            raise ValueError('画布标注标识无效')
+        ids.add(aid)
+        if ann.get('tool') not in _ALLOWED_ANNOTATION_TOOLS:
+            raise ValueError('不支持的画布标注类型')
+        color = ann.get('color', '')
+        if not isinstance(color, str) or not _HEX_COLOR_RE.match(color):
+            raise ValueError('画布标注颜色无效')
+        if not _is_num(ann.get('width', 4), 0.02, 2000):
+            raise ValueError('画布标注粗细无效')
+        if not isinstance(ann.get('fill', False), bool):
+            raise ValueError('画布标注填充属性无效')
+        if ann.get('backdrop', 'none') not in _ALLOWED_BACKDROPS:
+            raise ValueError('画布标注背景底模式无效')
+        if not _is_point(ann.get('start')) or not _is_point(ann.get('end')):
+            raise ValueError('画布标注坐标无效')
+        points = ann.get('points', [])
+        if not isinstance(points, list) or len(points) > 20000 or not all(_is_point(p) for p in points):
+            raise ValueError('画布画笔轨迹无效')
+        text = ann.get('text', '')
+        if not isinstance(text, str) or len(text) > 4000:
+            raise ValueError('画布标注文本无效')
+        if not _is_num(ann.get('font_size', 16), 0.2, 5000):
+            raise ValueError('画布标注字号无效')
+        serial_num = ann.get('serial_num', 1)
+        if isinstance(serial_num, bool) or not isinstance(serial_num, int) or not 1 <= serial_num <= 99999:
+            raise ValueError('画布序号值无效')
+        if not _is_num(ann.get('z', 0), -100000, 100000):
+            raise ValueError('画布标注层级无效')
+        for anchor_key in ('anchor_id', 'end_anchor_id'):
+            if anchor_key in ann:
+                aval = ann[anchor_key]
+                if not isinstance(aval, str) or len(aval) > 64:
+                    raise ValueError('画布标注锚点无效')
 
 
 def validate(document, assets):
-    if not isinstance(document, dict) or document.get('version') not in (1, 2):
+    if not isinstance(document, dict) or document.get('version') not in (1, 2, 3):
         raise ValueError('不支持的参考画布版本')
     items = document.get('items')
     if not isinstance(items, list) or len(items) > 1000:
@@ -43,6 +101,10 @@ def validate(document, assets):
             if group_id in groups and groups[group_id] != group_name:
                 raise ValueError('同一分组的名称不一致')
             groups[group_id] = group_name
+    annotations = document.get('annotations', [])
+    if annotations and document.get('version') < 3:
+        raise ValueError('包含标注的画布需使用版本 3')
+    validate_annotations(annotations, seen_ids=set(ids))
     view = document.get('view', {'center': [0, 0], 'zoom': 1})
     if not isinstance(view, dict):
         raise ValueError('画布视角无效')
@@ -84,7 +146,7 @@ def save_document(path, document, assets):
 def load_document(path):
     with zipfile.ZipFile(path) as archive:
         info = archive.getinfo('manifest.json')
-        if info.file_size > 2 * 1024 * 1024:
+        if info.file_size > 8 * 1024 * 1024:
             raise ValueError('画布清单过大')
         document = json.loads(archive.read(info).decode('utf-8'))
         if not isinstance(document, dict):
