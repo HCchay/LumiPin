@@ -30,7 +30,23 @@ class AddressNavigationTests(unittest.TestCase):
         self.user.GetParent.side_effect=lambda h:parents.get(handle(h),0)
         patch.object(i.FileAppPluginHost,'get_window_class',side_effect=lambda h:self.classes.get(handle(h),'')).start()
         self.value=''
+        # “转到”按钮查询：默认没有 0x64 命令编号（走按名称查找）；result_mask 模拟 32 位宿主的返回值不做符号扩展
+        self.go_index=-1
+        self.go_state=i.TBSTATE_ENABLED
+        self.hung_queries=set()
+        self.on_go_state=None
+        self.result_mask=0xFFFFFFFF
         def message(h,msg,wp,lp,flags,timeout,out):
+            if handle(h)==30 and msg in (i.TB_COMMANDTOINDEX,i.TB_GETSTATE):
+                # 只用整数参数查询“转到”按钮，不跨进程传指针
+                self.assertEqual((wp,lp),(i.ADDRESS_GO_COMMAND_ID,0))
+                if msg in self.hung_queries:
+                    return 0
+                if msg==i.TB_GETSTATE and self.on_go_state:
+                    self.on_go_state()
+                result=(self.go_index if msg==i.TB_COMMANDTOINDEX else self.go_state)&self.result_mask
+                ctypes.cast(out,ctypes.POINTER(ctypes.c_size_t)).contents.value=result
+                return 1
             self.assertEqual(handle(h),20)
             if msg==i.WM_SETTEXT:
                 self.value=ctypes.wstring_at(lp)
@@ -115,6 +131,152 @@ class AddressNavigationTests(unittest.TestCase):
         with patch.object(i.FileAppPluginHost,'_invoke_address_go',side_effect=changed):
             self.assertFalse(i.FileAppPluginHost.navigate_dialog_via_address_bar(100,r'C:\测试'))
 
+    def _posted(self):
+        return [(handle(c.args[0]),)+tuple(c.args[1:]) for c in self.user.PostMessageW.call_args_list]
+
+    def test_go_command_is_posted_without_enter_or_idok(self):
+        # 32 位宿主（如 Spine）读不到按钮名称：按命令编号按下“转到”；两种返回值宽度都要认得
+        self.go_index=0
+        for mask in (0xFFFFFFFF,0xFFFFFFFFFFFFFFFF):
+            with self.subTest(mask=hex(mask)):
+                self.result_mask=mask
+                self.user.PostMessageW.reset_mock()
+                self.user.SendMessageTimeoutW.reset_mock()
+                with patch.object(i.FileAppPluginHost,'_invoke_address_go') as go:
+                    self.assertTrue(i.FileAppPluginHost.navigate_dialog_via_address_bar(100,r'C:\测试'))
+                go.assert_not_called()
+                self.assertEqual(self.value,r'C:\测试')
+                # 先写入路径、确认按钮可用，投递前再核对一次地址没被改动
+                self.assertEqual(
+                    [(handle(c.args[0]),c.args[1]) for c in self.user.SendMessageTimeoutW.call_args_list],
+                    [(20,i.WM_SETTEXT),(30,i.TB_COMMANDTOINDEX),(30,i.TB_GETSTATE),(20,i.WM_GETTEXT)],
+                )
+                self.assertEqual(self._posted(),[(31,i.WM_COMMAND,0x64,30)])
+        self.user.SendMessageW.assert_not_called()
+
+    def test_missing_go_command_falls_back_to_named_button(self):
+        # 认不到 0x64（两种返回值宽度下的 -1）时退回按名称查找，不投递命令
+        for mask in (0xFFFFFFFF,0xFFFFFFFFFFFFFFFF):
+            with self.subTest(mask=hex(mask)):
+                self.result_mask=mask
+                with patch.object(i.FileAppPluginHost,'_invoke_address_go',side_effect=lambda toolbar,check:toolbar==30 and check()) as go:
+                    self.assertTrue(i.FileAppPluginHost.navigate_dialog_via_address_bar(100,r'C:\测试'))
+                go.assert_called_once()
+        self.user.PostMessageW.assert_not_called()
+
+    def test_unusable_go_command_is_not_posted(self):
+        self.go_index=0
+        for state in (0,i.TBSTATE_ENABLED|i.TBSTATE_HIDDEN,-1):
+            with self.subTest(state=state):
+                self.go_state=state
+                with patch.object(i.FileAppPluginHost,'_invoke_address_go') as go:
+                    self.assertFalse(i.FileAppPluginHost.navigate_dialog_via_address_bar(100,r'C:\测试'))
+                go.assert_not_called()
+        self.user.PostMessageW.assert_not_called()
+
+    def test_hung_toolbar_gets_no_command(self):
+        self.go_index=0
+        for query in (i.TB_COMMANDTOINDEX,i.TB_GETSTATE):
+            with self.subTest(query=hex(query)):
+                self.hung_queries={query}
+                with patch.object(i.FileAppPluginHost,'_invoke_address_go') as go:
+                    self.assertFalse(i.FileAppPluginHost.navigate_dialog_via_address_bar(100,r'C:\测试'))
+                go.assert_not_called()
+        self.user.PostMessageW.assert_not_called()
+
+    def test_changed_address_blocks_go_command(self):
+        self.go_index=0
+        def user_typed():
+            self.value=r'C:\用户刚输入的路径'
+        self.on_go_state=user_typed
+        with patch.object(i.FileAppPluginHost,'_invoke_address_go') as go:
+            self.assertFalse(i.FileAppPluginHost.navigate_dialog_via_address_bar(100,r'C:\测试'))
+        go.assert_not_called()
+        self.user.PostMessageW.assert_not_called()
+
+    def test_go_command_requires_address_band_parent(self):
+        self.go_index=0
+        self.classes[31]='Other'
+        self.assertIsNone(i.FileAppPluginHost._post_address_go_command(30,lambda:True))
+        self.user.SendMessageTimeoutW.assert_not_called()
+        self.user.PostMessageW.assert_not_called()
+
+
+class UserEditingTests(unittest.TestCase):
+    """判断用户是否正在地址栏里输入：只读地址输入框的文字，不发送其他消息。"""
+    def setUp(self):
+        self.user=Mock()
+        self.user.IsWindow.return_value=True
+        self.user.IsWindowVisible.return_value=True
+        self.addCleanup(patch.stopall)
+        patch.object(i,'user32',self.user).start()
+        self.classes={10:'ToolbarWindow32',20:'Edit',21:'ComboBox',22:'ComboBoxEx32'}
+        parents={20:21,21:22}
+        self.ids={10:1001,20:41477}
+        self.user.EnumChildWindows.side_effect=lambda hwnd,cb,data:[cb(h,0) for h in self.classes]
+        self.user.GetDlgCtrlID.side_effect=lambda h:self.ids.get(handle(h),0)
+        self.user.GetParent.side_effect=lambda h:parents.get(handle(h),0)
+        patch.object(i.FileAppPluginHost,'get_window_class',side_effect=lambda h:self.classes.get(handle(h),'')).start()
+        self.current='C:\\当前'
+        patch.object(i.FileAppPluginHost,'get_dialog_current_folder',side_effect=lambda h:self.current).start()
+        self.text=''
+        self.length=None  # 不为 None 时，WM_GETTEXTLENGTH 返回这个值
+        self.hung=False
+        def message(h,msg,wp,lp,flags,timeout,out):
+            self.assertEqual(handle(h),20)
+            self.assertIn(msg,(i.WM_GETTEXTLENGTH,i.WM_GETTEXT))
+            if self.hung:
+                return 0
+            if msg==i.WM_GETTEXTLENGTH:
+                result=len(self.text) if self.length is None else self.length
+            else:
+                value=ctypes.create_unicode_buffer(self.text)
+                ctypes.memmove(lp,value,min(ctypes.sizeof(value),wp*ctypes.sizeof(ctypes.c_wchar)))
+                result=len(self.text)
+            ctypes.cast(out,ctypes.POINTER(ctypes.c_size_t)).contents.value=result
+            return 1
+        self.user.SendMessageTimeoutW.side_effect=message
+
+    def editing(self,text):
+        self.text=text
+        return i.FileAppPluginHost.is_user_editing_address(100,'C:\\目标')
+
+    def test_hidden_or_missing_edit_is_not_editing(self):
+        self.user.IsWindowVisible.return_value=False
+        self.assertFalse(self.editing('C:\\别处'))
+        self.user.IsWindowVisible.return_value=True
+        self.classes.pop(20)
+        self.assertFalse(self.editing('C:\\别处'))
+        self.user.SendMessageTimeoutW.assert_not_called()
+
+    def test_target_or_current_location_is_not_editing(self):
+        for text in ('C:\\目标','C:\\目标\\','  C:\\当前  ','c:\\当前'):
+            with self.subTest(text=text):
+                self.assertFalse(self.editing(text))
+
+    def test_desktop_display_name_matches_full_path(self):
+        # 面包屑上显示“桌面”，点开地址栏后输入框里是完整路径
+        self.current='桌面'
+        with patch.object(i.FileAppPluginHost,'get_shell_display_name',return_value='桌面'):
+            self.assertFalse(self.editing('C:\\Users\\me\\Desktop'))
+
+    def test_other_text_unreadable_or_empty_counts_as_editing(self):
+        for text in ('C:\\别处','C:\\目标\\子目录','C:\\当前\\子目录','','   '):
+            with self.subTest(text=text):
+                self.assertTrue(self.editing(text))
+        for length in (0xFFFFFFFF,0x7FFFFFFF):
+            with self.subTest(length=hex(length)):
+                self.length=length
+                self.assertTrue(self.editing('C:\\目标'))
+        self.length=None
+        self.hung=True
+        self.assertTrue(self.editing('C:\\目标'))
+
+    def test_unknown_current_location_counts_as_editing(self):
+        self.current=''
+        self.assertTrue(self.editing('C:\\别处'))
+        self.assertFalse(self.editing('C:\\目标'))
+
 
 class GoActionTests(unittest.TestCase):
     def run_go(self, entries, valid=True, fail=False):
@@ -193,26 +355,51 @@ class FollowStateTests(unittest.TestCase):
         patch.object(i.time,'monotonic',side_effect=lambda:self.clock[0]).start()
         patch.object(i.FileAppPluginHost,'is_legacy_folder_dialog',return_value=False).start()
         patch.object(i.FileAppPluginHost,'dialog_folder_matches',side_effect=lambda a,b:a==b).start()
+        # 默认用户没在地址栏里输入；个别用例再改
+        self.editing=patch.object(i.FileAppPluginHost,'is_user_editing_address',return_value=False).start()
 
-    def test_deferred_navigation_is_not_success_and_does_not_consume_attempts(self):
+    def test_unstarted_navigation_counts_toward_limit_without_claiming_success(self):
+        limit=i.FileDialogAutoSwitchMonitor.MAX_SWITCH_ATTEMPTS
         with patch.object(i.FileAppPluginHost,'jump_file_dialog_to_path',return_value=False) as jump:
             self.monitor._try_switch_dialog(100,'C:\\A')
             self.monitor._try_switch_dialog(100,'C:\\A')
-        self.assertEqual(jump.call_count,1)
+            self.assertEqual(jump.call_count,1)  # 间隔内不重试
+            for _ in range(limit+2):
+                self.clock[0]+=1
+                self.monitor._try_switch_dialog(100,'C:\\A')
+        # 没能发起的尝试也计数：用满就停，不会每 0.75 秒无限改写地址栏
+        self.assertEqual(jump.call_count,limit)
         self.assertEqual(self.monitor._switched_dialog_hwnds,{})
-        self.assertEqual(self.monitor._switch_attempts,{})
+        self.assertEqual(self.monitor._switch_attempts,{(100,'c:\\a'):limit})
 
-    def test_exhausted_retries_cool_down_and_retry_without_claiming_success(self):
+    def test_exhausted_retries_stop_without_claiming_success(self):
+        limit=i.FileDialogAutoSwitchMonitor.MAX_SWITCH_ATTEMPTS
         with patch.object(i.FileAppPluginHost,'jump_file_dialog_to_path',return_value=True) as jump,patch.object(i.FileAppPluginHost,'get_dialog_current_folder',return_value='C:\\old'):
-            for _ in range(6):
+            for _ in range(limit+2):
                 self.monitor._try_switch_dialog(100,'C:\\A')
                 self.clock[0]+=1
+            self.assertEqual(jump.call_count,limit)
+            self.clock[0]+=60
+            self.monitor._try_switch_dialog(100,'C:\\A')
+            self.assertEqual(jump.call_count,limit)
             self.assertEqual(self.monitor._switched_dialog_hwnds,{})
+            # 换了目标重新计数
+            self.monitor._try_switch_dialog(100,'C:\\B')
+        self.assertEqual([c.args[1] for c in jump.call_args_list],['C:\\A']*limit+['C:\\B'])
+        self.assertEqual(self.monitor._switched_dialog_hwnds,{})
+
+    def test_user_editing_stops_retries_but_first_attempt_is_not_blocked(self):
+        self.editing.return_value=True
+        with patch.object(i.FileAppPluginHost,'jump_file_dialog_to_path',return_value=True) as jump,patch.object(i.FileAppPluginHost,'get_dialog_current_folder',return_value='C:\\old'):
             self.monitor._try_switch_dialog(100,'C:\\A')
-            self.assertEqual(jump.call_count,6)
-            self.clock[0]+=3
-            self.monitor._try_switch_dialog(100,'C:\\A')
-            self.assertEqual(jump.call_count,7)
+            # 第一次尝试是对话框刚打开或资源管理器刚换了位置，照常跳转；只在重试前检查
+            self.editing.assert_not_called()
+            for _ in range(3):
+                self.clock[0]+=1
+                self.monitor._try_switch_dialog(100,'C:\\A')
+        self.editing.assert_called_once_with(100,'C:\\A')
+        self.assertEqual(jump.call_count,1)
+        self.assertEqual(self.monitor._switched_dialog_hwnds,{})
 
     def test_closed_or_temporarily_unreadable_dialog_is_not_success(self):
         for alive in (False,True):
@@ -296,6 +483,30 @@ class FollowStateTests(unittest.TestCase):
 
     def test_event_mode_delayed_b_still_finishes_at_latest_a(self):
         self._run_a_b_a_sequence(delayed_b=True,event_mode=True)
+
+    def _run_polls(self, frames, navigate):
+        """固定轮询跑完 frames（每轮资源管理器的跟随目标），每轮时钟 +1 秒；返回跳转调用的目标序列。"""
+        step=[0]
+        self.monitor._running=True
+        self.user.GetForegroundWindow.return_value=10
+        self.user.EnumWindows.side_effect=lambda cb,data:cb(100,0)
+        self.user.GetWindowThreadProcessId.side_effect=lambda h,p:setattr(ctypes.cast(p,ctypes.POINTER(i.wintypes.DWORD)).contents,'value',999)
+        def tick(delay):
+            if delay==.15:
+                step[0]+=1
+                self.clock[0]+=1
+                if step[0]==len(frames):self.monitor.stop()
+        with patch.object(i.ShellInterop,'attach_to_default_desktop'),patch.object(i.ole32,'CoInitialize'),patch.object(i.time,'sleep',side_effect=tick),patch.object(i.FileAppPluginHost,'get_window_class',side_effect=lambda h:'#32770' if h==100 else 'CabinetWClass'),patch.object(i.FileAppPluginHost,'_check_is_file_dialog',return_value=True),patch.object(i.FileAppPluginHost,'is_dialog_ready',return_value=True),patch.object(i.FileAppPluginHost,'get_window_title',return_value='选择文件夹'),patch.object(i.FileAppPluginHost,'query_opened_explorer_folders',side_effect=lambda **kw:[('folder',frames[step[0]])]),patch.object(i.FileAppPluginHost,'get_dialog_current_folder',return_value='C:\\initial'),patch.object(i.FileAppPluginHost,'jump_file_dialog_to_path',side_effect=navigate) as jump:
+            self.monitor._poll_loop()
+        return [c.args[1] for c in jump.call_args_list]
+
+    def test_unreachable_target_stops_until_explorer_target_changes(self):
+        # 跳不过去（地址始终不变）：同一目标用满次数就停；资源管理器换了位置（含 A→B→A）才重新开始
+        limit=i.FileDialogAutoSwitchMonitor.MAX_SWITCH_ATTEMPTS
+        frames=['C:\\A']*(limit+4)+['C:\\B']*2+['C:\\A']*2
+        self.assertEqual(self._run_polls(frames,lambda h,target:True),['C:\\A']*limit+['C:\\B']*2+['C:\\A']*2)
+        self.assertEqual(self.monitor._switched_dialog_hwnds,{})
+        self.user.PostMessageW.assert_not_called()
 
 
 if __name__=='__main__':

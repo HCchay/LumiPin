@@ -56,6 +56,8 @@ user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowExW.restype = wintypes.HWND
 
 WH_KEYBOARD_LL = 13
 WM_KEYDOWN = 0x0100
@@ -66,6 +68,14 @@ WM_COMMAND = 0x0111
 WM_SETTEXT = 0x000C
 WM_GETTEXT = 0x000D
 WM_GETTEXTLENGTH = 0x000E
+
+# 地址栏“转到”按钮的工具栏命令编号与查询消息。都是整数消息，跨进程不涉及指针，
+# 32 位宿主（如 Spine）里也能读准；按钮名称则读不到（64 位进程读 32 位工具栏的辅助功能名称全是空的）。
+ADDRESS_GO_COMMAND_ID = 0x64
+TB_GETSTATE = 0x0412  # WM_USER + 18
+TB_COMMANDTOINDEX = 0x0419  # WM_USER + 25
+TBSTATE_ENABLED = 0x04
+TBSTATE_HIDDEN = 0x08
 
 # SHBrowseForFolder 旧版选择文件夹对话框消息 (BFFM_SETSELECTIONW = WM_USER + 103 = 0x0467)
 BFFM_SETSELECTIONW = 0x0467
@@ -91,6 +101,8 @@ SW_SHOW = 5
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWCP_ROUND = 2
+# 窗口被 DWM 隐藏（如在其他虚拟桌面上）时，DwmGetWindowAttribute 读到非 0
+DWMWA_CLOAKED = 14
 
 
 class RECT(ctypes.Structure):
@@ -207,6 +219,13 @@ IID_IDispatch = GUID(
     0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
 )
 IID_NULL = GUID(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+# 认出 Win11 多标签资源管理器的当前标签：IServiceProvider → IShellBrowser → IOleWindow::GetWindow
+IID_IServiceProvider = GUID(
+    0x6D5140C1, 0x7436, 0x11CE, 0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA
+)
+IID_IShellBrowser = GUID(
+    0x000214E2, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+)
 
 DISPATCH_METHOD = 1
 DISPATCH_PROPERTYGET = 2
@@ -347,6 +366,80 @@ def _disp_invoke(
         return res.u.pdispVal
     oleaut32.VariantClear(ctypes.byref(res))
     return None
+
+
+def _shell_tab_view_hwnd(pdisp: int) -> int:
+    """IShellWindows 中一个标签页自己的 ShellTabWindowClass 窗口；读取失败返回 0。
+
+    Win11 多标签共用同一个顶层窗口，要和当前可见的标签窗口比对，才能认出哪个是当前标签。
+    """
+    provider = ctypes.c_void_p()
+    browser = ctypes.c_void_p()
+    try:
+        query_interface = _com_vtable_func(
+            pdisp, 0, ctypes.c_long, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)
+        )
+        hr = query_interface(
+            pdisp, ctypes.byref(IID_IServiceProvider), ctypes.byref(provider)
+        )
+        if hr < 0 or not provider.value:
+            return 0
+        query_service = _com_vtable_func(
+            provider.value,
+            3,
+            ctypes.c_long,
+            ctypes.POINTER(GUID),
+            ctypes.POINTER(GUID),
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        hr = query_service(
+            provider.value,
+            ctypes.byref(IID_IShellBrowser),
+            ctypes.byref(IID_IShellBrowser),
+            ctypes.byref(browser),
+        )
+        if hr < 0 or not browser.value:
+            return 0
+        view = wintypes.HWND()
+        get_window = _com_vtable_func(
+            browser.value, 3, ctypes.c_long, ctypes.POINTER(wintypes.HWND)
+        )
+        if get_window(browser.value, ctypes.byref(view)) < 0:
+            return 0
+        return int(view.value or 0)
+    except Exception:
+        return 0
+    finally:
+        _com_release(browser.value)
+        _com_release(provider.value)
+
+
+def _window_cloaked(hwnd: int) -> bool:
+    """窗口被 DWM 隐藏（在其他虚拟桌面上等）时返回 True；读取失败按未隐藏处理。"""
+    value = ctypes.c_int(0)
+    try:
+        hr = dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            wintypes.DWORD(DWMWA_CLOAKED),
+            ctypes.byref(value),
+            wintypes.DWORD(ctypes.sizeof(value)),
+        )
+    except Exception:
+        return False
+    return hr == 0 and value.value != 0
+
+
+def _active_tab_view(hwnd: int) -> int:
+    """资源管理器窗口当前标签的 ShellTabWindowClass 子窗口：只认唯一可见的一个，找不到或不唯一时返回 0。"""
+    visible: List[int] = []
+    child = None
+    for _ in range(64):
+        child = user32.FindWindowExW(wintypes.HWND(hwnd), child, "ShellTabWindowClass", None)
+        if not child:
+            break
+        if user32.IsWindowVisible(wintypes.HWND(child)):
+            visible.append(int(child))
+    return visible[0] if len(visible) == 1 else 0
 
 
 # ============================================================================
@@ -619,15 +712,18 @@ class FileAppPluginHost:
 
     @classmethod
     def query_opened_explorer_folders(
-        cls, preferred_explorer_hwnd: int = 0
-    ) -> List[Tuple[str, str]]:
+        cls, preferred_explorer_hwnd: int = 0, follow_target_only: bool = False
+    ) -> Optional[List[Tuple[str, str]]]:
         """
         查询已打开的资源管理器目录：
         1. 通过原生 COM `CLSID_ShellWindows` (`IShellWindows`) 直接向 Explorer 读取所有已打开窗口/标签页的 `HWND` 与 `Document.Folder.Self.Path`（耗时 <15ms，完美兼容 Windows 11 多标签页资源管理器与包含中文字符的目录）。
         2. 精准匹配 `preferred_explorer_hwnd` 或 Z-Order 最顶层的 Explorer 窗口及其当前激活标签页（通过比对窗口标题 / `ShellTabWindowClass` 标题），保证排在第一位的永远是用户当前正在看或刚刚点击过的那个文件夹！
+        3. `follow_target_only=True` 时只返回对话框自动跟随的目标（至多 1 项），规则见 `_query_follow_target`，这一轮读不准时返回 None；默认行为不变，总是返回列表，搜索窗「已打开文件夹」列表仍包含最小化的窗口。
         """
         if preferred_explorer_hwnd:
             cls._last_active_explorer_hwnd = preferred_explorer_hwnd
+        if follow_target_only:
+            return cls._query_follow_target()
 
         # 收集当前桌面上所有可见 Explorer 窗口的 Z-order 顺序 (索引越小越靠前) 与窗口标题
         explorer_z_order: Dict[int, int] = {}
@@ -651,91 +747,12 @@ class FileAppPluginHost:
             else top_z_hwnd
         )
 
-        # (tab_hwnd, tab_title, norm_path)
-        raw_tabs: List[Tuple[int, str, str]] = []
-
-        # 原生 COM IShellWindows 接口直接读取
-        ole32.CoInitialize(None)
-        p_shell_windows = ctypes.c_void_p()
-        hr = ole32.CoCreateInstance(
-            ctypes.byref(CLSID_ShellWindows),
-            None,
-            1 | 4,  # CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER
-            ctypes.byref(IID_IDispatch),
-            ctypes.byref(p_shell_windows),
-        )
-        if hr >= 0 and p_shell_windows.value:
-            try:
-                count = (
-                    _disp_invoke(p_shell_windows.value, "Count", DISPATCH_PROPERTYGET)
-                    or 0
-                )
-                for i in range(count):
-                    item = _disp_invoke(
-                        p_shell_windows.value,
-                        "Item",
-                        DISPATCH_METHOD | DISPATCH_PROPERTYGET,
-                        i,
-                    )
-                    if not item:
-                        continue
-                    try:
-                        tab_hwnd = int(
-                            _disp_invoke(item, "HWND", DISPATCH_PROPERTYGET) or 0
-                        )
-                        loc_name = (
-                            _disp_invoke(item, "LocationName", DISPATCH_PROPERTYGET)
-                            or ""
-                        )
-                        loc_url = (
-                            _disp_invoke(item, "LocationURL", DISPATCH_PROPERTYGET)
-                            or ""
-                        )
-                        folder_path = ""
-
-                        # 优先从 Document.Folder.Self.Path 获取真实文件系统路径
-                        doc = _disp_invoke(item, "Document", DISPATCH_PROPERTYGET)
-                        if doc:
-                            try:
-                                folder = _disp_invoke(
-                                    doc, "Folder", DISPATCH_PROPERTYGET
-                                )
-                                if folder:
-                                    try:
-                                        self_item = _disp_invoke(
-                                            folder, "Self", DISPATCH_PROPERTYGET
-                                        )
-                                        if self_item:
-                                            try:
-                                                folder_path = (
-                                                    _disp_invoke(
-                                                        self_item,
-                                                        "Path",
-                                                        DISPATCH_PROPERTYGET,
-                                                    )
-                                                    or ""
-                                                )
-                                            finally:
-                                                _com_release(self_item)
-                                    finally:
-                                        _com_release(folder)
-                            finally:
-                                _com_release(doc)
-
-                        # 若 LocationURL 是 file:/// 协议，也可解码作为兜底
-                        if not folder_path and loc_url.lower().startswith("file:///"):
-                            raw_p = urllib.parse.unquote(loc_url[8:]).replace("/", "\\")
-                            if os.path.isdir(raw_p):
-                                folder_path = raw_p
-
-                        if folder_path and os.path.isdir(folder_path):
-                            norm = os.path.normpath(folder_path)
-                            title = loc_name or os.path.basename(norm) or norm
-                            raw_tabs.append((tab_hwnd, title, norm))
-                    finally:
-                        _com_release(item)
-            finally:
-                _com_release(p_shell_windows.value)
+        # (tab_hwnd, tab_title, norm_path)；只保留停在真实文件夹的标签页
+        raw_tabs: List[Tuple[int, str, str]] = [
+            (tab_hwnd, title, norm)
+            for tab_hwnd, title, norm, _ in cls._read_shell_tabs()
+            if norm
+        ]
 
         def _is_active_tab_of_window(tab_hwnd: int, tab_title: str, tab_path: str) -> bool:
             win_title = explorer_win_titles.get(tab_hwnd, "")
@@ -785,6 +802,199 @@ class FileAppPluginHost:
             cls._last_active_explorer_title = results[0][0]
 
         return results
+
+    @classmethod
+    def _read_shell_tabs(cls, only_hwnd: int = 0) -> List[Tuple[int, str, str, int]]:
+        """通过 IShellWindows 读取资源管理器标签页：(窗口 HWND, 标题, 文件夹路径, 标签页窗口)。
+
+        标签页没停在真实文件夹（此电脑、主文件夹、搜索结果等）时，路径为空字符串，标题取 LocationName。
+        only_hwnd 非 0 时只读取这个窗口的标签页，并读取各标签页自己的窗口，用来认出当前标签；
+        为 0 时读取全部标签页，标签页窗口一律记为 0。
+        """
+        tabs: List[Tuple[int, str, str, int]] = []
+
+        # 原生 COM IShellWindows 接口直接读取
+        ole32.CoInitialize(None)
+        p_shell_windows = ctypes.c_void_p()
+        hr = ole32.CoCreateInstance(
+            ctypes.byref(CLSID_ShellWindows),
+            None,
+            1 | 4,  # CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER
+            ctypes.byref(IID_IDispatch),
+            ctypes.byref(p_shell_windows),
+        )
+        if hr >= 0 and p_shell_windows.value:
+            try:
+                count = (
+                    _disp_invoke(p_shell_windows.value, "Count", DISPATCH_PROPERTYGET)
+                    or 0
+                )
+                for i in range(count):
+                    item = _disp_invoke(
+                        p_shell_windows.value,
+                        "Item",
+                        DISPATCH_METHOD | DISPATCH_PROPERTYGET,
+                        i,
+                    )
+                    if not item:
+                        continue
+                    try:
+                        tab_hwnd = int(
+                            _disp_invoke(item, "HWND", DISPATCH_PROPERTYGET) or 0
+                        )
+                        if only_hwnd and tab_hwnd != only_hwnd:
+                            continue
+                        loc_name = (
+                            _disp_invoke(item, "LocationName", DISPATCH_PROPERTYGET)
+                            or ""
+                        )
+                        loc_url = (
+                            _disp_invoke(item, "LocationURL", DISPATCH_PROPERTYGET)
+                            or ""
+                        )
+                        folder_path = ""
+
+                        # 优先从 Document.Folder.Self.Path 获取真实文件系统路径
+                        doc = _disp_invoke(item, "Document", DISPATCH_PROPERTYGET)
+                        if doc:
+                            try:
+                                folder = _disp_invoke(
+                                    doc, "Folder", DISPATCH_PROPERTYGET
+                                )
+                                if folder:
+                                    try:
+                                        self_item = _disp_invoke(
+                                            folder, "Self", DISPATCH_PROPERTYGET
+                                        )
+                                        if self_item:
+                                            try:
+                                                folder_path = (
+                                                    _disp_invoke(
+                                                        self_item,
+                                                        "Path",
+                                                        DISPATCH_PROPERTYGET,
+                                                    )
+                                                    or ""
+                                                )
+                                            finally:
+                                                _com_release(self_item)
+                                    finally:
+                                        _com_release(folder)
+                            finally:
+                                _com_release(doc)
+
+                        # 若 LocationURL 是 file:/// 协议，也可解码作为兜底
+                        if not folder_path and loc_url.lower().startswith("file:///"):
+                            raw_p = urllib.parse.unquote(loc_url[8:]).replace("/", "\\")
+                            if os.path.isdir(raw_p):
+                                folder_path = raw_p
+
+                        norm = ""
+                        if folder_path and os.path.isdir(folder_path):
+                            norm = os.path.normpath(folder_path)
+                        if not (norm or loc_name):
+                            # 位置名和路径都没读到（资源管理器正忙等），当作这一项没读到；
+                            # 此电脑、主文件夹这类非文件夹位置总有位置名，不会被跳过。
+                            continue
+                        title = loc_name or os.path.basename(norm) or norm
+                        view = _shell_tab_view_hwnd(item) if only_hwnd else 0
+                        tabs.append((tab_hwnd, title, norm, view))
+                    finally:
+                        _com_release(item)
+            finally:
+                _com_release(p_shell_windows.value)
+        return tabs
+
+    @classmethod
+    def _query_follow_target(cls) -> Optional[List[Tuple[str, str]]]:
+        """对话框自动跟随的目标：最近用过的资源管理器窗口里，当前标签所在的文件夹（至多 1 项）。
+
+        这个窗口须没有最小化、没有关闭、在当前虚拟桌面上（没被 DWM 隐藏），当前标签停在真实文件夹；
+        任一条不满足就返回空列表，对话框留在应用自己打开的位置，不改用其他窗口。
+        还不知道最近用的是哪个窗口时（LumiPin 刚启动），取 Z 序最上层的合格窗口。
+        读不到这个窗口的标签、或认不准当前标签时（资源管理器正忙、正在切换标签等）返回 None，
+        调用方应沿用上一次的结果，不要当成“没有目标”。
+        """
+        eligible: List[int] = []
+        titles: Dict[int, str] = {}
+
+        def _enum_eligible(hwnd: int, _: int) -> bool:
+            if (
+                user32.IsWindowVisible(wintypes.HWND(hwnd))
+                and cls.get_window_class(hwnd) in ("CabinetWClass", "ExploreWClass")
+                and not user32.IsIconic(wintypes.HWND(hwnd))
+                and not _window_cloaked(hwnd)
+            ):
+                eligible.append(hwnd)
+                titles[hwnd] = cls.get_window_title(hwnd)
+            return True
+
+        cb_eligible = WNDENUMPROC(_enum_eligible)
+        user32.EnumWindows(cb_eligible, 0)
+
+        last = cls._last_active_explorer_hwnd
+        if last:
+            target_hwnd = last if last in titles else 0
+        else:
+            target_hwnd = eligible[0] if eligible else 0
+        if not target_hwnd:
+            return []
+
+        tab = cls._pick_active_tab(
+            target_hwnd,
+            titles[target_hwnd],
+            cls._read_shell_tabs(only_hwnd=target_hwnd),
+        )
+        if tab is None:
+            return None
+        return [(tab[1], tab[2])] if tab[2] else []
+
+    @classmethod
+    def _pick_active_tab(
+        cls, win_hwnd: int, win_title: str, tabs: List[Tuple[int, str, str, int]]
+    ) -> Optional[Tuple[int, str, str, int]]:
+        """认出窗口的当前标签：只有一个标签时直接用它；多个标签时比对标签页窗口，读不到标签页窗口才比对窗口标题。
+
+        读不到标签或认不准时返回 None。
+        """
+        own = [tab for tab in tabs if tab[0] == win_hwnd]
+        if len(own) <= 1:
+            return own[0] if own else None
+        if any(tab[3] for tab in own):
+            # 能读到各标签页自己的窗口时只信这条路：和唯一可见的标签窗口比对，对不上就算认不准
+            active_view = _active_tab_view(win_hwnd)
+            hits = [tab for tab in own if active_view and tab[3] == active_view]
+            return hits[0] if len(hits) == 1 else None
+        return cls._match_tab_by_title(win_title, own)
+
+    @staticmethod
+    def _match_tab_by_title(
+        win_title: str, tabs: List[Tuple[int, str, str, int]]
+    ) -> Optional[Tuple[int, str, str, int]]:
+        """按窗口标题认当前标签，标题形如“名字 - 文件资源管理器”或“名字 和另外 N 个标签页 - 文件资源管理器”。
+
+        只认完整的名字：标题与名字相同，或以“名字 + 空格”开头；都对得上时取名字更长的
+        （这样“Spine - 副本”不会被认成“Spine”）。最长的名字落在多个不同位置的标签上时
+        （如两个同名文件夹）认不准，返回 None。
+        """
+        best_len = 0
+        best: List[Tuple[int, str, str, int]] = []
+        for tab in tabs:
+            length = 0
+            for name in (tab[1], tab[2], os.path.basename(tab[2])):
+                if name and (
+                    win_title == name or win_title.startswith(name + " ")
+                ):
+                    length = max(length, len(name))
+            if not length:
+                continue
+            if length > best_len:
+                best_len, best = length, [tab]
+            elif length == best_len:
+                best.append(tab)
+        if len({(tab[1], tab[2].lower()) for tab in best}) != 1:
+            return None
+        return best[0]
 
     @classmethod
     def get_dialog_current_folder(cls, dialog_hwnd: int) -> str:
@@ -892,6 +1102,68 @@ class FileAppPluginHost:
             return False
         return bool(buf.value) and os.path.normcase(os.path.normpath(buf.value)) == os.path.normcase(os.path.normpath(target_dir))
 
+    @classmethod
+    def _is_address_edit(cls, child_hwnd: int) -> bool:
+        """地址栏输入框：ComboBoxEx32 > ComboBox > Edit（控件 ID 41477）。"""
+        if cls.get_window_class(child_hwnd) != "Edit" or user32.GetDlgCtrlID(wintypes.HWND(child_hwnd)) != 41477:
+            return False
+        combo = user32.GetParent(wintypes.HWND(child_hwnd))
+        return cls.get_window_class(combo) == "ComboBox" and cls.get_window_class(
+            user32.GetParent(wintypes.HWND(combo))
+        ) == "ComboBoxEx32"
+
+    @classmethod
+    def _find_address_edit(cls, dialog_hwnd: int) -> int:
+        """找到对话框的地址栏输入框；没有时返回 0。"""
+        found = [0]
+
+        def _enum_child(child_hwnd: int, _: int) -> bool:
+            if not found[0] and cls._is_address_edit(child_hwnd):
+                found[0] = child_hwnd
+            return not found[0]
+
+        user32.EnumChildWindows(wintypes.HWND(dialog_hwnd), WNDENUMPROC(_enum_child), 0)
+        return found[0]
+
+    @staticmethod
+    def _read_edit_text_bounded(edit_hwnd: int) -> Optional[str]:
+        """有界读取输入框全文；宿主无响应或长度异常时返回 None。"""
+        length = ctypes.c_size_t()
+        if not user32.SendMessageTimeoutW(
+            wintypes.HWND(edit_hwnd), WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG, 500, ctypes.byref(length),
+        ):
+            return None
+        count = ctypes.c_int32(length.value & 0xFFFFFFFF).value
+        if not 0 <= count <= 32767:
+            return None
+        buf = ctypes.create_unicode_buffer(count + 2)
+        copied = ctypes.c_size_t()
+        if not user32.SendMessageTimeoutW(
+            wintypes.HWND(edit_hwnd), WM_GETTEXT, len(buf), ctypes.addressof(buf),
+            SMTO_ABORTIFHUNG, 500, ctypes.byref(copied),
+        ):
+            return None
+        return buf.value
+
+    @classmethod
+    def is_user_editing_address(cls, dialog_hwnd: int, target_dir: str) -> bool:
+        """
+        地址栏输入框可见，且内容既不是跟随目标、也不是对话框当前位置时，视为用户正在输入。
+        读不到内容（宿主无响应等）也按正在输入处理：宁可少跳一次，也不覆盖用户的输入。
+        """
+        edit = cls._find_address_edit(dialog_hwnd)
+        if not edit or not user32.IsWindowVisible(wintypes.HWND(edit)):
+            return False
+        text = cls._read_edit_text_bounded(edit)
+        if text is None or not text.strip():
+            return True
+        text = text.strip()
+        if cls.dialog_folder_matches(text, target_dir):
+            return False
+        current = cls.get_dialog_current_folder(dialog_hwnd).strip()
+        # 点开地址栏时输入框显示当前位置；“桌面”等位置在面包屑上是显示名，输入框里是完整路径。
+        return not current or not (current.lower() == text.lower() or cls.dialog_folder_matches(current, text))
+
     @staticmethod
     def _accessible_dispatch(control_hwnd: int):
         """取得本进程中的辅助功能 COM 代理；由 pywin32 管理 VARIANT 与引用。"""
@@ -958,6 +1230,45 @@ class FileAppPluginHost:
             dispatch = None
             pythoncom.CoUninitialize()
 
+    @staticmethod
+    def _toolbar_query(toolbar_hwnd: int, message: int, command_id: int) -> Optional[int]:
+        """
+        有界查询工具栏按钮（只用整数参数）；宿主无响应时返回 None。
+        32 位工具栏返回的 -1 到 64 位进程里是 0xFFFFFFFF（不做符号扩展），统一按 32 位有符号数解读。
+        """
+        result = ctypes.c_size_t()
+        if not user32.SendMessageTimeoutW(
+            wintypes.HWND(toolbar_hwnd), message, command_id, 0, SMTO_ABORTIFHUNG, 500, ctypes.byref(result),
+        ):
+            return None
+        return ctypes.c_int32(result.value & 0xFFFFFFFF).value
+
+    @classmethod
+    def _post_address_go_command(cls, toolbar_hwnd: int, validate: Callable[[], bool]) -> Optional[bool]:
+        """
+        按命令编号按下地址栏的“转到”按钮，效果与用户点击相同。
+        “转到”只在地址栏处于编辑状态时出现，命令编号 0x64；按工具栏自己的做法把 WM_COMMAND
+        投递给它的父窗口（msctls_progress32），由地址栏导航到输入框里的路径。
+        返回 None：结构不符或没有这个编号，交给按名称查找；False：按钮不可用、宿主无响应或地址已变；True：已投递。
+        """
+        parent = user32.GetParent(wintypes.HWND(toolbar_hwnd))
+        if not parent or cls.get_window_class(parent) != "msctls_progress32":
+            return None
+        index = cls._toolbar_query(toolbar_hwnd, TB_COMMANDTOINDEX, ADDRESS_GO_COMMAND_ID)
+        if index is None:
+            _trace_folder_follow(toolbar_hwnd, "address-go-query-timeout")
+            return False
+        if index < 0:
+            return None
+        state = cls._toolbar_query(toolbar_hwnd, TB_GETSTATE, ADDRESS_GO_COMMAND_ID)
+        if state is None or state < 0 or not state & TBSTATE_ENABLED or state & TBSTATE_HIDDEN:
+            _trace_folder_follow(toolbar_hwnd, "address-go-command-state", repr(state))
+            return False
+        if not validate():
+            return False
+        # wParam 低位是命令编号、高位 0（BN_CLICKED），lParam 是工具栏句柄，与工具栏自己发出的一致。
+        return bool(user32.PostMessageW(wintypes.HWND(parent), WM_COMMAND, ADDRESS_GO_COMMAND_ID, toolbar_hwnd))
+
     @classmethod
     def navigate_dialog_via_address_bar(cls, dialog_hwnd: int, target_dir: str) -> bool:
         """
@@ -965,6 +1276,7 @@ class FileAppPluginHost:
         「选择文件夹」对话框（如 Photoshop 的 Folder.selectDialog）收到「文件夹:」框路径 + 确定时
         会直接把该路径当作选择结果并关闭，因此这类对话框只能走地址栏。
         不发送回车、WM_CHAR 或对话框 IDOK；控件未准备好时保留待跟随目录。
+        “转到”优先按命令编号投递（32 位宿主如 Spine 也能用），认不到编号时再按辅助功能名称查找。
         """
         breadcrumb = [0]
         address_edit = [0]
@@ -980,12 +1292,8 @@ class FileAppPluginHost:
                     user32.GetParent(wintypes.HWND(parent))
                 ) == "Address Band Root":
                     address_toolbar[0] = child_hwnd
-            elif c_cls == "Edit" and user32.GetDlgCtrlID(wintypes.HWND(child_hwnd)) == 41477 and not address_edit[0]:
-                combo = user32.GetParent(wintypes.HWND(child_hwnd))
-                if cls.get_window_class(combo) == "ComboBox" and cls.get_window_class(
-                    user32.GetParent(wintypes.HWND(combo))
-                ) == "ComboBoxEx32":
-                    address_edit[0] = child_hwnd
+            elif c_cls == "Edit" and not address_edit[0] and cls._is_address_edit(child_hwnd):
+                address_edit[0] = child_hwnd
             return True
 
         cb = WNDENUMPROC(_enum_child)
@@ -1026,6 +1334,13 @@ class FileAppPluginHost:
         def still_current() -> bool:
             return bool(user32.IsWindow(wintypes.HWND(dialog_hwnd))) and cls._address_edit_matches(address_edit[0], target_dir)
 
+        posted = cls._post_address_go_command(address_toolbar[0], still_current)
+        if posted is not None:
+            _trace_folder_follow(
+                dialog_hwnd, "address-go-command-posted" if posted else "address-go-command-blocked", target_dir,
+            )
+            return posted
+        # 认不到命令编号（例如以后的 Windows 改了地址栏）时，退回按名称查找“转到”按钮。
         started = cls._invoke_address_go(address_toolbar[0], still_current)
         _trace_folder_follow(dialog_hwnd, "address-go-invoked" if started else "address-go-unavailable", target_dir)
         return started
@@ -1378,8 +1693,12 @@ class FileDialogAutoSwitchMonitor:
     后台全自动静默目录跟随监听器：
     不需要弹出 搜索悬浮窗，完全在后台自动运行：
     1. 实时监测用户在 Explorer (`CabinetWClass`) 中浏览或激活的文件夹/标签页。
-    2. 一旦检测到任何软件弹出标准文件/文件夹选择对话框 (`#32770`)，或者用户在对话框打开期间点击了某个 Explorer 窗口，
+    2. 一旦检测到任何软件弹出标准文件/文件夹选择对话框 (`#32770`)，或者对话框打开期间资源管理器换了窗口、标签或目录，
        立即在后台静默将该 `#32770` 对话框切换到对应的 Explorer 目录，并自动校验跳转结果（防止应用初始化慢覆盖跳转）。
+    3. 只跟随最近用过、没有最小化且在当前虚拟桌面上的资源管理器窗口；没有合格目标时不跳转，
+       用户在对话框里自己选的位置不会因为切去资源管理器看一眼再回来而被拉回。
+    4. 跳不过去时同一目标最多尝试 MAX_SWITCH_ATTEMPTS 次（约 3 秒）后停下，等资源管理器换了位置再重新开始；
+       重试前发现用户正在地址栏里输入，立即停下，不覆盖。
     """
 
     def __init__(
@@ -1400,12 +1719,14 @@ class FileDialogAutoSwitchMonitor:
         self._thread: Optional[threading.Thread] = None
         # 记录每个对话框 HWND 最近一次已确认成功同步的 Explorer 目录
         self._switched_dialog_hwnds: Dict[int, str] = {}
-        # 记录 (dlg_hwnd, target_folder_lower) 的重试次数，避免宿主软件初始目录慢加载覆盖首次跳转
+        # 记录 (dlg_hwnd, target_folder_lower) 的尝试次数，避免宿主软件初始目录慢加载覆盖首次跳转；
+        # 用满 MAX_SWITCH_ATTEMPTS 次后停下，资源管理器那边换了位置时由轮询清零
         self._switch_attempts: Dict[Tuple[int, str], int] = {}
         self._switch_retry_after: Dict[Tuple[int, str], float] = {}
         self._requested_dialog_folders: Dict[int, str] = {}
+        # 每个对话框上一轮读准的跟随目标；某一轮读不准时沿用，避免目标短暂变空再恢复时把对话框拉回去
+        self._follow_folders: Dict[int, List[Tuple[str, str]]] = {}
         self._active_dialog_hwnd: int = 0
-        self._last_fg_was_explorer: bool = False
         # 系统事件等待器；在监控线程上创建，None 表示固定间隔轮询
         self._waiter: Optional[_WinEventWaiter] = None
         self._burst_until: float = 0.0
@@ -1440,6 +1761,10 @@ class FileDialogAutoSwitchMonitor:
     EXPLORER_UNTRACKED_INTERVAL_S = 0.5
     # 同一 Explorer 进程订阅失败后，隔一段时间再重试，避免每轮都调用 SetWinEventHook。
     NAME_HOOK_RETRY_S = 30.0
+    # 同一对话框、同一目标最多尝试的次数（没能发起的也算）和间隔：约 3 秒内用完就停，
+    # 不再反复改写地址栏，用户可以自己选位置；资源管理器换了位置后重新计数。
+    MAX_SWITCH_ATTEMPTS = 4
+    SWITCH_RETRY_INTERVAL_S = 0.75
 
     def _setup_waiter(self) -> None:
         """在监控线程上安装 WinEvent 钩子；设置 LUMIPIN_POLLING=1 或安装失败时回到固定轮询。"""
@@ -1529,32 +1854,42 @@ class FileDialogAutoSwitchMonitor:
             time.sleep(self.ACTIVE_INTERVAL_S)
 
     def _try_switch_dialog(self, dlg_hwnd: int, target_folder: str) -> None:
-        """失败保持待跟随状态；只在地址匹配后记录成功，重试有间隔。"""
+        """
+        失败保持待跟随状态；只在地址匹配后记录成功，重试有间隔。
+        每次尝试（包括没能发起的）都计数，满 MAX_SWITCH_ATTEMPTS 次后停下，直到资源管理器换了位置；
+        重试前若用户正在地址栏里输入，立即停下，不覆盖。
+        """
         attempt_key = (dlg_hwnd, target_folder.lower())
+        attempts = self._switch_attempts.get(attempt_key, 0)
+        if attempts >= self.MAX_SWITCH_ATTEMPTS:
+            return
         now = time.monotonic()
         if now < self._switch_retry_after.get(attempt_key, 0):
             return
-        self._switch_retry_after[attempt_key] = now + 0.75
-        started = FileAppPluginHost.jump_file_dialog_to_path(dlg_hwnd, target_folder)
-        if not started:
+        if attempts and FileAppPluginHost.is_user_editing_address(dlg_hwnd, target_folder):
+            # 直接用尽次数、不记成功：不覆盖用户的输入，也不把“停下”当成“已到达目录”。
+            self._switch_attempts[attempt_key] = self.MAX_SWITCH_ATTEMPTS
+            _trace_folder_follow(dlg_hwnd, "user-editing", target_folder)
             return
-        attempts = self._switch_attempts.get(attempt_key, 0) + 1
+        self._switch_retry_after[attempt_key] = now + self.SWITCH_RETRY_INTERVAL_S
+        attempts += 1
         self._switch_attempts[attempt_key] = attempts
-        time.sleep(0.16)
-        if not user32.IsWindow(wintypes.HWND(dlg_hwnd)):
-            return
-        after_dir = FileAppPluginHost.get_dialog_current_folder(dlg_hwnd)
-        if FileAppPluginHost.dialog_folder_matches(after_dir, target_folder) or (
-            not after_dir and FileAppPluginHost.is_legacy_folder_dialog(dlg_hwnd)
-        ):
-            self._switched_dialog_hwnds[dlg_hwnd] = target_folder
-            self._switch_attempts.pop(attempt_key, None)
-            self._switch_retry_after.pop(attempt_key, None)
-            _trace_folder_follow(dlg_hwnd, "navigation-verified", target_folder)
-        elif attempts >= 6:
-            # 暂停后可重试，不能将“重试用尽”当成“已到达目录”。
-            self._switch_attempts[attempt_key] = 0
-            self._switch_retry_after[attempt_key] = time.monotonic() + 3.0
+        if FileAppPluginHost.jump_file_dialog_to_path(dlg_hwnd, target_folder):
+            time.sleep(0.16)
+            if not user32.IsWindow(wintypes.HWND(dlg_hwnd)):
+                return
+            after_dir = FileAppPluginHost.get_dialog_current_folder(dlg_hwnd)
+            if FileAppPluginHost.dialog_folder_matches(after_dir, target_folder) or (
+                not after_dir and FileAppPluginHost.is_legacy_folder_dialog(dlg_hwnd)
+            ):
+                self._switched_dialog_hwnds[dlg_hwnd] = target_folder
+                self._switch_attempts.pop(attempt_key, None)
+                self._switch_retry_after.pop(attempt_key, None)
+                _trace_folder_follow(dlg_hwnd, "navigation-verified", target_folder)
+                return
+        if attempts >= self.MAX_SWITCH_ATTEMPTS:
+            # 不能将“重试用尽”当成“已到达目录”：停在这里，等资源管理器换了位置再重新开始。
+            _trace_folder_follow(dlg_hwnd, "retry-exhausted", target_folder)
 
     def _poll_loop(self) -> None:
         ShellInterop.attach_to_default_desktop()
@@ -1573,7 +1908,6 @@ class FileDialogAutoSwitchMonitor:
 
                 # 1. 若用户当前点击/激活了 Explorer 窗口，立即以该窗口为最高优先级刷新活跃文件夹
                 if fg_cls in ("CabinetWClass", "ExploreWClass"):
-                    self._last_fg_was_explorer = True
                     FileAppPluginHost.query_opened_explorer_folders(
                         preferred_explorer_hwnd=fg_hwnd
                     )
@@ -1612,31 +1946,30 @@ class FileDialogAutoSwitchMonitor:
                     dlg_hwnd = open_dialogs[0]
                     # 必须等待对话框完成初始控件与默认目录挂载后再执行跳转
                     if FileAppPluginHost.is_dialog_ready(dlg_hwnd):
+                        # 只跟随最近用过、仍在桌面上的资源管理器窗口的当前标签；没有合格目标时为空，不跳转
                         opened_folders = FileAppPluginHost.query_opened_explorer_folders(
                             preferred_explorer_hwnd=(
                                 fg_hwnd
                                 if fg_cls in ("CabinetWClass", "ExploreWClass")
                                 else 0
-                            )
+                            ),
+                            follow_target_only=True,
                         )
+                        if opened_folders is None:
+                            # 这一轮读不准（资源管理器正忙、正在切换标签等）：沿用上一轮读准的目标，不算变化
+                            opened_folders = self._follow_folders.get(dlg_hwnd, [])
+                        else:
+                            self._follow_folders[dlg_hwnd] = opened_folders
                         target_folder = opened_folders[0][1] if opened_folders else ""
                         requested = target_folder.lower()
+                        # 只有资源管理器那边换了位置（窗口、标签、目录，或最小化后恢复）才重新跳转；
+                        # 切去资源管理器看一眼再回来时目标不变，不会把用户在对话框里自己选的位置拉回。
                         if self._requested_dialog_folders.get(dlg_hwnd) != requested:
                             self._requested_dialog_folders[dlg_hwnd] = requested
                             self._switched_dialog_hwnds.pop(dlg_hwnd, None)
                             # A→B→A 仍须重新核对地址，不能沿用之前 A 的成功记录。
                             self._switch_attempts.pop((dlg_hwnd, requested), None)
                             self._switch_retry_after.pop((dlg_hwnd, requested), None)
-
-                        # 若用户在对话框打开期间刚去点击过 Explorer 窗口，现在切回对话框，允许重新同步
-                        if self._last_fg_was_explorer and fg_hwnd == dlg_hwnd:
-                            self._last_fg_was_explorer = False
-                            self._switched_dialog_hwnds.pop(dlg_hwnd, None)
-                            if target_folder:
-                                self._switch_attempts.pop(
-                                    (dlg_hwnd, target_folder.lower()), None
-                                )
-                                self._switch_retry_after.pop((dlg_hwnd, target_folder.lower()), None)
 
                         prev_switched_folder = self._switched_dialog_hwnds.get(dlg_hwnd)
                         is_new_dialog = dlg_hwnd not in self._switched_dialog_hwnds
@@ -1695,6 +2028,9 @@ class FileDialogAutoSwitchMonitor:
                 for old_hwnd in list(self._requested_dialog_folders):
                     if not user32.IsWindow(wintypes.HWND(old_hwnd)):
                         self._requested_dialog_folders.pop(old_hwnd, None)
+                for old_hwnd in list(self._follow_folders):
+                    if not user32.IsWindow(wintypes.HWND(old_hwnd)):
+                        self._follow_folders.pop(old_hwnd, None)
                 for attempt_key in list(self._switch_retry_after):
                     if not user32.IsWindow(wintypes.HWND(attempt_key[0])):
                         self._switch_retry_after.pop(attempt_key, None)
