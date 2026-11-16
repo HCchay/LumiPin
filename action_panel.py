@@ -149,7 +149,8 @@ class ActionPanel(QDialog):
         local = self.wheel.mapFromGlobal(point)
         center, outer, _ = self.wheel.geometry_values()
         delta = QPointF(local)-center
-        return delta.x()**2+delta.y()**2 <= (outer+4)**2
+        # 包含悬停外扩的可见边缘，高 DPI 下按缩放后的幅度保留容差。
+        return delta.x()**2+delta.y()**2 <= (outer+max(4, S(3)))**2
 
     def menu_contains(self, point):
         """右键菜单打开时，全局逻辑坐标 point 是否落在菜单上。"""

@@ -786,7 +786,9 @@ class PanelTests(unittest.TestCase):
         self.controller.execute_command.assert_not_called()
         self.assertTrue(panel.isVisible())
         self.assertEqual(wheel.pages, 1)
-        QTest.qWait(60)  # 等外圈显现；未显示的动作不应被误触。
+        # 固定展开进度，避免系统调度使等待 60ms 后仍未收到动画帧。
+        wheel.open_animation.pause()
+        wheel.open_animation.setCurrentTime(60)
         save_index = next(i for i, action in enumerate(wheel.items) if action.id == 'photoshop.save')
         self.assertEqual(wheel.index_at(wheel.slot_point(save_index)), save_index)
         self.assertEqual(wheel.index_at(wheel.slot_point(15)), -1)

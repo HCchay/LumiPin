@@ -4,7 +4,7 @@
 入口增减（例如资源管理器读到选区类型后补上或撤下入口）在原位置淡入淡出，不直接跳变。"""
 import math
 from PyQt5.QtCore import Qt, QPointF, QRectF, QSize, pyqtSignal, QVariantAnimation, QEasingCurve
-from PyQt5.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPixmap
+from PyQt5.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPixmap, QLinearGradient
 from PyQt5.QtWidgets import QWidget
 from actions_bar import paint_vector_icon
 from ui_theme import S, make_font, is_dark_mode
@@ -64,6 +64,7 @@ class ActionWheel(QWidget):
     OPEN_MS = 100
     PAGE_MS = 130
     HOVER_MS = 90
+    PRESS_MS = 55
     # 入口增减的淡入淡出时长（OutCubic）；Windows 关闭“动画效果”时直接切换。
     CHANGE_MS = 140
 
@@ -75,6 +76,10 @@ class ActionWheel(QWidget):
         self.hovered = -1
         self.reveal = 1.0
         self.highlight = 1.0
+        self._hover_levels = {}
+        self._hover_start = {}
+        self._pressed_index = -1
+        self.press = 0.0
         self._background = QPixmap()
         self._background_scaled = QPixmap()
         self._background_size = None
@@ -87,6 +92,7 @@ class ActionWheel(QWidget):
         self._glass_brush = None
         self._glass_shadows = ()
         self._glass_shadow_opacity = 0.0
+        self._sector_cache_key, self._sector_cache = None, {}
         self.motion_enabled = True
         self.busy = False
         self.feedback_title = ""
@@ -109,6 +115,10 @@ class ActionWheel(QWidget):
         self.hover_animation.setDuration(self.HOVER_MS)
         self.hover_animation.setEasingCurve(QEasingCurve.OutCubic)
         self.hover_animation.valueChanged.connect(self._highlight_changed)
+        self.press_animation = QVariantAnimation(self)
+        self.press_animation.setDuration(self.PRESS_MS)
+        self.press_animation.setEasingCurve(QEasingCurve.OutCubic)
+        self.press_animation.valueChanged.connect(self._press_changed)
         # 入口增减的过渡：change 从 0 走到 1；_appearing 是新出现的入口 id，
         # _leaving 是正在原位置淡出的入口（旧列表中的绝对索引 → 动作）。
         self.change = 1.0
@@ -209,17 +219,53 @@ class ActionWheel(QWidget):
             x, y, image = tile
             alpha = opacity if slot >= self.PAGE_SIZE else self._slot_opacity(slot) * self.ring_growth(slot)
             if alpha > 0:
+                painter.save()
                 painter.setOpacity(alpha * self._glass_shadow_opacity)
                 painter.drawImage(x, y, image)
+                painter.restore()
 
     def _highlight_changed(self, value):
         self.highlight = float(value)
+        keys = set(self._hover_start)
+        if self.hovered >= 0:
+            keys.add(self.hovered)
+        self._hover_levels = {index: start + ((1.0 if index == self.hovered else 0.0)-start)*self.highlight
+                              for index in keys for start in (self._hover_start.get(index, 0.0),)}
+        self._hover_levels = {index: level for index, level in self._hover_levels.items() if level > .001}
         self.update()
+
+    def _press_changed(self, value):
+        self.press = float(value)
+        self.update()
+
+    def _animate_press(self, target):
+        self.press_animation.stop()
+        if abs(self.press-target) < .001:
+            return
+        if self.motion_enabled:
+            self.press_animation.setStartValue(self.press)
+            self.press_animation.setEndValue(float(target))
+            self.press_animation.start()
+        else:
+            self.press = float(target)
+        self.update()
+
+    def _reset_material_motion(self):
+        self.hover_animation.stop()
+        self.press_animation.stop()
+        self._hover_levels.clear()
+        self._hover_start.clear()
+        self.highlight = 0.0
+        self._pressed_index, self.press = -1, 0.0
+
+    def hover_amount(self, slot):
+        index = self.page*self.PAGE_SIZE + slot
+        return self._hover_levels.get(index, self.highlight if index == self.hovered else 0.0)
 
     def prepare_open(self, page_change=False):
         """首次绘制前准备起始帧，避免先闪出上次结束时的完整轮盘。"""
         self.open_animation.stop()
-        self.hover_animation.stop()
+        self._reset_material_motion()
         self.reveal = 1.0
         if self.motion_enabled:
             origin = .35 if page_change else 0.0
@@ -241,12 +287,15 @@ class ActionWheel(QWidget):
 
     def _animate_hover(self):
         self.hover_animation.stop()
+        self._hover_start = dict(self._hover_levels)
         self.highlight = 1.0
-        if self.motion_enabled and self.hovered >= 0:
+        if self.motion_enabled and (self.hovered >= 0 or self._hover_start):
             self.highlight = 0.0
             self.hover_animation.setStartValue(0.0)
             self.hover_animation.setEndValue(1.0)
             self.hover_animation.start()
+        else:
+            self._hover_levels = {self.hovered: 1.0} if self.hovered >= 0 else {}
         self.update()
 
     def display_scale(self):
@@ -266,7 +315,7 @@ class ActionWheel(QWidget):
 
     def hideEvent(self, event):
         self.open_animation.stop()
-        self.hover_animation.stop()
+        self._reset_material_motion()
         self._stop_change()
         super().hideEvent(event)
 
@@ -291,6 +340,7 @@ class ActionWheel(QWidget):
             self._begin_change(previous)
         self.page = min(self.page, self.pages - 1)
         self.hovered = -1
+        self._reset_material_motion()
         self.pageChanged.emit(self.page, self.pages)
         self.update()
 
@@ -338,21 +388,61 @@ class ActionWheel(QWidget):
         """扇区路径（四角为圆角）；inset > 0 时返回向内收缩 inset 像素的轮廓，供描边环使用。"""
         center, _, _ = self.geometry_values()
         inner, outer = self.ring_radii(slot)
+        if self.background_mode == 'glass':
+            start = (slot % 8)*45-22.5
+            end = start+45
+            _, radius, _ = self.geometry_values()
+            half_gap = radius*.014
+            state = (self.width(), self.height(), S(8), self.reveal)
+            if self._sector_cache_key != state:
+                self._sector_cache_key, self._sector_cache = state, {}
+            cached = self._sector_cache.get((slot,inset))
+            if cached is not None:
+                return QPainterPath(cached)
+            # 基础轮廓共用固定射线，各退半个间隙；绘制反馈由 visual_sector 处理。
+            path = wedge_path(center, inner-half_gap, outer+half_gap, 90-start, 90-end,
+                              corner_radius(min(self.width(), self.height()))+half_gap, half_gap+inset)
+            self._sector_cache[(slot,inset)] = QPainterPath(path)
+            return path
         start = 90 - (slot % 8) * 45 + 21
         return wedge_path(center, inner, outer, start, start - 42,
                           corner_radius(min(self.width(), self.height())), inset)
 
+    def visual_sector(self, slot, inset=0.0, *, hit_test=False):
+        """边线沿法线外扩/内收，保持圆弧同心；四角随按下内收，内容不缩放。"""
+        if self.background_mode != 'glass' or not self.isEnabled() or self.busy:
+            return self.sector(slot, inset)
+        index = self.page*self.PAGE_SIZE+slot
+        hover = self.hover_amount(slot)
+        pressed = self.press if self._pressed_index == index and not hit_test else 0.0
+        center, radius, _ = self.geometry_values()
+        # 500px 下每条边悬停外扩约 2.5px，按下缩至原轮廓内约 2px。
+        # 幅度同时受像素尺寸与间隙约束，快速划过时邻块也不会相碰。
+        grow = min(S(3), radius*.010)*hover
+        shrink = min(S(2), radius*.008)
+        offset = -grow*(1-pressed)+shrink*pressed
+        if pressed <= 0 and abs(offset) < .0001:
+            return self.sector(slot, inset)
+        inner, outer = self.ring_radii(slot)
+        half_gap = radius*.014
+        start = 90-(slot % 8)*45+22.5
+        # 四角只跟随按下状态，不再与悬停外扩叠加一段反向的内收脉冲。
+        extra = min(S(9), radius*.0375)*pressed
+        return wedge_path(center, inner-half_gap, outer+half_gap, start, start-45,
+                          corner_radius(min(self.width(), self.height()))+half_gap+extra,
+                          half_gap+inset+offset)
+
     def sector_ring(self, slot, width):
         """扇区内侧宽 width 像素的描边环：原轮廓 + 内缩轮廓，奇偶填充后用 fillPath 填色。"""
-        ring = self.sector(slot)
-        ring.addPath(self.sector(slot, width))
+        ring = self.visual_sector(slot)
+        ring.addPath(self.visual_sector(slot, width))
         ring.setFillRule(Qt.OddEvenFill)
         return ring
 
     def slot_point(self, slot):
         center, _, _ = self.geometry_values()
         inner, outer = self.ring_radii(slot)
-        angle = math.radians((slot % 8) * 45 - 90)
+        angle = math.radians((slot % 8)*45-90)
         radius = (outer + inner) / 2
         return QPointF(center.x()+math.cos(angle)*radius,
                        center.y()+math.sin(angle)*radius).toPoint()
@@ -361,10 +451,12 @@ class ActionWheel(QWidget):
         if not self.isEnabled() or self.busy:
             return -1
         point = self._logical_point(point)
+        # 扩出的可见边线也能点击；内收期间保留原命中范围，避免边缘按下后失去悬停。
         for slot in range(self.PAGE_SIZE):
             index = self.page * self.PAGE_SIZE + slot
             if (index < len(self.items) and self.ring_opacity(slot) >= .12
-                    and self.sector(slot).contains(QPointF(point))):
+                    and (self.sector(slot).contains(QPointF(point))
+                         or self.visual_sector(slot, hit_test=True).contains(QPointF(point)))):
                 return index
         return -1
 
@@ -391,6 +483,8 @@ class ActionWheel(QWidget):
 
     def mouseMoveEvent(self, event):
         index = self.index_at(event.pos())
+        if self._pressed_index >= 0 and index != self._pressed_index:
+            self._animate_press(0)
         if index != self.hovered:
             self.hovered = index
             self.selected.emit(index)
@@ -399,9 +493,21 @@ class ActionWheel(QWidget):
     def leaveEvent(self, event):
         self.hovered = -1
         self.selected.emit(-1)
-        self.update()
+        self._animate_hover()
+        self._animate_press(0)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._pressed_index = self.index_at(event.pos())
+            if self._pressed_index >= 0:
+                self._animate_press(1)
+            event.accept()
+        else:
+            super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._animate_press(0)
         if event.button() == Qt.LeftButton and self.isEnabled():
             index = self.index_at(event.pos())
             if index >= 0:
@@ -425,19 +531,34 @@ class ActionWheel(QWidget):
     def _paint_item(self, painter, slot, path, action, active, style):
         """画一个入口：底色（玻璃 / 纯色 / 个人图片）、悬停效果、图标、标题和收藏星标；透明度由调用方设置。"""
         dark, fg, surface, border, blue, factor, glass, textured = style
+        highlight = self.hover_amount(slot) if active else 0.0
         if glass is not None:
-            # 玻璃块不描边，边缘由材质自身的高光勾勒；悬停时叠一层淡蓝，并沿内侧描一圈蓝边。
             painter.fillPath(path, glass)
-            if active:
+            pressed = self.press if self._pressed_index == self.page*self.PAGE_SIZE+slot else 0.0
+            if highlight > 0 or pressed > 0:
+                # 复用玻璃纹理；表面透光与边缘高光随悬停增强，按下时收敛并压暗。
+                shine = highlight * (1-.7*pressed)
+                bounds = path.boundingRect()
                 tint = QColor(101, 179, 255) if dark else QColor(0, 113, 227)
-                tint.setAlpha(round((52 if dark else 34) * self.highlight))
+                tint.setAlpha(round((30 if dark else 14)*highlight))
                 painter.fillPath(path, tint)
-                painter.fillPath(self.sector_ring(slot, 1.5), QColor(blue))
+                gloss = QLinearGradient(bounds.topLeft(), bounds.bottomRight())
+                gloss.setColorAt(0, QColor(255, 255, 255, round(130*shine)))
+                gloss.setColorAt(.32+.18*highlight, QColor(235, 248, 255, round(72*shine)))
+                gloss.setColorAt(1, QColor(255, 255, 255, 0))
+                painter.fillPath(path, gloss)
+                if pressed > 0:
+                    painter.fillPath(path, QColor(12, 30, 55, round(42*pressed)))
+                light = QLinearGradient(bounds.topLeft(), bounds.bottomRight())
+                light.setColorAt(0, QColor(255, 255, 255, round(245*shine)))
+                light.setColorAt(.5, QColor(215, 240, 255, round(150*shine)))
+                light.setColorAt(1, QColor(100, 170, 255, round(85*shine)))
+                painter.fillPath(self.sector_ring(slot, 1.3), light)
         else:
             fill = QColor(surface)
             if active:
                 target = QColor("#173f64" if dark else "#e2efff")
-                fill = QColor(*(round(a+(b-a)*self.highlight) for a, b in
+                fill = QColor(*(round(a+(b-a)*highlight) for a, b in
                                 zip(fill.getRgb()[:3], target.getRgb()[:3])))
             if textured:
                 fill.setAlpha(210 if active else (180 if dark else 150))
@@ -448,7 +569,7 @@ class ActionWheel(QWidget):
         # 文字与图标随扇区向外移动，尚未长出的部分不越过扇区边缘。
         painter.setClipPath(path)
         point = self.slot_point(slot)
-        icon_size = S(24)*factor*(1+.10*self.highlight if active else 1)
+        icon_size = S(24)*factor*(1 if self.background_mode == 'glass' else (1+.10*highlight if active else 1))
         paint_vector_icon(painter, action.icon, blue,
                           QRectF(point.x()-icon_size/2, point.y()-S(23)*factor, icon_size, icon_size))
         painter.setFont(make_font(11*factor, True))
@@ -489,8 +610,9 @@ class ActionWheel(QWidget):
         for slot in range(self.PAGE_SIZE):
             index = self.page*self.PAGE_SIZE+slot
             ring_opacity = self.ring_opacity(slot) * (1 if self.isEnabled() and not self.busy else .45)
-            path = self.sector(slot)
+            path = self.visual_sector(slot)
             action, shown, gone, fading, empty = self._slot_weights(slot)
+            painter.save()
             if empty > 0:
                 # 空槽画一块淡淡的占位；入口淡入淡出时，占位与入口按进度此消彼长。
                 painter.setOpacity(ring_opacity*.28*empty)
@@ -501,11 +623,12 @@ class ActionWheel(QWidget):
                     painter.fillPath(self.sector_ring(slot, 1), QColor(border))
             if shown > 0:
                 painter.setOpacity(ring_opacity*shown)
-                self._paint_item(painter, slot, path, action, index == self.hovered, style)
+                self._paint_item(painter, slot, path, action, index == self.hovered or self.hover_amount(slot) > .001, style)
             if fading > 0:
                 # 正在淡出的入口画在最上层，不再显示悬停效果。
                 painter.setOpacity(ring_opacity*fading)
                 self._paint_item(painter, slot, path, gone, False, style)
+            painter.restore()
         painter.setOpacity(opacity)
         if glass is not None:
             disc = QPainterPath()

@@ -92,6 +92,7 @@ class WheelGlassTests(unittest.TestCase):
     def test_wheel_sectors_match_glass_field(self):
         side = 520
         wheel = action_wheel.ActionWheel()
+        wheel.background_mode = 'glass'
         wheel.resize(side, side)
         image = QImage(side, side, QImage.Format_RGB32)
         image.fill(QColor(0, 0, 0))
@@ -110,8 +111,8 @@ class WheelGlassTests(unittest.TestCase):
         self.assertEqual(int(((painted != label) & (np.abs(fld["dmin"]) > .5)).sum()), 0)
 
         center, outer, _ = wheel.geometry_values()
-        # 顶部外圈扇区（槽位 8）跨 69°~111°：111° 一侧的外角倒圆角后，顶点沿角平分线向内约 2.6 像素才进入扇区。
-        angle = math.radians(111)
+        # 固定像素缝隙：侧边从 112.5° 分界线平移半个间隙，按实际交点检查圆角。
+        angle = math.radians(112.5-math.degrees(math.asin(.014)))
         vertex = QPointF(center.x() + outer * math.cos(angle), center.y() - outer * math.sin(angle))
         bisector = QPointF((math.sin(angle) - math.cos(angle)) / math.sqrt(2),
                            (math.sin(angle) + math.cos(angle)) / math.sqrt(2))

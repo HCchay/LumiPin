@@ -9,7 +9,7 @@
 玻璃是弹出瞬间的静态快照，打开期间不随背景变化。
 
 几何与 ActionWheel 保持一致（物理像素，DPR=1）：outer = min(w, h)/2 - S(8)，inner = 0.24R，
-内外圈分界 0.59R、间隙 0.014R，扇区 42°（相邻扇区留 3°），中心圆半径 inner - S(5)。
+内外圈分界 0.59R、半间隙 0.014R，每个 45° 扇区沿侧边各退半间隙，中心圆半径 inner - S(5)。
 扇区四角为圆角，半径由 corner_radius 给出（约为边长的 1.2%），与 ActionWheel 的扇区路径共用。
 
 位移图和高光向块外延伸 EDGE_PAD 像素、沿用边缘处的值：扇区轮廓交给 Qt 的覆盖率抗锯齿，
@@ -125,10 +125,11 @@ def _field(width, height, s8, s5):
     phi = (theta - c + 180.0) % 360.0 - 180.0
     sgn = np.where(phi >= 0, 1.0, -1.0).astype(np.float32)
     aphi = np.abs(phi)
-    d_near = r * np.sin(np.radians(21.0 - aphi))
-    d_far = r * np.sin(np.radians(21.0 + aphi))
+    # 共享 45° 分界线两侧各退 gap，得到与半径无关的固定像素缝隙。
+    d_near = r * np.sin(np.radians(22.5 - aphi)) - gap
+    d_far = r * np.sin(np.radians(22.5 + aphi)) - gap
     # 侧边是过圆心的射线；屏幕坐标下逆时针切向为 (-sinα, -cosα)，再按所在侧取外法线。
-    a_near, a_far = np.radians(c + sgn * 21.0), np.radians(c - sgn * 21.0)
+    a_near, a_far = np.radians(c + sgn * 22.5), np.radians(c - sgn * 22.5)
     n_near = (-sgn * np.sin(a_near), -sgn * np.cos(a_near))
     n_far = (sgn * np.sin(a_far), sgn * np.cos(a_far))
     best = np.full(r.shape, -1e9, np.float32)
@@ -154,7 +155,7 @@ def _field(width, height, s8, s5):
         wb = rho - d_near
         corner = (wa > 0) & (wb > 0)
         rc = np.where(on_inner, r0 + rho, r1 - rho)
-        ac = np.radians(c + sgn * (21.0 - np.degrees(np.arcsin(np.minimum(rho / rc, 1.0)))))
+        ac = np.radians(c + sgn * (22.5 - np.degrees(np.arcsin(np.minimum((rho+gap) / rc, 1.0)))))
         qx, qy = dx - rc * np.cos(ac), dy + rc * np.sin(ac)
         qd = np.maximum(np.hypot(qx, qy), 1e-3)
         sd = np.where(corner, rho - qd, m)
