@@ -23,6 +23,7 @@ STARTF_FORCEOFFFEEDBACK = 0x00000080
 # 随包工具相对 resource_dir() 的位置；打包脚本（packaging/build_package.py）按同样的位置放置文件。
 BUNDLED_FFMPEG_DIR = ("imageio_ffmpeg", "binaries")
 BUNDLED_SPINE_BAKE_DIR = "spine-bake"
+BUNDLED_PS_SHORTCUTS_DIR = ("presets", "photoshop")
 
 # 与各模块原先的 os.path.abspath(__file__) 写法一致，不解析符号链接，源码版路径保持不变。
 _SOURCE_DIR = Path(os.path.dirname(os.path.abspath(__file__)))
@@ -113,3 +114,8 @@ def bundled_spine_bake():
         return None
     root = resource_dir() / BUNDLED_SPINE_BAKE_DIR
     return root if (root / "queue-cli.mjs").is_file() else None
+
+
+def bundled_ps_shortcuts_dir() -> Path:
+    """随程序分发的 Photoshop 快捷键预设模板目录（源码版与打包版均可用）。"""
+    return resource_dir().joinpath(*BUNDLED_PS_SHORTCUTS_DIR)

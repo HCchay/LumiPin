@@ -309,7 +309,10 @@ class RecordingTests(unittest.TestCase):
             with patch('pro_features.grab_screen_rect_pil',return_value=Image.new('RGB',(512,512),'red')):
                 with patch('recording_encoded.subprocess.Popen',side_effect=stalled):
                     dialog._toggle_recording()
-                    QTest.qWait(150)
+                    # 先等待真实编码线程进入，再计量关闭耗时；整套测试运行时启动不保证在 150ms 内完成。
+                    deadline=time.monotonic()+3
+                    while not entered.is_set() and time.monotonic()<deadline:
+                        QTest.qWait(10)
                     self.assertTrue(entered.is_set())
                     started=time.monotonic();dialog.done(0)
                     self.assertLess(time.monotonic()-started,.3)

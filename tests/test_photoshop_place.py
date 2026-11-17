@@ -1,4 +1,4 @@
-"""PSD 置入流程及脚本语义回归；不修改用户的 Photoshop 文档。"""
+"""文件置入流程及脚本语义回归；不修改用户的 Photoshop 文档。"""
 import json
 from pathlib import Path
 import shutil
@@ -39,17 +39,40 @@ class PhotoshopPlaceTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), b'test fixture')
         self.assertEqual(self.app.DoJavaScript.call_count, 2)
 
+    def test_existing_files_are_not_filtered_by_extension(self):
+        for suffix in ('.png', '.PSB', '.jpg', '.jpeg', '.tiff', '.webp', '.custom'):
+            with self.subTest(suffix=suffix):
+                self.source = Path(self.temp.name) / ('置入测试' + suffix)
+                self.source.write_bytes(b'fixture delegated to Photoshop')
+                self.app.reset_mock()
+                self.app.DoJavaScript.side_effect = [self.ready(), 'placed:layer']
+                self.assertIn('已置入智能对象', self.place())
+                self.assertEqual(self.app.DoJavaScript.call_count, 2)
+                self.assertEqual(self.source.read_bytes(), b'fixture delegated to Photoshop')
+
+    def test_picker_exposes_all_files_and_action_has_generic_title(self):
+        self.assertIn('所有文件:*.*', ps.PSD_SOURCE_SCRIPT)
+        self.assertNotIn('*.psd', ps.PSD_SOURCE_SCRIPT)
+        self.assertEqual(ActionRegistry().resolve('photoshop.place_psd', 'photoshop').title, '置入文件')
+
+    def test_unsupported_file_reports_photoshop_failure(self):
+        self.app.DoJavaScript.side_effect = [self.ready(), 'place_failed:' + quote('invalid format')]
+        with self.assertRaisesRegex(ValueError, '无法置入此文件.*') as caught:
+            self.place()
+        self.assertIn('invalid format', str(caught.exception))
+
     def test_cancel_and_no_document_do_not_place(self):
         self.app.DoJavaScript.return_value = 'cancelled'
-        self.assertEqual(self.place(), '已取消置入 PSD')
+        self.assertEqual(self.place(), '已取消置入文件')
         self.app.DoJavaScript.assert_called_once()
         self.app.DoJavaScript.return_value = 'no_document'
         with self.assertRaisesRegex(ValueError, '没有打开文档'):
             self.place()
 
-    def test_invalid_missing_or_non_psd_source_never_places(self):
+    def test_invalid_missing_or_directory_source_never_places(self):
         for result in ('bad', 'ready:17\nrelative.psd', 'ready:x\n' + quote(str(self.source)),
-                       'ready:17\n' + quote(str(self.source.with_suffix('.png')))):
+                       'ready:17\n' + quote(str(self.source.with_suffix('.png'))),
+                       'ready:17\n' + quote(self.temp.name)):
             with self.subTest(result=result):
                 self.app.reset_mock()
                 self.app.DoJavaScript.return_value = result
@@ -98,16 +121,18 @@ class PhotoshopPlaceTests(unittest.TestCase):
             node = str(candidate) if candidate.is_file() else None
         if not node:
             self.skipTest('Node 未安装，跳过 ExtendScript 模拟执行')
-        script = ps._place_psd_script(17, 'C:/素材/中文 & test.psd')
+        scripts = {f'C:/素材/中文 & test.{ext}': ps._place_psd_script(17, f'C:/素材/中文 & test.{ext}')
+                   for ext in ('psd', 'PSB', 'png', 'jpg', 'tiff', 'custom')}
         harness = r'''
 const assert = require('assert');
-const source = SCRIPT;
-function run(mode) {
+const sources = SCRIPTS;
+function run(mode, sourcePath) {
+  const source = sources[sourcePath];
   let calls = 0;
   let descriptor;
   const previous = {name:'before'};
   const doc = {id:mode==='changed'?18:17, activeHistoryState:previous,
-    fullName:{fsName:mode==='self'?'C:/素材/中文 & test.psd':'C:/target.psd'},
+    fullName:{fsName:mode==='self'?sourcePath:'C:/target.psd'},
     activeLayer:{kind:'old',name:'old'}};
   const app = {documents:mode==='empty'?[]:[doc],activeDocument:doc};
   function File(path) { this.fsName=path; this.name=path.split('/').pop(); this.exists=mode!=='missing'; }
@@ -129,19 +154,21 @@ function run(mode) {
   if(mode==='ok') {
     assert.equal(result,'placed:'+encodeURIComponent('中文素材'));
     assert.equal(descriptor.values.linked,false);
-    assert.equal(descriptor.values.null.fsName,'C:/素材/中文 & test.psd');
+    assert.equal(descriptor.values.null.fsName,sourcePath);
   }
   return result;
 }
-assert.equal(run('changed'),'document_changed');
-assert.equal(run('empty'),'no_document');
-assert.equal(run('self'),'same_document');
-assert.equal(run('missing'),'invalid_source');
-assert.equal(run('raster'),'not_smart_object');
-assert.equal(run('throw'),'thrown');
-run('ok');
-console.log('7 script scenarios passed');
-'''.replace('SCRIPT', json.dumps(script))
+for (const sourcePath of Object.keys(sources)) {
+assert.equal(run('changed',sourcePath),'document_changed');
+assert.equal(run('empty',sourcePath),'no_document');
+assert.equal(run('self',sourcePath),'same_document');
+assert.equal(run('missing',sourcePath),'invalid_source');
+assert.equal(run('raster',sourcePath),'not_smart_object');
+assert.equal(run('throw',sourcePath),'place_failed:'+encodeURIComponent('place failed'));
+run('ok',sourcePath);
+}
+console.log('42 script scenarios passed');
+'''.replace('SCRIPTS', json.dumps(scripts))
         result = subprocess.run([node, '-e', harness], capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 

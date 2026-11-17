@@ -94,7 +94,13 @@ def fit_text_result(dialog, editor, minimum_width=460, preview_width=0):
     document.setDefaultTextOption(option)
     document.setPlainText(sample)
     document.setTextWidth(max(S(80), width-S(80)-preview_width))
-    body_height = S(360) if len(text) > len(sample) else int(document.size().height())+S(18)
+    measure_rich_text = getattr(editor, 'content_height_for_width', None)
+    if len(text) > len(sample):
+        body_height = S(360)
+    elif measure_rich_text is not None:
+        body_height = int(measure_rich_text(max(S(80), width-S(80)-preview_width)))+S(18)
+    else:
+        body_height = int(document.size().height())+S(18)
     body_height = max(S(160 if preview_width else 62), min(S(360), body_height))
     # 用布局自身测量顶栏、按钮、折叠原文等高度，不依赖固定窗口高度。
     editor._content_height = body_height

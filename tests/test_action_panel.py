@@ -29,6 +29,7 @@ import ui_theme
 
 APP = QApplication.instance() or QApplication([])
 APP.setQuitOnLastWindowClosed(False)
+GENERAL_ACTION_COUNT = len(ActionRegistry().applicable("general"))
 OUTPUT = Path(os.environ.get("LUMIPIN_ACTION_ARTIFACTS", str(Path(tempfile.gettempdir()) / "LumiPin-action-checks")))
 OUTPUT.mkdir(parents=True, exist_ok=True)
 
@@ -549,14 +550,15 @@ class SelectionTypeTests(unittest.TestCase):
 
     def test_type_entries_sort_after_common_file_entries(self):
         registry = ActionRegistry()
-        types = ['explorer.pin', 'explorer.photoshop', 'explorer.video_gif', 'explorer.spine_export',
-                 'explorer.spine_bake']
-        self.assertEqual([a.id for a in registry.applicable('explorer')][-8:], self.COMMON + types)
+        types = ['explorer.pin', 'explorer.photoshop', 'explorer.video_gif', 'explorer.video_merge',
+                 'explorer.spine_export', 'explorer.spine_bake']
+        self.assertEqual([a.id for a in registry.applicable('explorer')][-9:], self.COMMON + types)
         # 收藏只在各自分组内靠前：类型入口始终排在复制路径、文件名和批量重命名之后。
         favorites = ['explorer.photoshop', 'explorer.rename']
-        ids = [a.id for a in registry.applicable('explorer', favorites=favorites)][-8:]
+        ids = [a.id for a in registry.applicable('explorer', favorites=favorites)][-9:]
         self.assertEqual(ids, ['explorer.rename', 'explorer.paths', 'explorer.names', 'explorer.photoshop',
-                               'explorer.pin', 'explorer.video_gif', 'explorer.spine_export', 'explorer.spine_bake'])
+                               'explorer.pin', 'explorer.video_gif', 'explorer.video_merge',
+                               'explorer.spine_export', 'explorer.spine_bake'])
 
 
 class PhotoshopActionTests(unittest.TestCase):
@@ -600,6 +602,32 @@ class PhotoshopActionTests(unittest.TestCase):
 
 
 class PanelTests(unittest.TestCase):
+    def test_selected_text_ai_uses_selection_capture_and_restores_clipboard(self):
+        from screenshot_ai_dialog import ScreenshotAIDialog
+        self.show()
+        QApplication.clipboard().setText('原剪贴板')
+        self.native.copy_text = '选中的报错内容'
+        with patch.object(ScreenshotAIDialog, 'show'), patch.object(ScreenshotAIDialog, 'raise_'), \
+                patch.object(ScreenshotAIDialog, 'activateWindow'):
+            self.hub.run('ai.selection')
+            wait_until(lambda: bool(self.hub._active_dialogs))
+        dialog = next(iter(self.hub._active_dialogs))
+        self.assertEqual(dialog.source_text, '选中的报错内容')
+        self.assertEqual(dialog.turns, [])
+        self.assertIsNone(dialog.request.reply)
+        self.assertFalse(self.hub.panel.busy)
+        self.assertEqual(QApplication.clipboard().text(), '原剪贴板')
+        self.assertIn((101, 'Ctrl+C'), self.native.sent)
+
+    def test_empty_selected_text_ai_does_not_fall_back_to_clipboard(self):
+        self.show()
+        QApplication.clipboard().setText('不应发送的旧剪贴板')
+        self.native.copy_text = ''
+        self.hub.run('ai.selection')
+        wait_until(lambda: not self.hub.panel.busy)
+        self.assertFalse(self.hub._active_dialogs)
+        self.assertEqual(QApplication.clipboard().text(), '不应发送的旧剪贴板')
+
     def setUp(self):
         self.enterContext(patch.object(QApplication, "clipboard", return_value=IsolatedClipboard()))
         self.tmp = tempfile.TemporaryDirectory()
@@ -785,24 +813,24 @@ class PanelTests(unittest.TestCase):
         self.hub._mouse_release((opening.x(), opening.y()))
         self.controller.execute_command.assert_not_called()
         self.assertTrue(panel.isVisible())
-        self.assertEqual(wheel.pages, 1)
+        self.assertEqual(wheel.pages, 2)
         # 固定展开进度，避免系统调度使等待 60ms 后仍未收到动画帧。
         wheel.open_animation.pause()
         wheel.open_animation.setCurrentTime(60)
         save_index = next(i for i, action in enumerate(wheel.items) if action.id == 'photoshop.save')
         self.assertEqual(wheel.index_at(wheel.slot_point(save_index)), save_index)
-        self.assertEqual(wheel.index_at(wheel.slot_point(15)), -1)
+        self.assertEqual(wheel.index_at(wheel.slot_point(15)), 15)
         point = wheel.mapToGlobal(wheel.slot_point(save_index))
         self.hub._mouse_release((point.x(), point.y()))
         self.assertEqual(self.native.sent, [(101, "Ctrl+S")])
         self.show()
         QTest.mouseClick(wheel, Qt.LeftButton, pos=wheel.geometry_values()[0].toPoint())
         self.assertFalse(panel.isVisible())
-        # 模拟更多已注册动作，第二页仍按同样的双圈几何命中。
-        wheel.set_items(list(wheel.items) * 2, [])
+        # Photoshop 现共 18 项（第 1 页 16 项 + 第 2 页 2 项），第二页仍按同样的双圈几何命中，未填满的槽位返回 -1。
         wheel.turn_page(1)
         self.assertEqual(wheel.page, 1)
         self.assertEqual(wheel.index_at(wheel.slot_point(0)), 16)
+        self.assertEqual(wheel.index_at(wheel.slot_point(1)), 17)
         self.assertEqual(wheel.index_at(wheel.slot_point(15)), -1)
 
     def test_wheel_motion_restarts_and_can_be_disabled(self):
@@ -1547,12 +1575,12 @@ class PanelTests(unittest.TestCase):
         folder = root/'目录'
         folder.mkdir()
         common = ['explorer.paths', 'explorer.names', 'explorer.rename']
-        everything = common + ['explorer.pin', 'explorer.photoshop', 'explorer.video_gif',
+        everything = common + ['explorer.pin', 'explorer.photoshop', 'explorer.video_gif', 'explorer.video_merge',
                                'explorer.spine_export', 'explorer.spine_bake']
         cases = (((), [], 1), ((folder,), common, 1),
                  ((png,), common + ['explorer.pin', 'explorer.photoshop'], 1),
                  ((png, png2), common + ['explorer.photoshop'], 1), ((psd,), common + ['explorer.photoshop'], 1),
-                 ((mp4,), common + ['explorer.video_gif'], 1),
+                 ((mp4,), common + ['explorer.video_gif', 'explorer.video_merge'], 1),
                  ((spine,), common + ['explorer.spine_export', 'explorer.spine_bake'], 1),
                  ((skel,), common + ['explorer.spine_bake'], 1), ((txt,), common, 1),
                  ((gif,), common + ['explorer.pin', 'explorer.photoshop'], 1), (None, everything, 2))
@@ -1563,7 +1591,7 @@ class PanelTests(unittest.TestCase):
                 wait_until(lambda: not self.hub._visibility_task.busy)
                 ids = [a.id for a in self.hub.panel.wheel.items]
                 # 前 9 个通用动作位置不变；资源管理器入口按选区类型排在后面。
-                self.assertEqual(ids[9:], expected)
+                self.assertEqual(ids[GENERAL_ACTION_COUNT:], expected)
                 self.assertEqual(self.hub.panel.wheel.pages, pages)
                 self.hub.panel.refresh()  # 收藏或排序刷新得到同样的顺序。
                 self.assertEqual([a.id for a in self.hub.panel.wheel.items], ids)
@@ -1592,8 +1620,8 @@ class PanelTests(unittest.TestCase):
         # 读取选区期间只显示通用文件入口，类型入口还不能执行。
         self.assertEqual(panel.selection, PENDING_SELECTION)
         before = [a.id for a in wheel.items]
-        self.assertEqual(before[9:], ['explorer.paths', 'explorer.names', 'explorer.rename'])
-        self.assertEqual(len(before), 12)
+        self.assertEqual(before[GENERAL_ACTION_COUNT:], ['explorer.paths', 'explorer.names', 'explorer.rename'])
+        self.assertEqual(len(before), GENERAL_ACTION_COUNT + 3)
         with patch.object(self.hub.selection, 'start') as capture:
             self.hub.run('explorer.photoshop')
             capture.assert_not_called()
@@ -1602,8 +1630,8 @@ class PanelTests(unittest.TestCase):
         wait_until(lambda: not self.hub._visibility_task.busy)
         ids = [a.id for a in wheel.items]
         # 结果到达后，已显示的入口和悬停位置都不变，类型入口只追加在末尾（收藏的 Photoshop 在前）。
-        self.assertEqual(ids[:12], before)
-        self.assertEqual(ids[12:], ['explorer.photoshop', 'explorer.pin'])
+        self.assertEqual(ids[:len(before)], before)
+        self.assertEqual(ids[len(before):], ['explorer.photoshop', 'explorer.pin'])
         self.assertEqual(wheel.hovered, 10)
         panel.refresh()
         self.assertEqual([a.id for a in wheel.items], ids)
@@ -1619,8 +1647,8 @@ class PanelTests(unittest.TestCase):
         wheel.select_index(3)
         gate.set()
         wait_until(lambda: not self.hub._visibility_task.busy)
-        # 确认没有选中项：复制和改名入口收起，前 9 个通用动作和悬停位置不变。
-        self.assertEqual([a.id for a in wheel.items], before[:9])
+        # 确认没有选中项：复制和改名入口收起，通用动作和悬停位置不变。
+        self.assertEqual([a.id for a in wheel.items], before[:GENERAL_ACTION_COUNT])
         self.assertEqual(wheel.hovered, 3)
 
     def test_selection_timeout_shows_all_entries_and_ignores_late_result(self):
@@ -1635,14 +1663,14 @@ class PanelTests(unittest.TestCase):
         self.hub._visibility_timer.setInterval(300)
         self.show()
         before = [a.id for a in self.hub.panel.wheel.items]
-        self.assertEqual(len(before), 12)
+        self.assertEqual(len(before), GENERAL_ACTION_COUNT + 3)
         wait_until(lambda: self.hub.panel.selection is None)
         # 超时后轮盘已经显现（先按“读取中”显现，或超时时放行），不会一直保持透明。
         wait_until(lambda: self.hub.panel.windowOpacity() == 1)
         # 读取超时按未知处理：已显示的入口不动，其余入口追加在后面，共 2 页。
         ids = [a.id for a in self.hub.panel.wheel.items]
-        self.assertEqual(ids[:12], before)
-        self.assertEqual(len(ids), 17)
+        self.assertEqual(ids[:len(before)], before)
+        self.assertEqual(len(ids), GENERAL_ACTION_COUNT + 9)
         self.assertEqual(self.hub.panel.wheel.pages, 2)
         gate.set()
         wait_until(finished.is_set)
@@ -1686,7 +1714,7 @@ class PanelTests(unittest.TestCase):
                 gate.set()
                 wait_until(lambda: panel.windowOpacity() == 1)
                 ids = [a.id for a in wheel.items]
-                self.assertEqual(ids[9:], expected)
+                self.assertEqual(ids[GENERAL_ACTION_COUNT:], expected)
                 # 只显现一次，显现时已是最终入口：没有入口先出现再消失，也不需要淡入淡出。
                 self.assertEqual(reveals, [(ids, {}, set())])
                 self.assertFalse(panel.reveal_held)
@@ -1718,7 +1746,7 @@ class PanelTests(unittest.TestCase):
                 wait_until(lambda: panel.windowOpacity() == 1
                            and wheel.open_animation.state() == wheel.open_animation.Stopped)
                 pending = [a.id for a in wheel.items]
-                self.assertEqual(pending[9:], common)
+                self.assertEqual(pending[GENERAL_ACTION_COUNT:], common)
                 self.assertEqual(reveals, [(pending, {}, set())])
                 self.assertEqual(panel.selection, PENDING_SELECTION)
                 wheel.change_animation.setDuration(5000)  # 拉长过渡，方便逐段检查
@@ -1728,19 +1756,20 @@ class PanelTests(unittest.TestCase):
                 ids = [a.id for a in wheel.items]
                 if paths:
                     # 新入口追加在末尾淡入，已有入口不动；淡入中的新入口可以直接点中。
-                    self.assertEqual(ids[:12], pending)
-                    self.assertEqual(ids[12:], ['explorer.pin', 'explorer.photoshop'])
+                    self.assertEqual(ids[:len(pending)], pending)
+                    self.assertEqual(ids[len(pending):], ['explorer.pin', 'explorer.photoshop'])
                     self.assertEqual(wheel._appearing, {'explorer.pin', 'explorer.photoshop'})
                     self.assertEqual(wheel._leaving, {})
-                    self.assertEqual(wheel.index_at(wheel.slot_point(12)), 12)
-                    slots, leaving = (12, 13), False
+                    self.assertEqual(wheel.index_at(wheel.slot_point(len(pending))), len(pending))
+                    slots, leaving = (len(pending), len(pending) + 1), False
                 else:
                     # 没有选中项：三个文件入口在原位置淡出，淡出中的入口不能再点中。
-                    self.assertEqual(ids, pending[:9])
-                    self.assertEqual({i: a.id for i, a in wheel._leaving.items()}, dict(zip((9, 10, 11), common)))
+                    self.assertEqual(ids, pending[:GENERAL_ACTION_COUNT])
+                    self.assertEqual({i: a.id for i, a in wheel._leaving.items()},
+                                     dict(enumerate(common, start=GENERAL_ACTION_COUNT)))
                     self.assertEqual(wheel._appearing, frozenset())
-                    self.assertEqual(wheel.index_at(wheel.slot_point(9)), -1)
-                    slots, leaving = (9, 10, 11), True
+                    self.assertEqual(wheel.index_at(wheel.slot_point(GENERAL_ACTION_COUNT)), -1)
+                    slots, leaving = tuple(range(GENERAL_ACTION_COUNT, len(pending))), True
                 wheel.change_animation.pause()
                 track = []
                 for ms in (0, 1000, 2500, 4000, 4999):
@@ -1774,11 +1803,11 @@ class PanelTests(unittest.TestCase):
         self.native.selected_files = lambda window, cancel: (gate.wait(3), ())[1]
         self.show()
         wait_until(lambda: panel.windowOpacity() == 1)
-        self.assertEqual(len(wheel.items), 12)
+        self.assertEqual(len(wheel.items), GENERAL_ACTION_COUNT + 3)
         gate.set()
         wait_until(lambda: not self.hub._visibility_task.busy)
         # Windows 关闭“动画效果”时直接切换，不做淡入淡出。
-        self.assertEqual(len(wheel.items), 9)
+        self.assertEqual(len(wheel.items), GENERAL_ACTION_COUNT)
         self.assertEqual(wheel.change_animation.state(), wheel.change_animation.Stopped)
         self.assertEqual((wheel.change, wheel._leaving, wheel._appearing), (1.0, {}, frozenset()))
         # 收藏、排序引起的刷新也直接切换，只有读到选区后的入口增减才淡入淡出。
@@ -1899,7 +1928,7 @@ class PanelTests(unittest.TestCase):
         self.show()  # 测试替身没有选区读取器，入口全部显示。
         panel = self.hub.panel
         ids = [a.id for a in panel.wheel.items]
-        self.assertEqual(len(ids), 17)
+        self.assertEqual(len(ids), GENERAL_ACTION_COUNT + 9)
         rename, pin = ids.index('explorer.rename'), ids.index('explorer.pin')
         self.assertEqual(pin, rename + 1)
         previous = list(self.hub.settings['order'])

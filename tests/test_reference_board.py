@@ -13,7 +13,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import main
-from PyQt5.QtCore import QMimeData, QPointF, QRect, QSaveFile, QTimer, Qt, QUrl
+from PyQt5.QtCore import QObject, pyqtSignal, QMimeData, QPointF, QRect, QSaveFile, QTimer, Qt, QUrl
 from PyQt5.QtGui import QColor, QImage
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtTest import QTest
@@ -27,7 +27,51 @@ APP = QApplication.instance() or QApplication([])
 APP.setQuitOnLastWindowClosed(False)
 
 
+class IsolatedImageClipboard(QObject):
+    dataChanged = pyqtSignal()
+    def __init__(self):
+        super().__init__()
+        self.mime = QMimeData()
+        self.mime.setText('原剪贴板')
+    def setMimeData(self, mime):
+        self.mime = mime
+        self.dataChanged.emit()
+    def mimeData(self):
+        return self.mime
+
+
 class ReferenceBoardTests(unittest.TestCase):
+    def test_ai_compare_snapshots_only_selected_images_in_spatial_order(self):
+        from screenshot_ai_dialog import ScreenshotAIDialog
+        from PyQt5.QtCore import QCoreApplication, QEvent
+        self.board.config = ConfigManager(str(self.base/'config'))
+        self.assertFalse(self.board.ai_button.isEnabled())
+        self.board.add_image(self.image('red'), name='左图', point=QPointF(0, 0))
+        self.board.add_image(self.image('blue'), name='右图', point=QPointF(300, 0))
+        self.board.add_image(self.image('green'), name='不发送', point=QPointF(0, 500))
+        self.wait_imports()
+        self.board.scene.clearSelection()
+        for item in self.board.image_items():
+            item.setSelected(item.name != '不发送')
+        self.assertTrue(self.board.ai_button.isEnabled())
+        before = self.board.board_snapshot()
+        with patch.object(ScreenshotAIDialog, 'show'), patch.object(ScreenshotAIDialog, 'raise_'), \
+                patch.object(ScreenshotAIDialog, 'activateWindow'):
+            self.board.compare_selected_images()
+        dialog = next(iter(self.board._ai_dialogs))
+        self.assertEqual([name for name, _ in dialog.reference_images], ['左图', '右图'])
+        self.assertIsNone(dialog.request.reply)
+        self.assertEqual(self.board.board_snapshot(), before)
+        self.board.scene.clearSelection()
+        self.assertFalse(self.board.ai_button.isEnabled())
+        self.assertEqual(len(dialog.reference_images), 2)
+        with patch.object(dialog.request, 'cancel') as cancel:
+            self.board.done(0)
+            self.wait_imports()
+            self.assertTrue(cancel.called)
+        self.assertFalse(self.board._ai_dialogs)
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -162,6 +206,120 @@ class ReferenceBoardTests(unittest.TestCase):
             self.board.export_selected()
         dialog.assert_not_called()
         self.assertIn('请先选中',self.board.status.text())
+
+    def isolated_copy_clipboard(self):
+        clipboard = IsolatedImageClipboard()
+        clipboard.dataChanged.connect(self.board._clipboard_changed)
+        self.enterContext(patch.object(QApplication, 'clipboard', return_value=clipboard))
+        return clipboard
+
+    def wait_copy(self):
+        deadline = time.monotonic()+8
+        while self.board.export_task.busy and time.monotonic() < deadline:
+            QTest.qWait(10)
+        self.assertFalse(self.board.export_task.busy)
+
+    def test_ctrl_c_copies_selection_as_one_image_without_save_dialog(self):
+        from PyQt5.QtGui import QShortcutEvent, QKeySequence
+        clipboard = self.isolated_copy_clipboard()
+        red = self.board.add_image(self.image('red'), point=QPointF(-100,-50))
+        blue = self.board.add_image(self.image('blue'), point=QPointF(100,-50))
+        self.board.add_image(self.image('green'), point=QPointF(900,900))
+        self.board.scene.clearSelection()
+        red.setSelected(True); blue.setSelected(True)
+        before = self.board.board_snapshot()
+        stack_index = self.board.stack.index()
+        self.board.view.scale(.1,.1)
+        shortcut = next(s for s in self.board._shortcuts if s.key() == QKeySequence('Ctrl+C'))
+        with patch('reference_board.QFileDialog.getSaveFileName') as save_dialog:
+            QApplication.sendEvent(shortcut, QShortcutEvent(shortcut.key(), shortcut.id()))
+            self.wait_copy()
+            save_dialog.assert_not_called()
+        self.assertIn('已复制为图片', self.board.status.text())
+        self.assertTrue(clipboard.mime.hasImage())
+        output = QImage.fromData(bytes(clipboard.mime.data('image/png')))
+        self.assertEqual(output.size(), clipboard.mime.imageData().size())
+        self.assertEqual((output.width(),output.height()), (360,100))
+        self.assertEqual(output.pixelColor(0,0), QColor('red'))
+        self.assertEqual(output.pixelColor(210,10), QColor('blue'))
+        self.assertEqual(output.pixelColor(180,50).alpha(), 0)
+        self.assertEqual(self.board.board_snapshot(), before)
+        self.assertEqual(self.board.stack.index(), stack_index)
+
+    def test_copy_keeps_group_frame_name_and_attached_callout(self):
+        from reference_annotations import ReferenceAnnotationItem
+        clipboard = self.isolated_copy_clipboard()
+        item = self.board.add_image(self.image('red'), point=QPointF(0,0))
+        item.group_id, item.group_name = 'group', '素材组'
+        ann = ReferenceAnnotationItem(dict(tool='text', text='img_AvatarFrame_97', backdrop='callout',
+            start=[220,20], end=[100,40], font_size=22, anchor_id=item.uid))
+        self.board.scene.addItem(ann)
+        ann.setSelected(False)
+        snapshot = self.board._render_snapshot(True)
+        self.assertEqual(len(snapshot[2]), 1)
+        self.assertEqual(len(snapshot[3]), 1)
+        self.assertTrue(self.board.copy_selected())
+        self.wait_copy()
+        copied = QImage.fromData(bytes(clipboard.mime.data('image/png')))
+        path = self.base/'expected-copy.png'
+        export_png(path,snapshot[0],snapshot[1],groups=snapshot[2],annotations=snapshot[3])
+        self.assertEqual(copied, QImage(str(path)))
+        self.assertGreater(copied.width(), 300)
+        self.assertGreater(copied.height(), 100)
+
+    def test_empty_selection_and_render_failure_preserve_clipboard(self):
+        clipboard = self.isolated_copy_clipboard()
+        self.assertFalse(self.board.copy_selected())
+        self.assertEqual(clipboard.mime.text(), '原剪贴板')
+        self.board.add_image(self.image())
+        with patch('reference_board.render_clipboard_image', side_effect=ValueError('图片无法读取')):
+            self.assertTrue(self.board.copy_selected())
+            self.wait_copy()
+        self.assertIn('复制失败', self.board.status.text())
+        self.assertEqual(clipboard.mime.text(), '原剪贴板')
+
+    def test_async_copy_does_not_overwrite_new_clipboard_contents(self):
+        from reference_export import render_clipboard_image
+        clipboard = self.isolated_copy_clipboard()
+        self.board.add_image(self.image())
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        def slow(*args, **kwargs):
+            gate.wait(3)
+            return render_clipboard_image(*args, **kwargs)
+        with patch('reference_board.render_clipboard_image', side_effect=slow):
+            self.assertTrue(self.board.copy_selected())
+            later = QMimeData(); later.setText('用户新复制的内容')
+            clipboard.setMimeData(later)
+            gate.set()
+            self.wait_copy()
+        self.assertEqual(clipboard.mime.text(), '用户新复制的内容')
+        self.assertIn('未覆盖', self.board.status.text())
+
+    def test_closing_board_discards_pending_copy(self):
+        from reference_export import render_clipboard_image
+        clipboard = self.isolated_copy_clipboard()
+        self.board.add_image(self.image())
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        def slow(*args, **kwargs):
+            gate.wait(3)
+            return render_clipboard_image(*args, **kwargs)
+        with patch('reference_board.render_clipboard_image', side_effect=slow):
+            self.assertTrue(self.board.copy_selected())
+            self.board.done(0)
+            gate.set()
+            self.board.export_task._pool.shutdown(wait=True)
+            APP.processEvents()
+        self.assertEqual(clipboard.mime.text(), '原剪贴板')
+
+    def test_copy_in_text_editor_uses_text_copy(self):
+        self.isolated_copy_clipboard()
+        with patch.object(self.board.text_editor, 'isVisible', return_value=True), \
+                patch.object(self.board.text_editor.editor, 'copy') as copy_text:
+            self.assertFalse(self.board.copy_selected())
+            copy_text.assert_called_once()
+        self.assertFalse(self.board.export_task.busy)
 
     def image(self, color='red'):
         image = QImage(160, 100, QImage.Format_RGBA8888)
@@ -492,6 +650,52 @@ class ReferenceBoardTests(unittest.TestCase):
         self.assertEqual(self.board.windowFlags() & Qt.WindowType_Mask,Qt.Window)
         self.assertTrue(self.board.windowFlags() & Qt.WindowMinimizeButtonHint)
         self.assertIsNone(self.board.parentWidget())
+
+    def test_maximize_restore_keeps_window_geometry_content_and_zoom(self):
+        self.board.add_image(self.image(),point=QPointF(23,45))
+        self.board._finish_entrance_motion()
+        geometry=self.board.geometry()
+        states=self.board.item_states()
+        index=self.board.stack.index()
+        zoom=self.board.view.transform().m11()
+        self.assertTrue(self.board.windowFlags() & Qt.WindowMaximizeButtonHint)
+        for _ in range(2):
+            QTest.mouseClick(self.board.maximize_button,Qt.LeftButton)
+            APP.processEvents()
+            self.assertTrue(self.board.isMaximized())
+            self.assertFalse(self.board.isFullScreen())
+            self.assertEqual(self.board.maximize_button.accessibleName(),'还原')
+            self.assertFalse(self.board.size_grip.isVisible())
+            QTest.mouseClick(self.board.maximize_button,Qt.LeftButton)
+            APP.processEvents()
+            self.assertFalse(self.board.isMaximized())
+            self.assertEqual(self.board.geometry(),geometry)
+            self.assertEqual(self.board.item_states(),states)
+            self.assertEqual(self.board.stack.index(),index)
+            self.assertEqual(self.board.view.transform().m11(),zoom)
+            self.assertEqual(self.board.maximize_button.accessibleName(),'最大化')
+
+    def test_title_double_click_and_minimize_restore_preserve_maximized_state(self):
+        self.board._finish_entrance_motion()
+        geometry=self.board.geometry()
+        QTest.mouseDClick(self.board.hud_title_lbl,Qt.LeftButton)
+        self.assertTrue(self.board.isMaximized())
+        for topmost in (False,True):
+            self.board.top_button.setChecked(topmost)
+            self.board.toggle_top(topmost)
+            APP.processEvents()
+            self.assertTrue(self.board.isMaximized())
+            self.board.minimize_to_taskbar()
+            self.assertTrue(self.board.isMinimized())
+            controller=main.LumiPinController.__new__(main.LumiPinController)
+            controller.reference_board=self.board
+            controller.show_reference_board()
+            self.assertTrue(self.board.isMaximized())
+            self.assertFalse(self.board.isMinimized())
+        QTest.mouseDClick(self.board.hud_title_lbl,Qt.LeftButton)
+        APP.processEvents()
+        self.assertFalse(self.board.isMaximized())
+        self.assertEqual(self.board.geometry(),geometry)
 
     def test_add_arrange_multiselect_delete_and_undo(self):
         for i in range(3):

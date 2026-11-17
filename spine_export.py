@@ -30,6 +30,7 @@ class SpineOptions:
     spine_exe: str | None = None
     version: str = '3.8.84'
     timeout: float = 900  # 每个工程的总时限（含探测及缩放尝试），秒。
+    premultiply_alpha: bool = False  # 默认直通 Alpha（premultiplyAlpha=False, bleed=True），避免半透明区域被预乘压黑。
 
 
 @dataclass
@@ -141,6 +142,8 @@ def _preflight(options):
         raise ValueError('此模块固定使用已验收的 Spine 3.8.84。')
     if not math.isfinite(options.timeout) or options.timeout <= 0:
         raise ValueError('超时秒数必须为正数。')
+    if not isinstance(options.premultiply_alpha, bool):
+        raise ValueError('预乘 Alpha 选项必须为布尔值。')
     exe = find_spine_executable(options.spine_exe)
     cached = Path.home() / 'Spine' / 'updates' / options.version
     if not cached.is_file() or cached.stat().st_size == 0:
@@ -509,10 +512,12 @@ def _export_one(project, options, exe, cancel, emit, log_path):
                 out = Path(root) / ('attempt-%02d' % attempt)
                 out.mkdir()
                 emit('attempt', '第 %d 次导出，scale=%.4f' % (attempt, scale), attempt=attempt, scale=scale)
+                pma = bool(options.premultiply_alpha)
                 pack = {'maxWidth': options.max_page, 'maxHeight': options.max_page,
                         'scale': [scale], 'packing': options.packing, 'stripWhitespaceX': True,
                         'stripWhitespaceY': True, 'rotation': True, 'pot': True,
                         'multipleOfFour': True, 'paddingX': 2, 'paddingY': 2, 'edgePadding': True,
+                        'premultiplyAlpha': pma, 'bleed': not pma,
                         'format': 'RGBA8888', 'atlasExtension': '.atlas.txt', 'outputFormat': 'png',
                         'limitMemory': True, 'scaleResampling': ['bicubic'], 'filterMin': 'Linear',
                         'filterMag': 'Linear', 'wrapX': 'ClampToEdge', 'wrapY': 'ClampToEdge'}

@@ -1,10 +1,16 @@
-"""仅连接已运行的 Photoshop，在后台执行内置脚本，不修改用户快捷键。"""
+"""仅连接已运行的 Photoshop，在后台执行内置动作脚本。"""
+import datetime as dt
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import tempfile
 from urllib.parse import unquote
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import quoteattr
 
+import app_paths
 from task_control import check_cancelled
 
 
@@ -15,6 +21,78 @@ CLEAR_GUIDES_SCRIPT = r'''(function () {
     if (!count) return "empty";
     doc.suspendHistory("清除参考线", "app.activeDocument.guides.removeAll()");
     return "cleared:" + count;
+})()'''
+
+
+# Photoshop 首选项「透明度与色域」中的自定义纯深灰底（#333333）：
+# 双格颜色（FrgC / BckC）均设为同一深灰，使透明区域呈现无格子的纯深灰底，不改动文档图层与导出透明度。
+TOGGLE_BACKDROP_SCRIPT = r'''(function () {
+    var c = charIDToTypeID, s = stringIDToTypeID;
+    function readPrefs() {
+        var r = new ActionReference();
+        r.putProperty(c("Prpr"), c("TrnP"));
+        r.putEnumerated(c("capp"), c("Ordn"), c("Trgt"));
+        return executeActionGet(r).getObjectValue(c("TrnP"));
+    }
+    function rgbOf(desc, key) {
+        if (!desc.hasKey(key)) return null;
+        var col = desc.getObjectValue(key);
+        return [
+            Math.round(col.getDouble(c("Rd  "))),
+            Math.round(col.getDouble(c("Grn "))),
+            Math.round(col.getDouble(c("Bl  ")))
+        ];
+    }
+    function isSolidDarkGray(prefs) {
+        if (!prefs.hasKey(c("TrnG")) || prefs.getEnumerationValue(c("TrnG")) === s("none")) return false;
+        if (!prefs.hasKey(c("TrnC")) || prefs.getEnumerationValue(c("TrnC")) !== c("Cst ")) return false;
+        var fg = rgbOf(prefs, c("FrgC")), bg = rgbOf(prefs, c("BckC"));
+        if (!fg || !bg) return false;
+        return Math.abs(fg[0] - bg[0]) <= 2 && Math.abs(fg[1] - bg[1]) <= 2 && Math.abs(fg[2] - bg[2]) <= 2
+            && Math.abs(fg[0] - fg[1]) <= 6 && Math.abs(fg[1] - fg[2]) <= 6
+            && fg[0] >= 12 && fg[0] <= 96;
+    }
+    var current = readPrefs();
+    var toTransparent = isSolidDarkGray(current);
+    var ref = new ActionReference();
+    ref.putProperty(c("Prpr"), c("TrnP"));
+    ref.putEnumerated(c("capp"), c("Ordn"), c("Trgt"));
+    var nextPrefs = new ActionDescriptor();
+    nextPrefs.putEnumerated(s("transparencyGamutPreferences"), s("transparencyGamutPreferences"), s("medium"));
+    if (toTransparent) {
+        nextPrefs.putEnumerated(s("transparencyGridColors"), s("transparencyGridColorsType"), s("light"));
+    } else {
+        nextPrefs.putEnumerated(s("transparencyGridColors"), s("transparencyGridColorsType"), c("Cst "));
+        var c1 = new ActionDescriptor();
+        c1.putDouble(c("Rd  "), 51);
+        c1.putDouble(c("Grn "), 51);
+        c1.putDouble(c("Bl  "), 51);
+        nextPrefs.putObject(c("FrgC"), c("RGBC"), c1);
+        var c2 = new ActionDescriptor();
+        c2.putDouble(c("Rd  "), 51);
+        c2.putDouble(c("Grn "), 51);
+        c2.putDouble(c("Bl  "), 51);
+        nextPrefs.putObject(c("BckC"), c("RGBC"), c2);
+    }
+    var cmd = new ActionDescriptor();
+    cmd.putReference(c("null"), ref);
+    cmd.putObject(c("T   "), c("TrnP"), nextPrefs);
+    executeAction(c("setd"), cmd, DialogModes.NO);
+    var updated = readPrefs();
+    if (toTransparent) {
+        if (!updated.hasKey(c("TrnC")) || updated.getEnumerationValue(c("TrnC")) !== s("light")) return "verify_failed";
+    } else {
+        if (!isSolidDarkGray(updated)) return "verify_failed";
+    }
+    var opaqueBg = false;
+    if (app.documents.length > 0) {
+        try {
+            var bgLayer = app.activeDocument.backgroundLayer;
+            if (bgLayer && bgLayer.visible) opaqueBg = true;
+        } catch (e) {}
+    }
+    var state = toTransparent ? "transparent" : "dark_gray";
+    return opaqueBg ? (state + ":opaque_bg") : state;
 })()'''
 
 
@@ -130,11 +208,12 @@ def _export_png(app, window, native, cancel, temporary_name=None, on_temporary=N
         temporary.unlink(missing_ok=True)
 
 
+# 保留内部动作标识，兼容已有收藏、排序和工作进程协议；文件类型由 Photoshop 判断。
 PSD_SOURCE_SCRIPT = r'''(function () {
     if (!app.documents.length) return "no_document";
     var doc = app.activeDocument;
     var documentId = doc.id;
-    var source = File.openDialog("选择要置入为智能对象的 PSD", "Photoshop 文档:*.psd", false);
+    var source = File.openDialog("选择要置入为智能对象的文件", "所有文件:*.*", false);
     if (!source) return "cancelled";
     return "ready:" + documentId + "\n" + encodeURIComponent(source.fsName);
 })()'''
@@ -147,7 +226,7 @@ def _place_psd_script(document_id, source):
         var doc = app.activeDocument;
         if (doc.id !== DOCUMENT_ID) return "document_changed";
         var file = new File(SOURCE_PATH);
-        if (!file.exists || !/\.psd$/i.test(file.name)) return "invalid_source";
+        if (!file.exists) return "invalid_source";
         var currentPath = "";
         try { currentPath = doc.fullName.fsName; } catch (e) {}
         if (currentPath && currentPath.toLowerCase() === file.fsName.toLowerCase()) return "same_document";
@@ -166,7 +245,7 @@ def _place_psd_script(document_id, source):
         } catch (e) {
             // 本次同步置入失败时恢复其前置状态，不留下半成品图层。
             doc.activeHistoryState = previousState;
-            throw e;
+            return "place_failed:" + encodeURIComponent(e.message || String(e));
         }
     })()'''.replace('DOCUMENT_ID', str(int(document_id))).replace('SOURCE_PATH', path_literal)
 
@@ -176,27 +255,31 @@ def _place_psd(app, window, native, cancel):
     if result == 'no_document':
         raise ValueError('Photoshop 没有打开文档，请先打开要放入智能对象的文档')
     if result == 'cancelled':
-        return '已取消置入 PSD'
+        return '已取消置入文件'
     try:
         header, encoded_path = result.split('\n', 1)
         if not header.startswith('ready:'):
             raise ValueError()
         document_id = int(header[6:])
         source = Path(unquote(encoded_path))
-        if not source.is_absolute() or source.suffix.lower() != '.psd' or not source.is_file():
+        if not source.is_absolute() or not source.is_file():
             raise ValueError()
     except (ValueError, OSError) as exc:
-        raise ValueError('请选择存在的 PSD 文件') from exc
+        raise ValueError('请选择存在的文件') from exc
     check_cancelled(cancel)
     if not native.valid(window) or native.foreground() != window.hwnd:
-        raise ValueError('窗口已切换，未置入 PSD；请回到 Photoshop 重新唤出轮盘')
+        raise ValueError('窗口已切换，未置入文件；请回到 Photoshop 重新唤出轮盘')
     result = str(app.DoJavaScript(_place_psd_script(document_id, source)))
     if result in ('no_document', 'document_changed'):
-        raise ValueError('当前文档已切换，未置入 PSD；请重新唤出轮盘')
+        raise ValueError('当前文档已切换，未置入文件；请重新唤出轮盘')
     if result == 'same_document':
-        raise ValueError('请选择其他 PSD，不能将当前文档置入自身')
+        raise ValueError('请选择其他文件，不能将当前文档置入自身')
     if result == 'invalid_source':
-        raise ValueError('PSD 文件已移动或不可用，请重新选择')
+        raise ValueError('文件已移动或不可用，请重新选择')
+    if result.startswith('place_failed:'):
+        detail = unquote(result[len('place_failed:'):])[:400]
+        raise ValueError('Photoshop 无法置入此文件，请检查格式是否支持、文件是否完整；本次置入已撤回。'
+                         + ('\n' + detail if detail else ''))
     if result == 'not_smart_object':
         raise ValueError('Photoshop 未生成智能对象，本次置入已撤回')
     if result.startswith('placed:'):
@@ -204,17 +287,341 @@ def _place_psd(app, window, native, cancel):
     raise ValueError('Photoshop 未返回置入结果，请检查当前文档')
 
 
+PRESET_PATH_ENV = "LUMIPIN_PS_PRESET_PATH"
+DEFAULT_PRESET_FILENAME = "Photoshop快捷键预设.kys"
+DEFAULT_PRESET_STEM = "Photoshop快捷键预设"
+AUTO_BACKUP_PRESET_NAME = "导入前自动备份"
+MAX_KYS_BYTES = 5 * 1024 * 1024
+MAX_SHORTCUT_BACKUPS = 10
+_UNSAFE_XML_DECL = re.compile(r"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_ROOT_TAG_PATTERN = re.compile(r"<photoshop-keyboard-shortcuts\b([^>]*)>")
+_FILENAME_ATTR_PATTERN = re.compile(r'\bfilename\s*=\s*(?:"[^"]*"|\'[^\']*\')')
+_INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+PS_ENV_QUERY_SCRIPT = r'''(function () {
+    var prefs = "", appDir = "", loc = "";
+    try { prefs = app.preferencesFolder.fsName; } catch (e) {}
+    try { appDir = app.path.fsName; } catch (e) {}
+    try { loc = String(app.locale || ""); } catch (e) {}
+    return [
+        "env",
+        encodeURIComponent(prefs),
+        encodeURIComponent(appDir),
+        encodeURIComponent(loc)
+    ].join("\n");
+})()'''
+
+
+def _shortcuts_storage_dir() -> Path:
+    return app_paths.data_dir() / "PhotoshopShortcuts"
+
+
+def _software_preset_file() -> Path:
+    """软件目录下的默认快捷键预设文件路径（源码版与打包版均位于软件目录 presets/photoshop 下）。"""
+    override = os.environ.get(PRESET_PATH_ENV, "").strip().strip('"')
+    if override:
+        return Path(os.path.abspath(os.path.expanduser(os.path.expandvars(override))))
+    return app_paths.app_dir() / "presets" / "photoshop" / DEFAULT_PRESET_FILENAME
+
+
+def _fallback_preset_file() -> Path:
+    """仅当软件被放入只读受限目录（如 Program Files）无法写入时，回退至用户数据目录。"""
+    return _shortcuts_storage_dir() / DEFAULT_PRESET_FILENAME
+
+
+def _resolve_import_preset_file() -> Path:
+    """定位待导入的默认预设文件；软件目录文件缺失时自动从随包只读模板恢复。"""
+    primary = _software_preset_file()
+    fallback = _fallback_preset_file()
+    if fallback.is_file():
+        if not primary.is_file():
+            return fallback
+        try:
+            if fallback.stat().st_mtime_ns > primary.stat().st_mtime_ns:
+                return fallback
+        except OSError:
+            pass
+    if primary.is_file():
+        return primary
+    bundled = app_paths.bundled_ps_shortcuts_dir() / DEFAULT_PRESET_FILENAME
+    if bundled.is_file():
+        try:
+            primary.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bundled, primary)
+            return primary
+        except OSError:
+            return bundled
+    raise ValueError(f"未找到默认快捷键预设文件：{primary}；请先执行一次“获取快捷键预设”")
+
+
+def _write_default_preset_file(xml_text: str) -> Path:
+    """优先保存到软件目录 presets/photoshop/Photoshop快捷键预设.kys；目录只读时回退用户数据目录。"""
+    primary = _software_preset_file()
+    try:
+        _atomic_write_text(primary, xml_text)
+        return primary
+    except OSError:
+        if os.environ.get(PRESET_PATH_ENV, "").strip():
+            raise ValueError(f"无法写入快捷键预设文件：{primary}")
+    fallback = _fallback_preset_file()
+    try:
+        _atomic_write_text(fallback, xml_text)
+        return fallback
+    except OSError as exc:
+        raise ValueError(f"无法保存快捷键预设文件：{primary}") from exc
+
+
+def _sanitize_preset_name(name: str, fallback: str = DEFAULT_PRESET_STEM) -> str:
+    cleaned = _INVALID_FILENAME_CHARS.sub("_", (name or "").strip()).strip(" .")
+    return cleaned[:120] if cleaned else fallback
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".lumipin-kys-", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, target)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _read_and_validate_kys(path: Path) -> str:
+    """读取并校验 Photoshop 快捷键 XML（兼容 .kys 与 Primary.psp），无效时抛出 ValueError。"""
+    try:
+        size = path.stat().st_size
+        if size <= 0 or size > MAX_KYS_BYTES:
+            raise ValueError("快捷键预设文件大小异常")
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ValueError("无法读取快捷键预设文件") from exc
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("快捷键预设文件不是 UTF-8 编码") from exc
+    return _validate_kys_text(text)
+
+
+def _validate_kys_text(text: str) -> str:
+    if not isinstance(text, str):
+        raise ValueError("快捷键预设不是有效的 Photoshop 预设格式（.kys）")
+    text = text.lstrip("\ufeff")
+    if _UNSAFE_XML_DECL.search(text):
+        raise ValueError("快捷键预设不是有效的 Photoshop 预设格式（.kys）")
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise ValueError("快捷键预设不是有效的 Photoshop 预设格式（.kys）") from exc
+    if root.tag != "photoshop-keyboard-shortcuts":
+        raise ValueError("快捷键预设不是有效的 Photoshop 预设格式（.kys）")
+    if not any(child.tag in ("command", "tool", "taskspace") for child in root):
+        raise ValueError("快捷键预设文件中没有找到任何键位配置")
+    return text
+
+
+def _rewrite_kys_filename(xml_text: str, preset_stem: str, force: bool = False) -> str:
+    """保持原 XML 缩进与键位条目不变，仅在需要时同步根节点的 filename 属性。"""
+    validated = _validate_kys_text(xml_text)
+    root = ET.fromstring(validated)
+    current = root.attrib.get("filename", "")
+    safe_stem = _sanitize_preset_name(preset_stem)
+    need_update = force or not current or current.startswith("$$$/")
+    if not need_update:
+        output = validated
+    else:
+        quoted = quoteattr(safe_stem)
+
+        def _replace_root(match):
+            attrs = match.group(1)
+            if _FILENAME_ATTR_PATTERN.search(attrs):
+                attrs = _FILENAME_ATTR_PATTERN.sub(f"filename={quoted}", attrs, count=1)
+            else:
+                attrs = f" filename={quoted}" + attrs
+            return f"<photoshop-keyboard-shortcuts{attrs}>"
+
+        output = _ROOT_TAG_PATTERN.sub(_replace_root, validated, count=1)
+    if not output.lstrip().startswith("<?xml"):
+        output = '<?xml version="1.0" encoding="UTF-8"?>\n' + output.lstrip()
+    _validate_kys_text(output)
+    return output
+
+
+def _read_active_photoshop_kys(prefs_folder_str: str, app_path_str: str, locale: str):
+    """按优先级提取当前 Photoshop 正在生效的快捷键 XML，返回 (xml_text, source_kind, source_path)。"""
+    prefs_folder = Path(prefs_folder_str) if prefs_folder_str else None
+    app_path = Path(app_path_str) if app_path_str else None
+    if prefs_folder and prefs_folder.is_dir():
+        for name in ("Keyboard Shortcuts Primary.psp", "Keyboard Shortcuts.psp"):
+            candidate = prefs_folder / name
+            if candidate.is_file():
+                try:
+                    return _read_and_validate_kys(candidate), "custom", candidate
+                except ValueError:
+                    continue
+    if app_path and app_path.is_dir():
+        default_candidates = []
+        if locale:
+            default_candidates.append(
+                app_path / "Locales" / locale / "Support Files" / "Shortcuts" / "Win" / "Default Keyboard Shortcuts.kys"
+            )
+        default_candidates.extend(
+            sorted(app_path.glob("Locales/*/Support Files/Shortcuts/Win/Default Keyboard Shortcuts.kys"))
+        )
+        seen = set()
+        for candidate in default_candidates:
+            key = str(candidate).lower()
+            if key in seen or not candidate.is_file():
+                continue
+            seen.add(key)
+            try:
+                return _read_and_validate_kys(candidate), "default", candidate
+            except ValueError:
+                continue
+    raise ValueError("未能读取当前 Photoshop 的快捷键配置，请确认 Photoshop 已正常就绪")
+
+
+def _backup_current_shortcuts(prefs_folder_str: str, app_path_str: str, locale: str) -> bool:
+    """导入覆盖前自动备份当前快捷键到本地数据目录及 PS 预设目录，返回是否成功创建备份。"""
+    try:
+        current_xml, source_kind, _ = _read_active_photoshop_kys(prefs_folder_str, app_path_str, locale)
+    except ValueError:
+        return False
+    backed_up = False
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    backups_dir = _shortcuts_storage_dir() / "Backups"
+    try:
+        backup_xml = _rewrite_kys_filename(current_xml, f"{AUTO_BACKUP_PRESET_NAME}_{stamp}", force=True)
+        _atomic_write_text(backups_dir / f"backup_{stamp}_{source_kind}.kys", backup_xml)
+        backed_up = True
+        old_files = sorted(backups_dir.glob("backup_*.kys"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale in old_files[MAX_SHORTCUT_BACKUPS:]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if prefs_folder_str:
+        ps_presets = Path(prefs_folder_str).parent / "Presets" / "Keyboard Shortcuts"
+        try:
+            preset_backup = _rewrite_kys_filename(current_xml, AUTO_BACKUP_PRESET_NAME, force=True)
+            _atomic_write_text(ps_presets / f"{AUTO_BACKUP_PRESET_NAME}.kys", preset_backup)
+            backed_up = True
+        except OSError:
+            pass
+    return backed_up
+
+
+def _shortcuts_apply_script(kys_path: Path) -> str:
+    path_literal = json.dumps(str(kys_path), ensure_ascii=True)
+    return r'''(function () {
+        var file = new File(KYS_PATH);
+        if (!file.exists) return "missing_file";
+        var dialogs = app.displayDialogs;
+        try {
+            app.displayDialogs = DialogModes.NO;
+            app.load(file);
+            return "loaded";
+        } finally {
+            app.displayDialogs = dialogs;
+        }
+    })()'''.replace("KYS_PATH", path_literal)
+
+
+def _query_ps_env(app):
+    result = str(app.DoJavaScript(PS_ENV_QUERY_SCRIPT))
+    parts = result.split("\n")
+    if len(parts) != 4 or parts[0] != "env":
+        raise ValueError("Photoshop 未返回有效的环境路径")
+    _, prefs, app_dir, loc = (unquote(item) for item in parts)
+    return prefs, app_dir, loc
+
+
+def _import_shortcuts(app, window, native, cancel):
+    source = _resolve_import_preset_file()
+    raw_xml = _read_and_validate_kys(source)
+    preset_stem = _sanitize_preset_name(source.stem)
+    prepared_xml = _rewrite_kys_filename(raw_xml, preset_stem, force=True)
+    check_cancelled(cancel)
+    prefs_str, app_dir_str, locale = _query_ps_env(app)
+    check_cancelled(cancel)
+    if not native.valid(window) or native.foreground() != window.hwnd:
+        raise ValueError("窗口已切换，未导入快捷键预设；请回到 Photoshop 重新唤出轮盘")
+    backed_up = _backup_current_shortcuts(prefs_str, app_dir_str, locale)
+    load_target = source
+    archived_to_ps = False
+    if prefs_str and Path(prefs_str).is_dir():
+        ps_presets_dir = Path(prefs_str).parent / "Presets" / "Keyboard Shortcuts"
+        installed = ps_presets_dir / f"{preset_stem}.kys"
+        try:
+            same = installed.exists() and os.path.samefile(source, installed)
+            if not same:
+                _atomic_write_text(installed, prepared_xml)
+            load_target = installed
+            archived_to_ps = True
+        except OSError:
+            load_target = source
+    apply_result = str(app.DoJavaScript(_shortcuts_apply_script(load_target)))
+    if apply_result != "loaded":
+        raise ValueError("Photoshop 未能加载默认快捷键预设，请检查预设文件")
+    suffix = []
+    if archived_to_ps:
+        suffix.append("已加入 PS 预设列表")
+    if backed_up:
+        suffix.append("已自动备份原键位")
+    detail = (" · " + "，".join(suffix)) if suffix else ""
+    return f"已导入默认快捷键预设（{source.name}）{detail}"
+
+
+def _export_shortcuts(app, window, native, cancel):
+    prefs_str, app_dir_str, locale = _query_ps_env(app)
+    check_cancelled(cancel)
+    if not native.valid(window):
+        raise ValueError("原 Photoshop 窗口已关闭，未获取快捷键预设")
+    active_xml, source_kind, _ = _read_active_photoshop_kys(prefs_str, app_dir_str, locale)
+    export_xml = _rewrite_kys_filename(active_xml, DEFAULT_PRESET_STEM, force=True)
+    check_cancelled(cancel)
+    saved_path = _write_default_preset_file(export_xml)
+    if source_kind == "default":
+        return f"已获取当前快捷键（PS 默认键位）并更新默认预设：{saved_path}"
+    return f"已获取当前快捷键并更新默认预设：{saved_path}"
+
+
 class _ProgressApp:
     def __init__(self, app, progress):
         self.app, self.progress = app, progress
+        self._last_phase = None
 
     def DoJavaScript(self, script):
-        self.progress('selecting' if script in (PNG_DESTINATION_SCRIPT, PSD_SOURCE_SCRIPT) else 'executing')
+        phase = 'selecting' if script in (PNG_DESTINATION_SCRIPT, PSD_SOURCE_SCRIPT) else 'executing'
+        if phase != self._last_phase:
+            self._last_phase = phase
+            self.progress(phase)
         return self.app.DoJavaScript(script)
 
 
+def _toggle_backdrop_message(result):
+    messages = {
+        "dark_gray": "已切换为深灰背景（#333333）· 导出仍保持透明",
+        "dark_gray:opaque_bg": "已切换为深灰背景（#333333）· 当前文档含实心“背景”图层，隐藏后可见",
+        "transparent": "已恢复默认透明棋盘格背景",
+        "transparent:opaque_bg": "已恢复默认透明棋盘格背景 · 当前文档含实心“背景”图层，隐藏后可见",
+    }
+    if result in messages:
+        return messages[result]
+    raise ValueError("Photoshop 未能切换透明度显示，请重试")
+
+
 def run_photoshop_action(action, window, native, cancel, progress=None, temporary_name=None, on_temporary=None):
-    if action not in ("clear_guides", "export_png", "place_psd"):
+    if action not in (
+        "clear_guides",
+        "export_png",
+        "place_psd",
+        "toggle_backdrop",
+        "import_shortcuts",
+        "export_shortcuts",
+    ):
         raise ValueError("未注册的 Photoshop 动作")
     if window.executable != "photoshop.exe" or not native.valid(window):
         raise ValueError("原 Photoshop 窗口已关闭，请重新唤出轮盘")
@@ -241,6 +648,12 @@ def run_photoshop_action(action, window, native, cancel, progress=None, temporar
             return _export_png(app, window, native, cancel, **extra)
         if action == 'place_psd':
             return _place_psd(app, window, native, cancel)
+        if action == 'toggle_backdrop':
+            return _toggle_backdrop_message(str(app.DoJavaScript(TOGGLE_BACKDROP_SCRIPT)))
+        if action == 'import_shortcuts':
+            return _import_shortcuts(app, window, native, cancel)
+        if action == 'export_shortcuts':
+            return _export_shortcuts(app, window, native, cancel)
         result = str(app.DoJavaScript(CLEAR_GUIDES_SCRIPT))
     except pythoncom.com_error as exc:
         raise ValueError("Photoshop 暂时无法执行，请关闭其对话框后重试") from exc

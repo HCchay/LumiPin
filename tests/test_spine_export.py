@@ -61,8 +61,10 @@ class SpineExportTests(unittest.TestCase):
                 s.validate_spine_files(paths)
 
     def test_defaults_and_invalid_options(self):
-        self.assertEqual((s.SpineOptions().max_page, s.SpineOptions().packing), (1024, 'polygons'))
-        for options in (s.SpineOptions(max_page=300), s.SpineOptions(packing='bad'), s.SpineOptions(timeout=0), s.SpineOptions(version='4.3')):
+        self.assertEqual((s.SpineOptions().max_page, s.SpineOptions().packing, s.SpineOptions().premultiply_alpha),
+                         (1024, 'polygons', False))
+        for options in (s.SpineOptions(max_page=300), s.SpineOptions(packing='bad'), s.SpineOptions(timeout=0),
+                        s.SpineOptions(version='4.3'), s.SpineOptions(premultiply_alpha='no')):
             result = s.export_spine_batch([self.project], options)
             self.assertEqual(result.failed, 1)
 
@@ -84,7 +86,10 @@ class SpineExportTests(unittest.TestCase):
 
         def runner(exe, version, project, settings, *args):
             self.assertEqual(project, self.project.resolve())
-            scales.append(settings['packAtlas']['scale'][0])
+            pack = settings['packAtlas']
+            self.assertIs(pack['premultiplyAlpha'], False)
+            self.assertIs(pack['bleed'], True)
+            scales.append(pack['scale'][0])
             make_output(settings['output'])
 
         batch = self.batch(runner, progress=events.append)
@@ -96,6 +101,20 @@ class SpineExportTests(unittest.TestCase):
         self.assertTrue(s._verify(item.output_dir, 1024)[0])
         self.assertEqual(events[0]['index'], 1)
         self.assertEqual(events[-1]['status'], 'success')
+
+    def test_premultiply_alpha_option_toggles_pack_bleed(self):
+        packs = []
+
+        def runner(exe, version, project, settings, *args):
+            packs.append(dict(settings['packAtlas']))
+            make_output(settings['output'])
+
+        with patch.object(s, '_preflight', return_value='fake.exe'), patch.object(s, '_probe', return_value=('hero',)), patch.object(s, '_run_spine', side_effect=runner):
+            res_straight = s.export_spine_batch([self.project], s.SpineOptions(premultiply_alpha=False))
+            res_pma = s.export_spine_batch([self.project], s.SpineOptions(premultiply_alpha=True))
+        self.assertEqual((res_straight.success, res_pma.success), (1, 1))
+        self.assertEqual((packs[0]['premultiplyAlpha'], packs[0]['bleed']), (False, True))
+        self.assertEqual((packs[1]['premultiplyAlpha'], packs[1]['bleed']), (True, False))
 
     def test_multiple_projects_failed_item_continues_and_duplicate_skips(self):
         second = self.root / '第二个.spine'

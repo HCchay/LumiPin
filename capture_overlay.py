@@ -602,7 +602,7 @@ class CaptureOverlay(QWidget):
         if event.isAccepted():
             self.captureClosed.emit()
 
-    def __init__(self, full_screen_qimg: QImage, virtual_geometry: QRect, detector: UiRegionDetector, config: ConfigManager, auto_ocr: bool = False, auto_translate: bool = False, auto_reference: bool = False):
+    def __init__(self, full_screen_qimg: QImage, virtual_geometry: QRect, detector: UiRegionDetector, config: ConfigManager, auto_ocr: bool = False, auto_translate: bool = False, auto_reference: bool = False, auto_ai: bool = False):
         super().__init__(None)
         self.full_qimg = full_screen_qimg
         # 预上传为显存 QPixmap，彻底避免每次 paintEvent 将百万像素 QImage 从内存拷往 GPU
@@ -612,7 +612,7 @@ class CaptureOverlay(QWidget):
         self.config = config
         # 每次截图单独持有用途，取消或并发唤出不会污染下一次普通截图。
         self.auto_ocr = bool(auto_ocr)
-        self.auto_action = "reference" if auto_reference else ("translate" if auto_translate else ("ocr" if auto_ocr else ""))
+        self.auto_action = "ai" if auto_ai else ("reference" if auto_reference else ("translate" if auto_translate else ("ocr" if auto_ocr else "")))
         if self.auto_action in ("ocr", "translate"):
             # 识字/翻译截图：用户框选期间在后台预热 OCR 工作进程，松手后少等模型加载。
             prewarm_ocr_worker()
@@ -918,7 +918,7 @@ class CaptureOverlay(QWidget):
         elif self.state == self.STATE_LOCKED:
             extra_part = "可拖拽平移  ·  双击复制"
         if self.auto_action:
-            verb = {"translate":"翻译", "reference":"加入画布"}.get(self.auto_action, "识字")
+            verb = {"translate":"翻译", "reference":"加入画布", "ai":"问 AI"}.get(self.auto_action, "识字")
             extra_part = {self.STATE_SELECTING: f"松开自动{verb} · Esc 取消",
                           self.STATE_LOCKED: f"Enter {verb} · Esc 取消"}.get(self.state, f"框选{verb} · Esc 取消")
 
@@ -1449,7 +1449,7 @@ class CaptureOverlay(QWidget):
             self.state = self.STATE_LOCKED
             self._refresh_crop_cache()
             if self.auto_action:
-                verb = {"translate":"翻译", "reference":"加入画布"}.get(self.auto_action, "识字")
+                verb = {"translate":"翻译", "reference":"加入画布", "ai":"问 AI"}.get(self.auto_action, "识字")
                 self.show_hud(f"Enter {verb} · Ctrl+A 切换全屏范围 · Esc 取消", 1600)
             else:
                 self._position_and_show_toolbars()
@@ -1824,7 +1824,7 @@ class CaptureOverlay(QWidget):
                 self.annotations.append(item)
                 self.selected_annotation = item
                 self.update()
-        elif action_name in ("ocr", "reference") or (action_name == "translate" and self.auto_action == "translate"):
+        elif action_name in ("ocr", "reference", "ai") or (action_name == "translate" and self.auto_action == "translate"):
             if self._ocr_submitted or self.selection_rect.isEmpty():
                 return
             self._ocr_submitted = True

@@ -84,7 +84,8 @@ SPINEBAKE_OMITTED = ("webgpu",)
 # Spine 关键帧精简的读写与算法模块在 spine_keyopt.run_keyopt_batch 内按需导入，同样显式声明；
 # 精简 3.8 工程的 spine_keyopt_project 由 spine_keyopt.run_spine_batch 按需导入，也一并列出。
 HIDDEN_IMPORTS = ("input_hook_host", "ocr_worker_host", "photoshop_worker_host",
-                  "spine_keyopt", "spine38_format", "spine_keyopt_engine", "spine_keyopt_project")
+                  "spine_keyopt", "spine38_format", "spine_keyopt_engine", "spine_keyopt_project",
+                  "video_merge", "video_merge_dialog")
 EXCLUDES = ("pypinyin", "tkinter", "_tkinter", "tests", "pytest", "IPython", "matplotlib")
 
 # 只替换与 System32 同名的 VC 运行库；numpy.libs 等改过名的私有副本互不影响，保持原样。
@@ -342,6 +343,8 @@ VSVersionInfo(
 
 def write_spec(icon: Path, version_file: Path) -> Path:
     spec = BUILD / f"{APP_NAME}.spec"
+    presets_dir = REPO / "presets" / "photoshop"
+    preset_datas = [(str(presets_dir), "presets/photoshop")] if presets_dir.is_dir() else []
     spec.write_text(f"""# -*- mode: python ; coding: utf-8 -*-
 # 由 packaging/build_package.py 生成，每次构建都会覆盖，请不要手工修改。
 from PyInstaller.utils.hooks import collect_data_files
@@ -349,6 +352,7 @@ from PyInstaller.utils.hooks import collect_data_files
 # rapidocr 的模型与配置；imageio-ffmpeg 自带的 ffmpeg.exe（位置与 app_paths.BUNDLED_FFMPEG_DIR 一致）。
 datas = collect_data_files('rapidocr_onnxruntime')
 datas += collect_data_files('imageio_ffmpeg', subdir='binaries')
+datas += {preset_datas!r}
 
 a = Analysis(
     [{str(REPO / 'main.py')!r}],
@@ -878,7 +882,9 @@ def build(args) -> None:
         "ffmpeg": ffmpeg,
     })
     write_usage({"VERSION": display, "BUILD": build_id, "DATE": now.strftime("%Y-%m-%d")})
-    log(f"  {INTERNAL.name}/lumipin-build.json、{USAGE_TEMPLATE.name}")
+    if (REPO / "presets" / "photoshop").is_dir():
+        shutil.copytree(REPO / "presets" / "photoshop", APP_DIST / "presets" / "photoshop", dirs_exist_ok=True)
+    log(f"  {INTERNAL.name}/lumipin-build.json、{USAGE_TEMPLATE.name}、presets/photoshop")
 
     step(8, "安全扫描")
     security_scan()

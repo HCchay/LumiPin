@@ -220,13 +220,16 @@ class ConversionDialogTests(unittest.TestCase):
         video, project = self.file('video.mp4'), self.file('工程.spine')
         gate = threading.Event()
         self.gates.append(gate)
+        captured_options = []
         def spine(paths, options, cancel, progress):
+            captured_options.append(options)
             gate.wait(4)
             return BatchResult([ExportResult(paths[0], 'success', output_dir=str(self.root/'骨架_导出'))])
         gif_dialog, spine_dialog = self.dialog(files=[video]), self.dialog('spine', [project, video])
         self.assertIn('3.8.84', spine_dialog.hint.text())
         self.assertEqual(spine_dialog.page.currentData(), 1024)
         self.assertEqual(spine_dialog.packing.currentData(), 'polygons')
+        self.assertFalse(spine_dialog.premultiply_alpha.isChecked())
         self.assertEqual(spine_dialog.skipped, (video,))
         with patch('conversion_dialog.resolve_ffmpeg', return_value='ffmpeg'), \
                 patch('conversion_dialog.convert_batch', side_effect=self.blocked_gif), \
@@ -240,6 +243,14 @@ class ConversionDialogTests(unittest.TestCase):
             wait_for(lambda: not gif_dialog.job.busy and not spine_dialog.job.busy)
         self.assertEqual(spine_dialog.table.item(0, 1).text(), '成功')
         self.assertTrue(spine_dialog.open_btn.isEnabled())
+        self.assertIs(captured_options[0].premultiply_alpha, False)
+        self.assertIs(self.config.get('SpineExport', {}).get('premultiply_alpha'), False)
+        spine_dialog.premultiply_alpha.setChecked(True)
+        with patch('spine_export.export_spine_batch', side_effect=spine):
+            spine_dialog._start()
+            wait_for(lambda: not spine_dialog.job.busy)
+        self.assertIs(captured_options[1].premultiply_alpha, True)
+        self.assertIs(self.config.get('SpineExport', {}).get('premultiply_alpha'), True)
 
     def test_close_button_and_escape_hide_without_destroying_job(self):
         dialog = self.dialog()

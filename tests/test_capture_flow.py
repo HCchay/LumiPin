@@ -70,8 +70,8 @@ class CaptureFlowTests(unittest.TestCase):
         APP.processEvents()
         self.tmp.cleanup()
 
-    def overlay(self, auto_ocr=True, connect=False, auto_translate=False, auto_reference=False):
-        overlay = CaptureOverlay(self.image, QRect(0, 0, 640, 400), self.detector, self.config, auto_ocr=auto_ocr, auto_translate=auto_translate, auto_reference=auto_reference)
+    def overlay(self, auto_ocr=True, connect=False, auto_translate=False, auto_reference=False, auto_ai=False):
+        overlay = CaptureOverlay(self.image, QRect(0, 0, 640, 400), self.detector, self.config, auto_ocr=auto_ocr, auto_translate=auto_translate, auto_reference=auto_reference, auto_ai=auto_ai)
         overlay.setAttribute(Qt.WA_DontShowOnScreen)
         self.windows.append(overlay)
         if connect:
@@ -288,8 +288,9 @@ class CaptureFlowTests(unittest.TestCase):
         self.controller.active_overlay = None
         self.controller.pin_windows = []
         self.controller.detector = SimpleNamespace(snapshot_all_win_rect=Mock())
-        def create(image, geometry, detector, config, auto_ocr=False, auto_translate=False, auto_reference=False):
+        def create(image, geometry, detector, config, auto_ocr=False, auto_translate=False, auto_reference=False, auto_ai=False):
             self.assertFalse(auto_reference)
+            self.assertFalse(auto_ai)
             return self.overlay(auto_ocr=auto_ocr, auto_translate=auto_translate)
         with patch('main.get_virtual_desktop_rect', return_value=QRect(0, 0, 640, 400)), \
                 patch('main.grab_screen_rect', return_value=self.image), \

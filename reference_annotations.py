@@ -22,6 +22,8 @@ from PyQt5.QtGui import (
     QPainterPathStroker,
     QPen,
     QPolygonF,
+    QTextLayout,
+    QTextOption,
     QWheelEvent,
 )
 from PyQt5.QtWidgets import (
@@ -1106,6 +1108,7 @@ class VectorTextEditorPopup(QWidget):
         super().__init__(parent)
         self._color = "#ff453a"
         self._backdrop_mode = "blur_dark"
+        self._anchor = QPoint(S(4), S(4))
         self.hide()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(S(8), S(4), S(8), S(4))
@@ -1113,9 +1116,10 @@ class VectorTextEditorPopup(QWidget):
 
         self.editor = QPlainTextEdit(self)
         self.editor.setFrameShape(QFrame.NoFrame)
-        self.editor.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.editor.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.editor.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.editor.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.editor.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.editor.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         self.editor.document().setDocumentMargin(1.0)
         self.editor.installEventFilter(self)
         self.editor.textChanged.connect(self._auto_resize)
@@ -1133,7 +1137,7 @@ class VectorTextEditorPopup(QWidget):
             fg_hex = "#ffffff" if qcol.lightness() < 68 else color_hex
             sel_bg = "#0a84ff"
         self.editor.setStyleSheet(
-            f"QPlainTextEdit {{ background: transparent; border: none; color: {fg_hex}; "
+            f"QPlainTextEdit {{ background: transparent; border: none; padding: 0; color: {fg_hex}; "
             f"font-family: 'Microsoft YaHei UI'; font-size: {disp_px}px; font-weight: bold; "
             f"selection-background-color: {sel_bg}; }}"
         )
@@ -1149,6 +1153,7 @@ class VectorTextEditorPopup(QWidget):
         pixel_font_size: float,
         backdrop_mode: str = "blur_dark",
     ) -> None:
+        self._anchor = viewport_pt - QPoint(S(7), S(4))
         self.editor.blockSignals(True)
         self.editor.setPlainText(initial_text)
         self.editor.blockSignals(False)
@@ -1157,23 +1162,46 @@ class VectorTextEditorPopup(QWidget):
         cursor.movePosition(cursor.End)
         self.editor.setTextCursor(cursor)
 
-        parent_rc = self.parentWidget().rect() if self.parentWidget() else QRect(0, 0, 800, 600)
-        x = max(S(4), min(viewport_pt.x() - S(7), max(S(4), parent_rc.width() - self.width() - S(4))))
-        y = max(S(4), min(viewport_pt.y() - S(4), max(S(4), parent_rc.height() - self.height() - S(4))))
-        self.move(x, y)
         self.show()
         self.raise_()
         self.editor.setFocus()
+        self.editor.horizontalScrollBar().setValue(0)
 
     def _auto_resize(self) -> None:
         text = self.editor.toPlainText()
         lines = text.split("\n") if text else [""]
         fm = QFontMetricsF(self.editor.font())
         max_w = max((fm.horizontalAdvance(line) for line in lines), default=0.0)
-        w = max(S(116), min(S(640), int(math.ceil(max_w)) + S(26)))
-        line_h = max(14.0, fm.lineSpacing() * 1.06)
-        h = max(S(28), min(S(380), int(math.ceil(line_h * max(1, len(lines)))) + S(12)))
+        parent_rc = self.parentWidget().rect() if self.parentWidget() else QRect(0, 0, 800, 600)
+        margins = self.layout().contentsMargins()
+        # 外层留白与文档边距分别计算；禁止继承通用输入框的 padding，避免开头被横向卷走。
+        doc_margin = self.editor.document().documentMargin()
+        extra_w = margins.left() + margins.right() + math.ceil(2 * doc_margin) + self.editor.cursorWidth() + S(4)
+        max_width = max(1, min(S(640), parent_rc.width() - S(8)))
+        w = min(max_width, max(S(116), math.ceil(max_w) + extra_w))
+        text_width = max(1, w - extra_w)
+        text_height = 0.0
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        option.setTabStopDistance(self.editor.tabStopDistance())
+        for paragraph in lines:
+            layout = QTextLayout(paragraph or " ", self.editor.font())
+            layout.setTextOption(option)
+            layout.beginLayout()
+            while True:
+                line = layout.createLine()
+                if not line.isValid():
+                    break
+                line.setLineWidth(text_width)
+                text_height += line.height() + max(0.0, line.leading())
+            layout.endLayout()
+        h = min(max(1, min(S(380), parent_rc.height() - S(8))),
+                max(S(28), math.ceil(text_height + 2 * doc_margin) + margins.top() + margins.bottom() + S(4)))
         self.setFixedSize(w, h)
+        self.layout().activate()
+        self.move(max(S(4), min(self._anchor.x(), parent_rc.width() - w - S(4))),
+                  max(S(4), min(self._anchor.y(), parent_rc.height() - h - S(4))))
+        self.editor.horizontalScrollBar().setValue(0)
         self.update()
 
     def eventFilter(self, obj, event) -> bool:

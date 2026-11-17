@@ -770,6 +770,51 @@ class ReferenceAnnotationTests(unittest.TestCase):
         self.assertTrue(bool(has_coral_red))
         self.assertTrue(bool(has_white_text))
 
+    def test_inline_text_editor_fits_asset_name_without_clipping(self):
+        import math
+        from PyQt5.QtGui import QFontMetricsF
+        popup = self.board.text_editor
+        popup.open_at(QPoint(200, 150), 'img_AvatarFrame_97', '#ff453a', 28, 'callout')
+        APP.processEvents()
+        text_width = QFontMetricsF(popup.editor.font()).horizontalAdvance(popup.editor.toPlainText())
+        needed = math.ceil(text_width + 2*popup.editor.document().documentMargin() + popup.editor.cursorWidth())
+        self.assertGreaterEqual(popup.editor.viewport().width(), needed)
+        self.assertEqual(popup.editor.horizontalScrollBar().value(), 0)
+
+    def test_inline_text_editor_grows_shrinks_and_stays_inside_board(self):
+        popup = self.board.text_editor
+        parent_rect = popup.parentWidget().rect()
+        popup.open_at(parent_rect.bottomRight() - QPoint(8, 8), '短文字', '#ff453a', 28, 'callout')
+        APP.processEvents()
+        small_size = popup.size()
+        popup.editor.insertPlainText('_AvatarFrame_97_补充文字')
+        APP.processEvents()
+        self.assertGreater(popup.width(), small_size.width())
+        self.assertTrue(parent_rect.contains(popup.geometry()))
+        popup.editor.setPlainText('一行\n第二行\n第三行')
+        APP.processEvents()
+        self.assertGreater(popup.height(), small_size.height())
+        self.assertTrue(parent_rect.contains(popup.geometry()))
+        popup.editor.setPlainText('短文字')
+        APP.processEvents()
+        self.assertEqual(popup.size(), small_size)
+
+    def test_inline_text_editor_wraps_long_text_and_allows_vertical_scroll(self):
+        popup = self.board.text_editor
+        popup.open_at(QPoint(30, 30), 'img_AvatarFrame_97', '#ff453a', 28, 'callout')
+        APP.processEvents()
+        one_line_height = popup.height()
+        popup.editor.setPlainText('img_AvatarFrame_97' * 5)
+        APP.processEvents()
+        self.assertGreater(popup.height(), one_line_height)
+        self.assertGreater(popup.editor.document().firstBlock().layout().lineCount(), 1)
+        self.assertEqual(popup.editor.verticalScrollBar().maximum(), 0)
+        popup.editor.setPlainText('\n'.join(['可滚动文字'] * 80))
+        APP.processEvents()
+        self.assertGreater(popup.editor.verticalScrollBar().maximum(), 0)
+        self.assertTrue(popup.parentWidget().rect().contains(popup.geometry()))
+
+
 
 if __name__ == "__main__":
     unittest.main()

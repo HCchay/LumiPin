@@ -31,6 +31,7 @@ from PyQt5.QtWidgets import (
 )
 
 from ui_theme import (
+    draw_aligned_text,
     ACCENT,
     DARK_BORDER,
     DARK_HOVER,
@@ -99,6 +100,24 @@ def paint_vector_icon(p: QPainter, icon_name: str, color_hex: str = ICON_COLOR, 
         p.setBrush(c)
         for x in (5.0, 11.0, 17.0):
             p.drawEllipse(QPointF(x, 11.0), 1.45, 1.45)
+    elif icon_name == "ask_ai":
+        # 对话气泡和星芒，缩小到轮盘图标尺寸仍可辨认。
+        p.drawRoundedRect(QRectF(4, 4, 16, 13), 3, 3)
+        p.drawLine(QPointF(8, 17), QPointF(8, 21))
+        p.drawLine(QPointF(8, 21), QPointF(12, 17))
+        p.drawLine(QPointF(12, 7), QPointF(12, 14))
+        p.drawLine(QPointF(8.5, 10.5), QPointF(15.5, 10.5))
+    elif icon_name == "window_maximize":
+        p.drawRoundedRect(QRectF(4, 4, 14, 14), 1.2, 1.2)
+    elif icon_name == "window_restore":
+        path = QPainterPath()
+        path.moveTo(8, 7)
+        path.lineTo(8, 3.5)
+        path.lineTo(18.5, 3.5)
+        path.lineTo(18.5, 14)
+        path.lineTo(15, 14)
+        p.drawPath(path)
+        p.drawRoundedRect(QRectF(3.5, 7.5, 11, 11), 1.2, 1.2)
     elif icon_name == "rect":
         p.drawRoundedRect(QRectF(3.5, 4.5, 15.0, 13.0), 2.4, 2.4)
     elif icon_name == "ellipse":
@@ -495,6 +514,89 @@ def paint_vector_icon(p: QPainter, icon_name: str, color_hex: str = ICON_COLOR, 
         p.setPen(QPen(c, 1.5, Qt.SolidLine, Qt.RoundCap))
         p.drawLine(QPointF(7.8, 7.7), QPointF(15.4, 7.7))
         p.drawLine(QPointF(7.8, 10.7), QPointF(12.8, 10.7))
+    elif icon_name in ("ps_backdrop", "backdrop_toggle"):
+        # 深灰背景 ↔ 透明棋盘格切换图标：圆角外框斜切一分为二（左上实心深底 + 右下简洁双格透明棋盘）
+        box = QRectF(3.6, 3.6, 14.8, 14.8)
+        outer = QPainterPath()
+        outer.addRoundedRect(box, 2.6, 2.6)
+        dark_half = QPainterPath()
+        dark_half.moveTo(2.0, 20.0)
+        dark_half.lineTo(2.0, 2.0)
+        dark_half.lineTo(20.0, 2.0)
+        dark_half.closeSubpath()
+        solid_fill = QColor(color_hex)
+        solid_fill.setAlpha(155)
+        p.fillPath(outer.intersected(dark_half), solid_fill)
+
+        light_half = QPainterPath()
+        light_half.moveTo(2.0, 20.0)
+        light_half.lineTo(20.0, 2.0)
+        light_half.lineTo(20.0, 20.0)
+        light_half.closeSubpath()
+        checker = QPainterPath()
+        checker.addRect(QRectF(11.0, 11.0, 3.7, 3.7))
+        checker.addRect(QRectF(14.7, 7.3, 3.7, 3.7))
+        checker.addRect(QRectF(7.3, 14.7, 3.7, 3.7))
+        check_fill = QColor(color_hex)
+        check_fill.setAlpha(68)
+        p.fillPath(outer.intersected(light_half).intersected(checker), check_fill)
+
+        p.setPen(QPen(c, 1.55, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(outer)
+        p.drawLine(QPointF(5.2, 16.8), QPointF(16.8, 5.2))
+    elif icon_name in ("ps_shortcuts_import", "ps_shortcuts_export"):
+        # 快捷键预设导入/获取图标：下半部圆角迷你键盘，上半部成对的向下导入/向上提取箭头
+        kbd_box = QPainterPath()
+        kbd_box.addRoundedRect(QRectF(2.6, 11.0, 16.8, 7.8), 2.0, 2.0)
+        kbd_fill = QColor(color_hex)
+        kbd_fill.setAlpha(36)
+        p.fillPath(kbd_box, kbd_fill)
+        p.setPen(QPen(c, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(kbd_box)
+
+        keys = QPainterPath()
+        for kx in (5.2, 8.6, 12.0, 15.4):
+            keys.addRoundedRect(QRectF(kx, 13.0, 1.4, 1.4), 0.4, 0.4)
+        keys.addRoundedRect(QRectF(7.2, 15.8, 7.6, 1.3), 0.5, 0.5)
+        p.fillPath(keys, c)
+
+        p.setPen(QPen(c, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        arrow = QPainterPath()
+        if icon_name == "ps_shortcuts_import":
+            arrow.moveTo(11.0, 2.4)
+            arrow.lineTo(11.0, 8.8)
+            arrow.moveTo(8.3, 6.2)
+            arrow.lineTo(11.0, 8.9)
+            arrow.lineTo(13.7, 6.2)
+        else:
+            arrow.moveTo(11.0, 8.9)
+            arrow.lineTo(11.0, 2.5)
+            arrow.moveTo(8.3, 5.2)
+            arrow.lineTo(11.0, 2.5)
+            arrow.lineTo(13.7, 5.2)
+        p.drawPath(arrow)
+
+    elif icon_name == "video_merge":
+        # 视频拼接图标：左右两枚圆角胶片帧由无缝桥接扣相连，左侧带播放三角（奇偶环纯矢量填充）
+        frames = QPainterPath()
+        frames.setFillRule(Qt.OddEvenFill)
+        frames.addRoundedRect(QRectF(1.8, 5.0, 8.4, 12.0), 2.1, 2.1)
+        frames.addRoundedRect(QRectF(3.4, 6.6, 5.2, 8.8), 1.0, 1.0)
+        frames.addRoundedRect(QRectF(11.8, 5.0, 8.4, 12.0), 2.1, 2.1)
+        frames.addRoundedRect(QRectF(13.4, 6.6, 5.2, 8.8), 1.0, 1.0)
+        p.fillPath(frames, c)
+
+        bridge = QPainterPath()
+        bridge.addRoundedRect(QRectF(8.8, 9.8, 4.4, 2.4), 1.0, 1.0)
+        bridge.moveTo(5.0, 8.9)
+        bridge.lineTo(5.0, 13.1)
+        bridge.lineTo(7.8, 11.0)
+        bridge.closeSubpath()
+        bridge.addRoundedRect(QRectF(14.7, 9.2, 2.6, 1.5), 0.6, 0.6)
+        bridge.addRoundedRect(QRectF(14.7, 11.5, 2.6, 1.5), 0.6, 0.6)
+        p.fillPath(bridge, c)
 
     p.restore()
 
@@ -688,7 +790,7 @@ class ToolButton(QToolButton):
             lbl_col = "#ffffff" if self.variant == "primary" else (DARK_TEXT if dark else TEXT_MAIN)
             p.setPen(QColor(lbl_col))
             text_rc = QRectF(start_x + isz + gap, dy, tw + S(4), float(self.height()))
-            p.drawText(text_rc, Qt.AlignLeft | Qt.AlignVCenter, self.label_text)
+            draw_aligned_text(p, text_rc, self.label_text)
         else:
             ix = (self.width() - isz) * 0.5
             iy = (self.height() - isz) * 0.5 + dy
@@ -882,7 +984,7 @@ class PaletteWidthBadge(QWidget):
 
         p.setFont(self._font)
         p.setPen(fg_c)
-        p.drawText(rc, Qt.AlignCenter, self._text)
+        draw_aligned_text(p, rc, self._text, Qt.AlignHCenter)
         p.end()
 
 
@@ -973,10 +1075,10 @@ class PalettePillButton(QPushButton):
             iy = rc.center().y() - isz * 0.5
             paint_vector_icon(p, self._icon_name, ic_hex, QRectF(sx, iy, isz, isz))
             p.setPen(QColor(fg_hex))
-            p.drawText(QRectF(sx + isz + gap, rc.top(), tw + S(4), rc.height()), Qt.AlignLeft | Qt.AlignVCenter, txt)
+            draw_aligned_text(p, QRectF(sx + isz + gap, rc.top(), tw + S(4), rc.height()), txt)
         else:
             p.setPen(QColor(fg_hex))
-            p.drawText(rc, Qt.AlignCenter, txt)
+            draw_aligned_text(p, rc, txt, Qt.AlignHCenter)
         p.end()
 
 
@@ -1152,7 +1254,7 @@ class MacVectorMenu(QMenu):
                 item_rc.width() - S(42),
                 item_rc.height(),
             )
-            p.drawText(text_rc, Qt.AlignLeft | Qt.AlignVCenter, title_txt)
+            draw_aligned_text(p, text_rc, title_txt)
 
             # 3. 右侧子菜单矢量箭头或快捷键胶囊键帽
             if act.menu() is not None:
@@ -1200,7 +1302,7 @@ class MacVectorMenu(QMenu):
                 p.fillPath(ring_path, badge_ring)
 
                 p.setPen(QColor("#FFFFFF") if hovered else QColor(muted_hex))
-                p.drawText(sc_rc, Qt.AlignCenter, shortcut_txt)
+                draw_aligned_text(p, sc_rc, shortcut_txt, Qt.AlignHCenter)
 
         p.end()
 

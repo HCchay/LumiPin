@@ -92,7 +92,10 @@ class ConversionDialog(ProHudDialog):
             grid.addWidget(self.page, 0, 1)
             grid.addWidget(QLabel('打包方式'), 0, 2)
             grid.addWidget(self.packing, 0, 3)
-            hint = 'Spine 3.8.84 · 输出“骨架名_导出” · 原输出先备份 · 不降级其他版本工程'
+            self.premultiply_alpha = QCheckBox('预乘 Alpha（默认关闭，使用直通 Alpha 避免半透明变黑）', self)
+            self.premultiply_alpha.setChecked(bool(saved.get('premultiply_alpha', False)))
+            grid.addWidget(self.premultiply_alpha, 1, 0, 1, 4)
+            hint = 'Spine 3.8.84 · 默认直通 Alpha 防发黑 · 输出“骨架名_导出” · 原输出先备份'
         self.timeout = spin('timeout', 1800 if kind == 'gif' else 900, 1, 86400)
         self.timeout.setSuffix(' 秒')
         grid.addWidget(QLabel('每文件超时' if kind == 'gif' else '单工程超时'), 2, 0)
@@ -238,8 +241,10 @@ class ConversionDialog(ProHudDialog):
         else:
             from spine_export import SpineOptions, export_spine_batch
             options = SpineOptions(max_page=self.page.currentData(), packing=self.packing.currentData(),
-                                   spine_exe=executable or None, timeout=self.timeout.value())
-            saved = dict(max_page=options.max_page, packing=options.packing, timeout=options.timeout, executable=executable)
+                                   spine_exe=executable or None, timeout=self.timeout.value(),
+                                   premultiply_alpha=self.premultiply_alpha.isChecked())
+            saved = dict(max_page=options.max_page, packing=options.packing, timeout=options.timeout,
+                         premultiply_alpha=options.premultiply_alpha, executable=executable)
             def work(cancel, progress):
                 return export_spine_batch(paths, options, cancel, progress)
         try:

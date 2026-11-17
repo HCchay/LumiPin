@@ -17,6 +17,7 @@ from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import (
     QColor,
     QFont,
+    QFontMetricsF,
     QGuiApplication,
     QLinearGradient,
     QPainterPath,
@@ -44,8 +45,8 @@ SURFACE_BG = "#f5f5f7"
 
 # ---------------------------------------------------------------------------
 # Light Glass (浅色毛玻璃悬浮层：悬浮工作台 / 截图 HUD / 放大镜信息卡 / 长截图面板)
-# 说明：Qt 无法对桌面做实时模糊，这里用「高不透明白底 + 顶部内高光 + 极淡描边 + 柔和投影」
-#       模拟毛玻璃质感，保证压在任意花哨背景上时文字依旧清晰。
+# 通用窗口采用 glass_surfaces 的矢量液体玻璃材质：半透明弧面、定向高光与柔和投影。
+# 正文区保留遮蔽度；不持续截屏或模糊，轮盘仍使用自己的静态背景折射。
 # ---------------------------------------------------------------------------
 GLASS_BG_RGBA = (253, 253, 254, 250)       # 稳定高不透明底，避免壁纸干扰阅读
 GLASS_BG_SOLID = "#ffffff"
@@ -173,6 +174,30 @@ def make_font(px_base: float, bold: bool = False, mono: bool = False) -> QFont:
     return font
 
 
+def draw_aligned_text(painter, rect, text, alignment=Qt.AlignLeft):
+    """单行文案按实际字形高度对齐图标中心，避免字体行框的上下留白造成下沉。
+
+    保持字体原有字距和水平对齐；使用浮点基线，适配 DPI 与按钮按压位移。
+    多行正文仍由 Qt 的原生文本布局处理。
+    """
+    if not text:
+        return
+    rect = QRectF(rect)
+    metrics = QFontMetricsF(painter.font(), painter.device())
+    ink = metrics.tightBoundingRect(text)
+    width = metrics.horizontalAdvance(text)
+    x = rect.left()
+    if alignment & Qt.AlignHCenter:
+        x = rect.center().x() - width * .5
+    elif alignment & Qt.AlignRight:
+        x = rect.right() - width
+    baseline = rect.center().y() - ink.center().y()
+    painter.save()
+    painter.setClipRect(rect, Qt.IntersectClip)
+    painter.drawText(QPointF(x, baseline), text)
+    painter.restore()
+
+
 _SHADOW_STOPS_CACHE = {}
 
 
@@ -285,96 +310,31 @@ def _paint_vector_rounded_shadow(
     painter.restore()
 
 
-def paint_glass_card(painter, rect, radius: float, shadow: bool = True, alpha: int = None) -> None:
-    """
-    绘制浅色毛玻璃卡片：100% 纯矢量 QPainter 连续高斯投影 + 单次解析路径无锯齿圆角渲染。
-    """
-    from PyQt5.QtCore import QRectF, QPointF
-    from PyQt5.QtGui import QPainterPath, QLinearGradient
-
+def _paint_liquid_hud(painter, rect, radius, shadow, alpha, dark):
+    """所有 HUD 共用玻璃表面，保留已有阴影缓存和调用接口。"""
+    from glass_surfaces import paint_surface
     rect = QRectF(rect)
-    w = rect.width()
-    h = rect.height()
-    if w <= 1.0 or h <= 1.0:
+    if rect.width() <= 1 or rect.height() <= 1:
         return
-
-    bg_a = GLASS_BG_RGBA[3] if alpha is None else int(alpha)
-    r = float(min(max(0.0, radius), w * 0.5, h * 0.5))
-
+    radius = min(max(0.0, radius), rect.width()*.5, rect.height()*.5)
     painter.save()
-    painter.setRenderHint(painter.Antialiasing, True)
-
-    if shadow:
+    if shadow and alpha > 0:
         _paint_vector_rounded_shadow(
-            painter, rect, r, spread=float(S(10)), peak_alpha=40, y_offset=float(SF(1.5))
-        )
-
-    # 1. 单次纯矢量路径填充主体，避免外边缘多次混色造成亚像素锯齿
-    card_path = QPainterPath()
-    card_path.addRoundedRect(rect, r, r)
-    bg_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-    bg_grad.setColorAt(0.0, QColor(255, 255, 255, bg_a))
-    bg_grad.setColorAt(1.0, QColor(248, 250, 252, bg_a))
-    painter.fillPath(card_path, bg_grad)
-
-    # 2. 内置矢量细微边框环（向内缩进 0.65px，不触碰最外圈抗锯齿过渡像素）
-    rim_path = QPainterPath()
-    rim_path.setFillRule(Qt.OddEvenFill)
-    rim_path.addRoundedRect(rect.adjusted(0.65, 0.65, -0.65, -0.65), max(0.0, r - 0.65), max(0.0, r - 0.65))
-    rim_path.addRoundedRect(rect.adjusted(1.65, 1.65, -1.65, -1.65), max(0.0, r - 1.65), max(0.0, r - 1.65))
-    painter.fillPath(rim_path, QColor(15, 23, 42, 26))
-
+            painter, rect, radius, spread=float(S(10)),
+            peak_alpha=76 if dark else 36, y_offset=float(SF(1.5)))
+    paint_surface(painter, rect, radius, dark, alpha, ui_scale())
     painter.restore()
+
+
+def paint_glass_card(painter, rect, radius: float, shadow: bool = True, alpha: int = None) -> None:
+    """浅色液体玻璃：半透明边缘、左上高光、可读的中心底色。"""
+    _paint_liquid_hud(painter, rect, radius, shadow,
+                      GLASS_BG_RGBA[3] if alpha is None else alpha, False)
 
 
 def paint_dark_hud_card(painter, rect, radius: float, shadow: bool = True, alpha: int = 244) -> None:
-    """
-    绘制 Apple macOS Dark Vibrancy 深色毛玻璃 HUD 卡片：
-    100% 纯矢量 QPainter 连续梯度投影 + 单次 QPainterPath 零锯齿圆角 + 内置 Odd-Even 矢量镜面高光环。
-    """
-    from PyQt5.QtCore import QRectF, QPointF
-    from PyQt5.QtGui import QPainterPath, QLinearGradient
-
-    rect = QRectF(rect)
-    w = rect.width()
-    h = rect.height()
-    if w <= 1.0 or h <= 1.0:
-        return
-
-    r = float(min(max(0.0, radius), w * 0.5, h * 0.5))
-    bg_a = max(0, min(255, int(alpha)))
-
-    painter.save()
-    painter.setRenderHint(painter.Antialiasing, True)
-
-    if shadow:
-        _paint_vector_rounded_shadow(
-            painter, rect, r, spread=float(S(10)), peak_alpha=88, y_offset=float(SF(1.6))
-        )
-
-    # 1. 单次纯矢量路径填充深色磨砂底板，保证最外圈圆角抗锯齿梯度绝对纯净
-    card_path = QPainterPath()
-    card_path.addRoundedRect(rect, r, r)
-    bg_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-    bg_grad.setColorAt(0.0, QColor(38, 38, 42, bg_a))
-    bg_grad.setColorAt(1.0, QColor(25, 25, 28, bg_a))
-    painter.fillPath(card_path, bg_grad)
-
-    # 2. 内侧 1px 纯矢量镜面微光环（向内缩进 0.65px~1.65px，完全位于底板内部，不污染外边缘）
-    if w > 4.0 and h > 4.0:
-        rim_path = QPainterPath()
-        rim_path.setFillRule(Qt.OddEvenFill)
-        r_out = max(0.0, r - 0.65)
-        r_in = max(0.0, r - 1.65)
-        rim_path.addRoundedRect(rect.adjusted(0.65, 0.65, -0.65, -0.65), r_out, r_out)
-        rim_path.addRoundedRect(rect.adjusted(1.65, 1.65, -1.65, -1.65), r_in, r_in)
-        rim_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-        rim_grad.setColorAt(0.0, QColor(255, 255, 255, 52))
-        rim_grad.setColorAt(0.5, QColor(255, 255, 255, 28))
-        rim_grad.setColorAt(1.0, QColor(255, 255, 255, 16))
-        painter.fillPath(rim_path, rim_grad)
-
-    painter.restore()
+    """深色液体玻璃，与浅色版共享几何、高光及阴影规则。"""
+    _paint_liquid_hud(painter, rect, radius, shadow, alpha, True)
 
 
 _current_theme_mode: str = "system"  # "system" | "dark" | "light"

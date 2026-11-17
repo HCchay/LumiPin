@@ -20,7 +20,7 @@ from ui_theme import S
 
 log = logging.getLogger(__name__)
 
-CONVERSIONS = {'video_gif':'gif', 'spine_export':'spine', 'spine_bake':'bake'}
+CONVERSIONS = {'video_gif':'gif', 'video_merge':'merge', 'spine_export':'spine', 'spine_bake':'bake'}
 
 
 def classify_selection(paths, image_suffixes, cancel=None):
@@ -604,11 +604,27 @@ class ActionHub(QObject):
             elif action.kind == "photoshop":
                 if not self.native.restore(context.window):
                     raise ValueError("无法恢复 Photoshop 窗口，未执行动作")
-                status = {'export_png': '正在导出 PNG…', 'place_psd': '请选择要置入的 PSD…'}
+                status = {
+                    'export_png': '正在导出 PNG…',
+                    'place_psd': '请选择要置入的文件…',
+                    'toggle_backdrop': '正在切换画布背景显示…',
+                    'import_shortcuts': '正在导入快捷键预设…',
+                    'export_shortcuts': '正在获取当前快捷键预设…',
+                }
                 self.panel.set_busy(True, status.get(action.value, "正在清除参考线…"))
                 self._watchdog.stop()
                 self.worker.start(lambda cancel: run_photoshop_action(action.value, context.window, self.native, cancel))
                 # 独立进程分别监管连接、文件选择与执行时限，不用普通看门狗抢先丢弃结果。
+            elif action.kind == "ask_ai":
+                from screenshot_ai import validate_source_text
+                from screenshot_ai_dialog import ScreenshotAIDialog
+                from window_layout import set_dialog_anchor
+                from PyQt5.QtCore import QRect
+                text = validate_source_text(context.text)
+                dialog = ScreenshotAIDialog(QImage(), self.controller.config, source_text=text)
+                point = self.panel._opening_point
+                set_dialog_anchor(dialog, QRect(point.x(), point.y(), 1, 1))
+                self._show_dialog(dialog)
             elif action.kind == "translate":
                 if not context.text.strip() and context.image.isNull():
                     raise ValueError("没有可翻译内容，请先选择文字或复制文字/图片")
@@ -708,13 +724,17 @@ class ActionHub(QObject):
             if kind == 'bake':
                 from spine_bake_dialog import SpineBakeDialog
                 dialog = SpineBakeDialog(self.controller.config)
+            elif kind == 'merge':
+                from video_merge_dialog import VideoMergeDialog
+                dialog = VideoMergeDialog(self.controller.config)
+                dialog.sendToGif.connect(lambda paths: self.show_conversion('gif', paths))
             else:
                 dialog = ConversionDialog(kind, self.controller.config)
             dialog.batchSucceeded.connect(lambda message, title=dialog.title:
                 self.controller.hud_toast.show_toast(title, message, duration_ms=2200))
             self._conversion_dialogs[kind] = dialog
         if files is not None:
-            if kind != 'bake' or files or not dialog.paths:
+            if kind not in ('bake', 'merge') or files or not dialog.paths:
                 dialog.set_files(tuple(files))
             point = self.panel._opening_point
             set_dialog_anchor(dialog, QRect(point.x(), point.y(), 1, 1))
@@ -853,6 +873,8 @@ class ActionHub(QObject):
         for dialog in list(self._active_dialogs):
             dialog.reject()
         for dialog in self._conversion_dialogs.values():
+            if hasattr(dialog, '_probe_task'):
+                dialog._probe_task.close()
             dialog.job.close()
             dialog.hide()
             dialog.deleteLater()

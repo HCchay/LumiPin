@@ -100,6 +100,7 @@ CLI_COMMANDS = (
     "paste",
     "ocr",
     "capture-translate",
+    "capture-ai",
     "reference-board",
     "capture-reference",
     "video-gif",
@@ -375,6 +376,7 @@ from action_hub import ActionHub
 from action_settings import ActionSettingsPage
 from pro_features import RecorderVectorButton, RecorderVectorComboBox, VectorCardFrame, VectorLineEdit
 from ui_theme import (
+    draw_aligned_text,
     FS,
     S,
     SF,
@@ -646,7 +648,7 @@ class MacVectorMenu(QMenu):
                 item_rc.width() - S(42),
                 item_rc.height(),
             )
-            p.drawText(text_rc, Qt.AlignLeft | Qt.AlignVCenter, title_txt)
+            draw_aligned_text(p, text_rc, title_txt)
 
             # 3. 右侧子菜单矢量箭头或快捷键胶囊键帽
             if act.menu() is not None:
@@ -694,7 +696,7 @@ class MacVectorMenu(QMenu):
                 p.fillPath(ring_path, badge_ring)
 
                 p.setPen(QColor("#FFFFFF") if hovered else QColor(muted_hex))
-                p.drawText(sc_rc, Qt.AlignCenter, shortcut_txt)
+                draw_aligned_text(p, sc_rc, shortcut_txt, Qt.AlignHCenter)
 
         p.end()
 
@@ -847,7 +849,7 @@ class SettingsNavButton(QPushButton):
         p.setPen(QColor("#8ac0ff" if dark else "#0064c8") if checked else QColor("#EBEBF5" if dark else "#1D1D1F"))
         tx = badge_rc.right() + S(10)
         text_rc = QRectF(tx, rc.top(), max(10.0, rc.right() - tx - S(6)), rc.height())
-        p.drawText(text_rc, Qt.AlignLeft | Qt.AlignVCenter, self.text())
+        draw_aligned_text(p, text_rc, self.text())
         p.end()
 
 
@@ -1491,7 +1493,7 @@ class LauncherActionButton(QPushButton):
         fm_lbl = QFontMetrics(self.font_label)
         tx = ix + icon_sz + float(S(7))
         tw = float(fm_lbl.horizontalAdvance(self.label_text))
-        p.drawText(QRectF(tx, dy, tw + S(2), float(self.height())), Qt.AlignLeft | Qt.AlignVCenter, self.label_text)
+        draw_aligned_text(p, QRectF(tx, dy, tw + S(2), float(self.height())), self.label_text)
 
         # 3. 绘制纯矢量键帽角标 (如 F1 / F2)
         if self.shortcut_badge:
@@ -1513,7 +1515,7 @@ class LauncherActionButton(QPushButton):
             else:
                 p.fillPath(badge_path, QColor(0, 0, 0, int(round(14 + 8 * ht))))
                 p.setPen(lerp_color(QColor("#6E6E73"), QColor("#1D1D1F"), ht))
-            p.drawText(badge_rect, Qt.AlignCenter, self.shortcut_badge)
+            draw_aligned_text(p, badge_rect, self.shortcut_badge, Qt.AlignHCenter)
 
 
 class LauncherSeparator(QWidget):
@@ -2147,8 +2149,8 @@ class LumiPinController:
             self.search.show()
         elif low == "actions":
             self.actions.toggle()
-        elif low in ("video-gif", "spine-export", "spine-bake"):
-            self.actions.show_conversion({'video-gif':'gif','spine-export':'spine','spine-bake':'bake'}[low])
+        elif low in ("video-gif", "video-merge", "spine-export", "spine-bake"):
+            self.actions.show_conversion({'video-gif':'gif','video-merge':'merge','spine-export':'spine','spine-bake':'bake'}[low])
         elif low == "history":
             self.search.show(scope="history")
         elif low in ("capture", "shot"):
@@ -2160,6 +2162,8 @@ class LumiPinController:
             self.start_capture_with_delay(auto_ocr=True, delay_ms=120)
         elif low == "capture-translate":
             self.start_capture_with_delay(delay_ms=120, auto_translate=True)
+        elif low == "capture-ai":
+            self.start_capture_with_delay(delay_ms=120, auto_ai=True)
         elif low == "reference-board":
             self.show_reference_board()
         elif low == "capture-reference":
@@ -2237,7 +2241,8 @@ class LumiPinController:
         )
         act_ocr.triggered.connect(lambda checked=False: self.start_capture_with_delay(auto_ocr=True))
 
-        for label, kind, icon in (("视频转 GIF…", "gif", "gif"), ("Spine 单页导出…", "spine", "save"),
+        for label, kind, icon in (("视频转 GIF…", "gif", "gif"), ("视频拼接…", "merge", "video_merge"),
+                                  ("Spine 单页导出…", "spine", "save"),
                                   ("Spine 烘焙 / 精简…", "bake", "play")):
             conversion_action = self.tray_menu.add_vector_action(label, icon_name=icon, icon_color="#0A84FF")
             conversion_action.triggered.connect(lambda checked=False, k=kind: self.actions.show_conversion(k))
@@ -2336,14 +2341,14 @@ class LumiPinController:
         if self._should_restore_dock and bool(self.config.get("System.ShowFloatingDock", True)):
             self.dock.show()
 
-    def start_capture_with_delay(self, auto_ocr: bool = False, delay_ms: int = 25, auto_translate: bool = False, auto_reference: bool = False) -> None:
+    def start_capture_with_delay(self, auto_ocr: bool = False, delay_ms: int = 25, auto_translate: bool = False, auto_reference: bool = False, auto_ai: bool = False) -> None:
         """从悬浮工作台、菜单或 Quicker 点击时，立即隐藏工作台并在指定延迟后抓取干净的全虚拟桌面"""
         self.search.hide_for_capture()
         was_dock_visible = self.dock.isVisible() and bool(self.config.get("System.ShowFloatingDock", True))
         if self.dock.isVisible():
             self.dock.hide()
             QApplication.processEvents()
-        QTimer.singleShot(int(delay_ms), lambda: self._do_start_capture(restore_dock=was_dock_visible, auto_ocr=auto_ocr, auto_translate=auto_translate, auto_reference=auto_reference))
+        QTimer.singleShot(int(delay_ms), lambda: self._do_start_capture(restore_dock=was_dock_visible, auto_ocr=auto_ocr, auto_translate=auto_translate, auto_reference=auto_reference, auto_ai=auto_ai))
 
     def start_capture(self) -> None:
         self.search.hide_for_capture()
@@ -2353,7 +2358,7 @@ class LumiPinController:
             QApplication.processEvents()
         QTimer.singleShot(15, lambda: self._do_start_capture(restore_dock=was_dock_visible))
 
-    def _do_start_capture(self, restore_dock: bool = True, auto_ocr: bool = False, auto_translate: bool = False, auto_reference: bool = False) -> None:
+    def _do_start_capture(self, restore_dock: bool = True, auto_ocr: bool = False, auto_translate: bool = False, auto_reference: bool = False, auto_ai: bool = False) -> None:
         if self.active_overlay is not None and self.active_overlay.isVisible():
             return
 
@@ -2377,7 +2382,7 @@ class LumiPinController:
         )
 
         # 3. 启动覆盖全虚拟桌面的 CaptureOverlay（支持选区跨屏幕自由移动与拉伸）
-        self.active_overlay = CaptureOverlay(full_qimg, virtual_geo, self.detector, self.config, auto_ocr=auto_ocr, auto_translate=auto_translate, auto_reference=auto_reference)
+        self.active_overlay = CaptureOverlay(full_qimg, virtual_geo, self.detector, self.config, auto_ocr=auto_ocr, auto_translate=auto_translate, auto_reference=auto_reference, auto_ai=auto_ai)
         if auto_reference:
             # close() 只隐藏覆盖层；延后一轮恢复，先让成功截图完成加入。
             self.active_overlay.captureClosed.connect(lambda: QTimer.singleShot(0, self._restore_reference_after_capture))
@@ -2392,6 +2397,16 @@ class LumiPinController:
 
         if qimg.isNull():
             self._restore_dock_if_needed()
+            return
+
+        if action == "ai":
+            from screenshot_ai_dialog import ScreenshotAIDialog
+            dlg = ScreenshotAIDialog(qimg, self.config, self.dock)
+            set_dialog_anchor(dlg, global_rect)
+            # 非模态窗口允许继续查看原软件；父对象持有，关闭时释放图片与请求。
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
             return
 
         # 记录到 _ScreenshotRecord 历史库
@@ -2483,11 +2498,11 @@ class LumiPinController:
     def show_reference_board(self):
         if self.reference_board is None:
             from reference_board import ReferenceBoard
-            self.reference_board = ReferenceBoard(self.config.base_dir / 'Reference' / 'last-session.lumiref')
+            self.reference_board = ReferenceBoard(self.config.base_dir / 'Reference' / 'last-session.lumiref', config=self.config)
             self.reference_board.captureRequested.connect(self.capture_to_reference)
         self.reference_board.ensure_loaded()
         if self.reference_board.isMinimized():
-            self.reference_board.showNormal()
+            self.reference_board.restore_from_taskbar()
         else:
             self.reference_board.show()
         self.reference_board.raise_()
@@ -2976,8 +2991,10 @@ def main() -> None:
         print(f"[SelfTest] AI 翻译自检 (英→中): {trans_en2zh}")
         print(f"[SelfTest] AI 翻译自检 (中→英): {trans_zh2en}")
 
+        from video_merge_dialog import VideoMergeDialog
         for test_mode in ("dark", "light"):
             set_theme_mode(test_mode)
+            merge_dlg = VideoMergeDialog(controller.config)
             sub_dialogs = (
                 OcrResultDialog("LumiPin 界面自检文本\n第二行测试", sample_crop),
                 LongShotDialog(QRect(100, 100, 320, 240), sample_crop),
@@ -2988,11 +3005,15 @@ def main() -> None:
                 BarcodeDialog(sample_crop, "LumiPin barcode test"),
                 SavePreviewDialog(sample_crop),
                 ScreenRecorderDialog(QRect(100, 100, 360, 220)),
+                merge_dlg,
             )
             for dlg in sub_dialogs:
                 assert bool(dlg.windowFlags() & Qt.FramelessWindowHint), f"{type(dlg).__name__} 必须为无边框 Apple HUD 窗口"
                 _ = dlg.grab()
                 dlg.close()
+            merge_dlg._probe_task.close()
+            merge_dlg.job.close()
+            merge_dlg.deleteLater()
         set_theme_mode(saved_mode)
         print("[SelfTest] 全部子窗口 (OCR/翻译/表格/公式/条码/导出/长截图/录制/AI配置) 无边框 Apple HUD 与黑白双主题自检通过 (0 异常)")
 

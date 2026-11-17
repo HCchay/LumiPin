@@ -1,4 +1,4 @@
-"""参考画布 PNG 导出：原图合成、透明背景、有界分辨率、原子写入。"""
+"""参考画布图片合成：原图、透明背景、有界分辨率，支持剪贴板与 PNG 导出。"""
 import math
 
 from PyQt5.QtCore import QBuffer, QIODevice, QPointF, QRectF, QSaveFile, QSize, Qt
@@ -18,7 +18,7 @@ def _reader(data):
     return buffer, QImageReader(buffer)
 
 
-def export_png(path, layers, assets, cancel=None, *, groups=(), annotations=()):
+def render_image(layers, assets, cancel=None, *, groups=(), annotations=()):
     """layers 为图片标识及矩形；groups 为组名及成员矩形；annotations 为标注快照。"""
     if not layers and not annotations:
         raise ValueError('画布里还没有可导出的图片')
@@ -163,6 +163,24 @@ def export_png(path, layers, assets, cancel=None, *, groups=(), annotations=()):
     finally:
         painter.end()
     check_cancelled(cancel)
+    return dict(image=image, width=width, height=height, reduced=density < original_density-1e-9)
+
+
+def render_clipboard_image(layers, assets, cancel=None, *, groups=(), annotations=()):
+    """后台合成并编码 PNG；Qt 图片格式与 PNG 双格式兼顾聊天软件和透明通道。"""
+    result = render_image(layers, assets, cancel, groups=groups, annotations=annotations)
+    buffer = QBuffer()
+    if not buffer.open(QIODevice.WriteOnly) or not result['image'].save(buffer, 'PNG'):
+        raise OSError('剪贴板图片编码失败')
+    check_cancelled(cancel)
+    result['png'] = bytes(buffer.data())
+    return result
+
+
+def export_png(path, layers, assets, cancel=None, *, groups=(), annotations=()):
+    result = render_image(layers, assets, cancel, groups=groups, annotations=annotations)
+    image = result.pop('image')
+    check_cancelled(cancel)
     output = QSaveFile(str(path))
     output.setDirectWriteFallback(False)
     if not output.open(QIODevice.WriteOnly):
@@ -176,4 +194,4 @@ def export_png(path, layers, assets, cancel=None, *, groups=(), annotations=()):
     except BaseException:
         output.cancelWriting()
         raise
-    return dict(path=str(path), width=width, height=height, reduced=density < original_density-1e-9)
+    return dict(path=str(path), **result)

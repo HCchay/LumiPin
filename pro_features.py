@@ -95,7 +95,9 @@ from PyQt5.QtWidgets import (
 
 from actions_bar import paint_vector_icon
 from config_manager import ConfigManager
+from glass_surfaces import paint_control
 from ui_theme import (
+    draw_aligned_text,
     FS,
     S,
     SF,
@@ -1189,18 +1191,10 @@ class VectorCardFrame(QFrame):
         r = min(SF(self._radius), rc.width() * 0.5, rc.height() * 0.5)
         dark = is_dark_mode()
 
-        fill_path = QPainterPath()
-        fill_path.addRoundedRect(rc, r, r)
-        p.fillPath(fill_path, self._dark_bg if dark else self._light_bg)
-
-        # 奇偶环（Odd-Even Ring）绘制 1px 矢量内边框，避免与底板圆角抗锯齿边缘重复混色
-        ring_path = QPainterPath()
-        ring_path.setFillRule(Qt.OddEvenFill)
-        ring_path.addRoundedRect(rc, r, r)
-        inner_rc = rc.adjusted(1.0, 1.0, -1.0, -1.0)
-        if inner_rc.width() > 2.0 and inner_rc.height() > 2.0:
-            ring_path.addRoundedRect(inner_rc, max(0.5, r - 1.0), max(0.5, r - 1.0))
-        p.fillPath(ring_path, self._dark_border if dark else self._light_border)
+        # 内嵌卡片沿用同一玻璃光线，但保持较实的内容底色。
+        paint_control(p, rc, r, self._dark_bg if dark else self._light_bg,
+                      self._dark_border if dark else self._light_border,
+                      dark, scale=SF(1))
         p.end()
 
 
@@ -1436,17 +1430,9 @@ class RecorderVectorButton(QPushButton):
                 border_col = lerp_color(lerp_color(QColor("#D1D1D6"), QColor("#C7C7CC"), ht), QColor("#AEAEB2"), pt)
                 fg_hex = "#1D1D1F"
 
-        fill_path = QPainterPath()
-        fill_path.addRoundedRect(rc, r, r)
-        p.fillPath(fill_path, bg_col)
-
-        ring_path = QPainterPath()
-        ring_path.setFillRule(Qt.OddEvenFill)
-        ring_path.addRoundedRect(rc, r, r)
-        inner_rc = rc.adjusted(1.0, 1.0, -1.0, -1.0)
-        if inner_rc.width() > 2.0 and inner_rc.height() > 2.0:
-            ring_path.addRoundedRect(inner_rc, max(0.5, r - 1.0), max(0.5, r - 1.0))
-        p.fillPath(ring_path, border_col)
+        paint_control(p, rc, r, bg_col, border_col, dark,
+                      active=self._primary or self._danger or checked,
+                      enabled=enabled, scale=SF(1))
 
         font = make_font(12, bold=(self._primary or self._danger or checked))
         p.setFont(font)
@@ -1471,7 +1457,7 @@ class RecorderVectorButton(QPushButton):
         if label:
             p.setPen(QColor(fg_hex))
             text_rc = QRectF(start_x, rc.top(), tw + SF(4.0), rc.height())
-            p.drawText(text_rc, Qt.AlignLeft | Qt.AlignVCenter, label)
+            draw_aligned_text(p, text_rc, label)
 
         p.end()
 
@@ -1560,22 +1546,13 @@ class RecorderVectorComboBox(QComboBox):
                 fg_col = QColor("#1D1D1F")
             arrow_hex = "#515154" if enabled else "#AEAEB2"
 
-        fill_path = QPainterPath()
-        fill_path.addRoundedRect(rc, r, r)
-        p.fillPath(fill_path, bg_col)
-
-        ring_path = QPainterPath()
-        ring_path.setFillRule(Qt.OddEvenFill)
-        ring_path.addRoundedRect(rc, r, r)
-        inner_rc = rc.adjusted(1.0, 1.0, -1.0, -1.0)
-        if inner_rc.width() > 2.0 and inner_rc.height() > 2.0:
-            ring_path.addRoundedRect(inner_rc, max(0.5, r - 1.0), max(0.5, r - 1.0))
-        p.fillPath(ring_path, border_col)
+        paint_control(p, rc, r, bg_col, border_col, dark,
+                      enabled=enabled, scale=SF(1))
 
         p.setFont(make_font(12))
         p.setPen(fg_col)
         text_rc = rc.adjusted(S(10), 0, -S(24), 0)
-        p.drawText(text_rc, Qt.AlignLeft | Qt.AlignVCenter, self.currentText())
+        draw_aligned_text(p, text_rc, self.currentText())
 
         arrow_sz = SF(12.0)
         arrow_rc = QRectF(rc.right() - S(19), rc.center().y() - arrow_sz * 0.5, arrow_sz, arrow_sz)
@@ -1879,7 +1856,7 @@ def _base_pro_dialog_qss() -> str:
             font-size: {FS(11)}px;
             font-weight: bold;
         }}
-        QPlainTextEdit, QTableWidget, QLineEdit {{
+        QPlainTextEdit, QTextBrowser, QTableWidget, QLineEdit {{
             font-family: "{Theme.FONT_UI}", "{Theme.FONT_MONO}";
             font-size: {FS(13)}px;
             border: 1px solid {bdr_c};
@@ -1974,6 +1951,21 @@ def _base_pro_dialog_qss() -> str:
     )
 
 
+class HudTitleLabel(QLabel):
+    """顶栏标题与徽章共用可见中心线，保留 QLabel 的布局与无障碍文本。"""
+    def __init__(self, text, parent=None):
+        super().__init__(text, parent)
+        self.setTextFormat(Qt.PlainText)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.TextAntialiasing, True)
+        painter.setFont(self.font())
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        draw_aligned_text(painter, QRectF(self.contentsRect()), self.text(), self.alignment())
+        painter.end()
+
+
 class ProHudDialog(QDialog):
     """
     无边框 Apple HUD 通用子窗口基类（对齐首选项设置与录屏工作台）：
@@ -2038,7 +2030,7 @@ class ProHudDialog(QDialog):
         badge = HudIconBadge(icon_name, badge_color, size_px=26, parent=self)
         top_row.addWidget(badge)
 
-        self.hud_title_lbl = QLabel(title_text, self)
+        self.hud_title_lbl = HudTitleLabel(title_text, self)
         self.hud_title_lbl.setObjectName("dlgTitle")
         if subtitle_text:
             self.hud_title_lbl.setToolTip(subtitle_text)

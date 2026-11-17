@@ -19,7 +19,7 @@ from worker_process import WorkerProcess
 
 # 与 main.py 的 error.log 同目录；单文件上限 1 MiB，另保留一份 .1 旧日志。
 LOG_PATH = app_paths.data_dir() / 'photoshop_worker.log'
-# 导出与置入可能处理大文档，执行阶段放宽到 180 秒；清除参考线仍为 60 秒。
+# 导出与置入可能处理大文档并包含文件选择框，允许 selecting 阶段且执行阶段放宽到 180 秒；其余动作仍为 60 秒。
 HEAVY_ACTIONS = ('export_png', 'place_psd')
 # 执行状态未确认后，按这些间隔（秒）复查残留的 PNG 临时文件，累计约 16 分钟。
 CLEANUP_DELAYS = (10, 20, 30, 60, 120, 240, 480)

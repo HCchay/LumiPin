@@ -5,10 +5,10 @@ from pathlib import Path
 import shutil
 import uuid
 
-from PyQt5.QtCore import QBuffer, QEvent, QIODevice, QPoint, QPointF, QRect, QRectF, Qt, pyqtSignal
+from PyQt5.QtCore import QBuffer, QEvent, QIODevice, QMimeData, QPoint, QPointF, QRect, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QImageReader, QKeySequence, QPainter, QPainterPath, QPainterPathStroker, QPen
 from PyQt5.QtWidgets import (
-    QApplication, QDialog, QFileDialog, QGraphicsItem, QGraphicsObject, QGraphicsScene, QGraphicsView,
+    QApplication, QAbstractButton, QDialog, QFileDialog, QGraphicsItem, QGraphicsObject, QGraphicsScene, QGraphicsView,
     QHBoxLayout, QInputDialog, QLabel, QMessageBox, QShortcut, QSizeGrip, QUndoCommand, QUndoStack, QVBoxLayout,
 )
 from pro_features import ProHudDialog, RecorderVectorButton
@@ -16,7 +16,7 @@ from ui_theme import S, SF, is_dark_mode, ui_scale
 from reference_document import load_document, save_document, MAX_IMAGE_BYTES
 from reference_layout import pack_for_viewport
 from background_tasks import LatestTask
-from reference_export import export_png
+from reference_export import export_png, render_clipboard_image
 from reference_jobs import ReferenceJobs
 from reference_preview import DetailCache, THUMB_BUDGET, decode_preview as decode_image
 from reference_annotations import (
@@ -841,12 +841,16 @@ class LayoutCommand(QUndoCommand):
 class ReferenceBoard(ProHudDialog):
     captureRequested = pyqtSignal()
 
-    def __init__(self, session_path, parent=None):
+    def __init__(self, session_path, parent=None, *, config=None):
         super().__init__(parent)
+        self.config = config
+        self._ai_dialogs = set()
         # 参考画布是独立工作窗口，提供任务栏入口；不改变识字等其他 HUD 子弹窗。
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint |
-                            Qt.WindowSystemMenuHint | Qt.WindowMinimizeButtonHint)
+                            Qt.WindowSystemMenuHint | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint)
         self._restore_without_animation = False
+        self._normal_window_geometry = None
+        self._maximized_before_minimize = False
         self.setWindowTitle('LumiPin · 参考画布')
         self.setMinimumSize(S(700), S(440))
         self.resize(S(1100), S(720))
@@ -905,21 +909,35 @@ class ReferenceBoard(ProHudDialog):
         self.group_button = RecorderVectorButton('打组', self, icon_name='table')
         self.group_button.setToolTip('多选图片后打组（Ctrl+G） · 右键可重命名或解散组')
         self.group_button.clicked.connect(self.create_group)
+        self.ai_button = RecorderVectorButton('AI 对比', self, icon_name='ask_ai')
+        self.ai_button.setToolTip('选中 2～6 张图片，对比布局、配色与可借鉴的设计')
+        self.ai_button.setEnabled(False)
+        self.ai_button.clicked.connect(self.compare_selected_images)
         self.minimize_button = RecorderVectorButton('−', self, radius=7.0)
         self.minimize_button.setFixedSize(S(28),S(28))
         self.minimize_button.setAutoDefault(False)
         self.minimize_button.setToolTip('最小化到任务栏')
         self.minimize_button.setAccessibleName('最小化')
         self.minimize_button.clicked.connect(self.minimize_to_taskbar)
+        self.maximize_button = RecorderVectorButton('', self, icon_name='window_maximize', radius=7.0)
+        self.maximize_button.setFixedSize(S(28), S(28))
+        self.maximize_button.setAutoDefault(False)
+        self.maximize_button.setToolTip('最大化（双击标题栏）')
+        self.maximize_button.setAccessibleName('最大化')
+        self.maximize_button.clicked.connect(self.toggle_maximized)
+        self._clipboard_revision = 0
+        QApplication.clipboard().dataChanged.connect(self._clipboard_changed)
+        self._export_operation = '导出'
         self.export_task = LatestTask(self, 'LumiReferenceExport')
         self.export_task.busyChanged.connect(lambda busy: self.export_button.setEnabled(not busy))
         self.export_task.succeeded.connect(self._export_ready)
-        self.export_task.failed.connect(lambda message: self.status.setText(f'导出失败：{message}'))
+        self.export_task.failed.connect(lambda message: self.status.setText(f'{self._export_operation}失败：{message}'))
         QApplication.instance().aboutToQuit.connect(self.export_task.close)
         root = QVBoxLayout(self)
         pad = self._shadow_pad
         root.setContentsMargins(pad+S(16), pad+S(12), pad+S(16), pad+S(12))
-        root.addLayout(self.build_hud_header('paste_pin', '#8b6cf5', '参考画布', right_widgets=[self.group_button, self.export_button, self.top_button, self.minimize_button]))
+        root.addLayout(self.build_hud_header('paste_pin', '#8b6cf5', '参考画布', right_widgets=[self.ai_button, self.group_button, self.export_button, self.top_button, self.minimize_button, self.maximize_button]))
+        self.hud_title_lbl.installEventFilter(self)
         toolbar = QHBoxLayout()
         for text, icon, callback in (
             ('添加图片', 'paste_pin', self.choose_images), ('粘贴', 'paste_pin', self.paste),
@@ -937,12 +955,12 @@ class ReferenceBoard(ProHudDialog):
         self.status = QLabel('', self)
         self.status.setObjectName('dlgSubTitle')
         footer.addWidget(self.status, 1)
-        grip = QSizeGrip(self)
-        footer.addWidget(grip)
+        self.size_grip = QSizeGrip(self)
+        footer.addWidget(self.size_grip)
         root.addLayout(footer)
         self._shortcuts = []
         for key, callback in (
-            ('Ctrl+V', self.paste), ('Ctrl+O', self.open), ('Ctrl+S', self.save),
+            ('Ctrl+C', self.copy_selected), ('Ctrl+V', self.paste), ('Ctrl+O', self.open), ('Ctrl+S', self.save),
             ('Ctrl+Shift+S', self.save_as), ('Ctrl+N', self.new), ('Ctrl+Z', self.stack.undo),
             ('Ctrl+Shift+Z', self.stack.redo), ('Ctrl+Y', self.stack.redo),
             ('Delete', self.delete_selected), ('Ctrl+A', self.select_all), ('F', self.fit_all),
@@ -979,7 +997,7 @@ class ReferenceBoard(ProHudDialog):
         self._reposition_floating_bars()
         # 系统发出的显示事件（从任务栏恢复、重新露出）可能连续到达多次，
         # 只有程序主动 show() 才播放入场动画，否则每次恢复都会把窗口下移一段。
-        if event.spontaneous() or self.isMinimized() or self._restore_without_animation:
+        if event.spontaneous() or self.isMinimized() or self.isMaximized() or self._restore_without_animation:
             # 从任务栏恢复不重放位移动画，保留原窗口位置和画布视角。
             if not self.isMinimized():
                 self._restore_without_animation = False
@@ -1002,9 +1020,54 @@ class ReferenceBoard(ProHudDialog):
         super().keyPressEvent(event)
 
     def changeEvent(self, event):
-        if event.type() == QEvent.WindowStateChange and self.isMinimized():
-            self._restore_without_animation = True
+        if event.type() == QEvent.WindowStateChange:
+            if self.isMinimized():
+                self._restore_without_animation = True
+                self._maximized_before_minimize = bool(event.oldState() & Qt.WindowMaximized)
+            if hasattr(self, 'maximize_button'):
+                maximized = self.isMaximized()
+                self.maximize_button._explicit_icon = 'window_restore' if maximized else 'window_maximize'
+                self.maximize_button.setAccessibleName('还原' if maximized else '最大化')
+                self.maximize_button.setToolTip('还原窗口（双击标题栏）' if maximized else '最大化（双击标题栏）')
+                self.maximize_button.update()
+                if hasattr(self, 'size_grip'):
+                    self.size_grip.setVisible(not maximized)
         super().changeEvent(event)
+
+    def toggle_maximized(self):
+        self._finish_entrance_motion()
+        self._restore_without_animation = True
+        self._drag_offset = None
+        if self.isMaximized():
+            self.showNormal()
+            if self._normal_window_geometry is not None:
+                self.setGeometry(self._normal_window_geometry)
+        else:
+            self._normal_window_geometry = QRect(self.geometry())
+            self.showMaximized()
+
+    def eventFilter(self, obj, event):
+        if (obj is getattr(self, 'hud_title_lbl', None) and event.type() == QEvent.MouseButtonDblClick
+                and event.button() == Qt.LeftButton):
+            self.toggle_maximized()
+            return True
+        return super().eventFilter(obj, event)
+
+    def mouseDoubleClickEvent(self, event):
+        if (event.button() == Qt.LeftButton and event.pos().y() <= self.hud_close_btn.geometry().bottom()+S(4)
+                and not isinstance(self.childAt(event.pos()), QAbstractButton)):
+            self.toggle_maximized()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def mousePressEvent(self, event):
+        if self.isMaximized() and event.button() == Qt.LeftButton:
+            # 最大化后不把整屏窗口拖离工作区；双击标题栏或点还原再移动。
+            self._drag_offset = None
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     def _finish_entrance_motion(self):
         """结束进行中的入场动画并停在目标位置，避免记录或恢复到动画中途的位置。"""
@@ -1018,6 +1081,13 @@ class ReferenceBoard(ProHudDialog):
         self._finish_entrance_motion()
         self._restore_without_animation = True
         self.showMinimized()
+
+    def restore_from_taskbar(self):
+        self._restore_without_animation = True
+        if self._maximized_before_minimize:
+            self.showMaximized()
+        else:
+            self.showNormal()
 
     def _set_board_shortcuts_enabled(self, enabled):
         for shortcut in getattr(self, '_shortcuts', ()):
@@ -1034,6 +1104,38 @@ class ReferenceBoard(ProHudDialog):
 
     def selected_annotation_items(self):
         return [item for item in self.scene.selectedItems() if isinstance(item, ReferenceAnnotationItem)]
+
+    def compare_selected_images(self):
+        from screenshot_ai import MAX_REFERENCE_IMAGES
+        from screenshot_ai_dialog import ScreenshotAIDialog
+        from window_layout import set_dialog_anchor
+        items = sorted(self.selected_image_items(), key=lambda item: (item.scenePos().y(), item.scenePos().x(), item.uid))
+        if not 2 <= len(items) <= MAX_REFERENCE_IMAGES:
+            self.status.setText('请选中 2～6 张图片后点击 AI 对比（Ctrl+单击或框选）')
+            return
+        # 只保留当前选区的不可变原图字节；后续移动、删图或换工程不会改变本次问答。
+        references = tuple((item.name or f'参考图 {index+1}', self.assets[item.asset]) for index, item in enumerate(items))
+        preview = QImage(96*len(items), 88, QImage.Format_ARGB32_Premultiplied)
+        preview.fill(Qt.transparent)
+        painter = QPainter(preview)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.setPen(QColor('#777777'))
+        for index, item in enumerate(items):
+            thumb = item.preview_image.scaled(88, 64, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            painter.drawText(QRectF(index*96, 0, 96, 20), Qt.AlignCenter, f'图 {index+1}')
+            painter.drawImage(QPointF(index*96+(96-thumb.width())/2, 22+(64-thumb.height())/2), thumb)
+        painter.end()
+        if self.config is None:
+            from config_manager import ConfigManager
+            self.config = ConfigManager()
+        dialog = ScreenshotAIDialog(preview, self.config, self, reference_images=references)
+        set_dialog_anchor(dialog, QRect(self.view.mapToGlobal(QPoint(0, 0)), self.view.size()))
+        self._ai_dialogs.add(dialog)
+        dialog.finished.connect(lambda _, d=dialog: self._ai_dialogs.discard(d))
+        dialog.destroyed.connect(lambda _, d=dialog: self._ai_dialogs.discard(d))
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def item_states(self):
         return [item.state() for item in sorted(self.image_items(), key=lambda i: i.uid)]
@@ -1636,6 +1738,10 @@ class ReferenceBoard(ProHudDialog):
             else:
                 edit_act.triggered.connect(lambda: self.edit_arrow_label(target_ann))
             menu.addSeparator()
+        copy_action = menu.add_vector_action('复制为图片  Ctrl+C', icon_name='copy')
+        copy_action.setEnabled(bool(sel_imgs or sel_anns) and not self.export_task.busy)
+        copy_action.triggered.connect(self.copy_selected)
+        menu.addSeparator()
         create = menu.add_vector_action('打组…  Ctrl+G',icon_name='table')
         create.setEnabled(len(sel_imgs)>=2)
         create.triggered.connect(self.create_group)
@@ -1648,6 +1754,10 @@ class ReferenceBoard(ProHudDialog):
         dissolve = menu.add_vector_action('解散组  Ctrl+Shift+G',icon_name='table')
         dissolve.setEnabled(any(i.group_id for i in sel_imgs))
         dissolve.triggered.connect(self.ungroup_selected)
+        menu.addSeparator()
+        compare = menu.add_vector_action('AI 对比选中图片…', icon_name='ask_ai')
+        compare.setEnabled(2 <= len(sel_imgs) <= 6)
+        compare.triggered.connect(self.compare_selected_images)
         if sel_imgs or sel_anns:
             menu.addSeparator()
             del_act = menu.add_vector_action('删除选中项  Delete', icon_name='close')
@@ -1714,11 +1824,14 @@ class ReferenceBoard(ProHudDialog):
         count = len(self.image_items())
         ann_count = len(self.annotation_items())
         selected = len(self.scene.selectedItems())
+        if hasattr(self, 'ai_button'):
+            self.ai_button.setEnabled(2 <= len(self.selected_image_items()) <= 6)
         groups = self.groups()
+        copy_hint = ' · Ctrl+C 复制为图片' if selected else ''
         ann_part = f' · {ann_count} 标注' if ann_count else ''
         mode_hint = 'Esc 退回选择' if getattr(self, 'active_tool', 'select') != 'select' else 'V/1-9 标注 · Ctrl+G 打组'
         self.status.setText(
-            f'{count} 张 · {len(groups)} 组{ann_part} · 选中 {selected} · {self.view.transform().m11():.0%}   |   滚轮缩放 · 空格/中键平移 · {mode_hint}'
+            f'{count} 张 · {len(groups)} 组{ann_part} · 选中 {selected} · {self.view.transform().m11():.0%}{copy_hint}   |   滚轮缩放 · 空格/中键平移 · {mode_hint}'
         )
         self.view.viewport().update()
         title = self.file_path.stem if self.file_path else '参考画布'
@@ -1933,12 +2046,16 @@ class ReferenceBoard(ProHudDialog):
     def toggle_top(self, checked):
         self._finish_entrance_motion()
         geometry = self.geometry()
+        maximized = self.isMaximized()
         if bool(self.windowFlags() & Qt.WindowStaysOnTopHint) != bool(checked):
             # 切换置顶会重建原生窗口并重新显示；这次显示只是恢复原位，不重放入场动画。
             self._restore_without_animation = True
             self.setWindowFlag(Qt.WindowStaysOnTopHint, checked)
-        self.show()
-        self.setGeometry(geometry)
+        if maximized:
+            self.showMaximized()
+        else:
+            self.show()
+            self.setGeometry(geometry)
 
     def document(self):
         center = self.view.mapToScene(self.view.viewport().rect().center())
@@ -1970,6 +2087,9 @@ class ReferenceBoard(ProHudDialog):
         selected_action = menu.add_vector_action('导出选中图片…', icon_name='capture')
         selected_action.setEnabled(bool(self.scene.selectedItems()))
         selected_action.triggered.connect(self.export_selected)
+        copy_action = menu.add_vector_action('复制选中内容为图片  Ctrl+C', icon_name='copy')
+        copy_action.setEnabled(bool(self.scene.selectedItems()) and not self.export_task.busy)
+        copy_action.triggered.connect(self.copy_selected)
         menu.exec_(self.export_button.mapToGlobal(QPoint(0,self.export_button.height())))
         menu.deleteLater()
 
@@ -1993,11 +2113,7 @@ class ReferenceBoard(ProHudDialog):
                 path += '.png'
             self.export_to(path, selected_only=selected_only)
 
-    def export_to(self, path, selected_only=False):
-        if self.export_task.busy:
-            return False
-        if self.text_editor.isVisible():
-            self.text_editor.commit()
+    def _render_snapshot(self, selected_only):
         # GUI 线程只取不可变快照；后台不读取图元，也不使用低分辨率预览缓存。
         ordered_scene = self.scene.items(Qt.AscendingOrder)
         img_items = [
@@ -2029,11 +2145,59 @@ class ReferenceBoard(ProHudDialog):
         groups = tuple((name,r.x(),r.y(),r.width(),r.height()) for name,r in grouped.values())
         annotations = tuple(ann.state() for ann in ann_items)
         assets = {item.asset:self.assets[item.asset] for item in img_items}
+        return layers, assets, groups, annotations
+
+    def export_to(self, path, selected_only=False):
+        if self.export_task.busy:
+            return False
+        if self.text_editor.isVisible():
+            self.text_editor.commit()
+        snapshot = self._render_snapshot(selected_only)
+        if not snapshot:
+            return False
+        layers, assets, groups, annotations = snapshot
+        self._export_operation = '导出'
         self.status.setText('正在导出 PNG…')
         self.export_task.start(lambda cancel: export_png(path,layers,assets,cancel,groups=groups,annotations=annotations))
         return True
 
+    def _clipboard_changed(self):
+        self._clipboard_revision += 1
+
+    def copy_selected(self):
+        if self.text_editor.isVisible():
+            self.text_editor.editor.copy()
+            return False
+        if self.export_task.busy:
+            self.status.setText('正在处理图片，请稍后再复制')
+            return False
+        snapshot = self._render_snapshot(True)
+        if not snapshot:
+            self.status.setText('请先选中要复制的图片或标注')
+            return False
+        layers, assets, groups, annotations = snapshot
+        revision = self._clipboard_revision
+        def work(cancel):
+            result = render_clipboard_image(layers, assets, cancel, groups=groups, annotations=annotations)
+            result['clipboard_revision'] = revision
+            return result
+        self._export_operation = '复制'
+        self.status.setText('正在合成选中图片…')
+        self.export_task.start(work)
+        return True
+
     def _export_ready(self, result):
+        if 'image' in result:
+            if result['clipboard_revision'] != self._clipboard_revision:
+                self.status.setText('剪贴板已更新，未覆盖；请重新按 Ctrl+C 复制图片')
+                return
+            mime = QMimeData()
+            mime.setImageData(result['image'])
+            mime.setData('image/png', result['png'])
+            QApplication.clipboard().setMimeData(mime)
+            suffix = ' · 已按大图上限等比缩小' if result['reduced'] else ''
+            self.status.setText(f"已复制为图片 · {result['width']} × {result['height']}{suffix} · 可直接粘贴发送")
+            return
         suffix = ' · 已按大图上限等比缩小' if result['reduced'] else ''
         self.status.setText(f"已导出 {Path(result['path']).name} · {result['width']} × {result['height']}{suffix}")
 
@@ -2244,6 +2408,9 @@ class ReferenceBoard(ProHudDialog):
         self.import_jobs.submit(prepare, ready, on_failed, prepare=True)
 
     def done(self, result):
+        for dialog in list(self._ai_dialogs):
+            self._ai_dialogs.discard(dialog)
+            dialog.close()
         if self.text_editor.isVisible():
             self.text_editor.commit()
         self.view.cancel_active_stroke()
