@@ -645,9 +645,24 @@ class ActionWheel(QWidget):
         painter.setPen(QColor(fg))
         painter.setFont(make_font(12*factor, True))
         title = self.feedback_title or (active.title if active else "快捷轮盘")
-        box = QRectF(center.x()-inner+S(10), center.y()-S(25)*factor, inner*2-S(20), S(45)*factor)
+        multiple_pages = self.pages > 1
+        box = QRectF(center.x()-inner+S(10), center.y()-S(37 if multiple_pages else 25)*factor,
+                     inner*2-S(20), S(34 if multiple_pages else 45)*factor)
         self._draw_text(painter, box, Qt.AlignCenter | Qt.TextWordWrap, title)
-        painter.setPen(QColor(muted))
-        painter.setFont(make_font(10*factor))
+        if multiple_pages:
+            # 页码不随动作标题变化；独立的蓝色胶囊提示第二页，中心点击仍然收起。
+            badge = QRectF(center.x()-S(36)*factor, center.y()+S(2)*factor,
+                           S(72)*factor, S(19)*factor)
+            pill = QPainterPath()
+            pill.addRoundedRect(badge, S(9)*factor, S(9)*factor)
+            tint = QColor(blue)
+            tint.setAlpha(45 if dark else 24)
+            painter.fillPath(pill, tint)
+            painter.setFont(make_font(9*factor, True))
+            painter.setPen(QColor(blue))
+            self._draw_text(painter, badge, Qt.AlignCenter, f"第 {self.page+1}/{self.pages} 页")
+        painter.setPen(QColor(fg if multiple_pages else muted))
+        painter.setFont(make_font((9 if multiple_pages else 10)*factor))
+        hint = self.feedback_hint or ("滚轮翻页" if multiple_pages else "点击取消")
         self._draw_text(painter, QRectF(center.x()-inner, center.y()+S(25)*factor, inner*2, S(20)*factor),
-                        Qt.AlignCenter, self.feedback_hint or "点击取消")
+                        Qt.AlignCenter, hint)
