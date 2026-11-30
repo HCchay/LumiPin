@@ -3,7 +3,7 @@ import math
 
 from PyQt5.QtCore import QBuffer, QIODevice, QPointF, QRectF, QSaveFile, QSize, Qt
 from PyQt5.QtGui import QColor, QFont, QImage, QImageReader, QPainter, QPen, QTextLayout, QTextOption
-from reference_annotations import annotation_visual_bounds, blur_premultiplied_qimage, render_annotation_state
+from reference_annotations import annotation_visual_bounds, annotation_z, blur_premultiplied_qimage, render_annotation_state
 from task_control import check_cancelled
 
 MAX_PIXELS = 40_000_000
@@ -26,7 +26,11 @@ def render_image(layers, assets, cancel=None, *, groups=(), annotations=()):
     density = 2.0 if not layers else 0.0
     metadata = {}
     occupied = []
-    for key, x, y, w, h in layers:
+    paint_order = []
+    for index, layer in enumerate(layers):
+        key, x, y, w, h = layer[:5]
+        z = layer[5] if len(layer) == 6 else index
+        paint_order.append((z, layer[:5], None))
         check_cancelled(cancel)
         if not all(math.isfinite(v) for v in (x,y,w,h)) or min(w,h) <= 0:
             raise ValueError('图片位置或尺寸无效')
@@ -76,9 +80,10 @@ def render_image(layers, assets, cancel=None, *, groups=(), annotations=()):
         frames.append(frame)
         bounds = bounds.united(frame)
         titles.append((layout,title.topLeft()))
-    ordered_annotations = sorted(annotations, key=lambda a: (a.get('z', 0), a.get('id', '')))
-    for ann in ordered_annotations:
+    for ann in annotations:
         check_cancelled(cancel)
+        z = annotation_z(ann['tool'], ann.get('backdrop'), ann.get('z', 0), ann.get('layer_z'))
+        paint_order.append((z, None, ann))
         ann_rect = annotation_visual_bounds(ann)
         if not ann_rect.isEmpty():
             bounds = bounds.united(ann_rect)
@@ -111,18 +116,6 @@ def render_image(layers, assets, cancel=None, *, groups=(), annotations=()):
             # 让描边完全落在导出边界内，避免最外侧边框被裁掉一半。
             painter.drawRoundedRect(frame.adjusted(.5,.5,-.5,-.5),8,8)
         painter.restore()
-        for key,x,y,w,h in layers:
-            check_cancelled(cancel)
-            buffer,reader = _reader(assets[key])
-            iw,ih = metadata[key]
-            target = QSize(max(1,math.ceil(w*density)),max(1,math.ceil(h*density)))
-            if target.width() < iw and target.height() < ih:
-                reader.setScaledSize(QSize(iw,ih).scaled(target,Qt.KeepAspectRatio))
-            source = reader.read()
-            if source.isNull():
-                raise ValueError('原图片数据无法读取')
-            painter.drawImage(QRectF((x-bounds.x())*density,(y-bounds.y())*density,w*density,h*density),source)
-            del source
         painter.scale(density,density)
         painter.translate(-bounds.x(),-bounds.y())
         painter.setRenderHint(QPainter.TextAntialiasing)
@@ -130,36 +123,44 @@ def render_image(layers, assets, cancel=None, *, groups=(), annotations=()):
         for layout,position in titles:
             check_cancelled(cancel)
             layout.draw(painter,position)
-        if ordered_annotations:
-            def _sample_export_backdrop(scene_box):
-                px_rc = QRectF(
-                    (scene_box.x() - bounds.x()) * density,
-                    (scene_box.y() - bounds.y()) * density,
-                    scene_box.width() * density,
-                    scene_box.height() * density,
-                )
-                aligned = px_rc.toAlignedRect()
-                clipped = aligned.intersected(image.rect())
-                if clipped.isEmpty():
-                    return None
-                cropped = image.copy(clipped)
-                if clipped != aligned and aligned.width() > 0 and aligned.height() > 0:
-                    full = QImage(aligned.size(), QImage.Format_ARGB32_Premultiplied)
-                    full.fill(Qt.transparent)
-                    sub_p = QPainter(full)
-                    sub_p.drawImage(clipped.topLeft() - aligned.topLeft(), cropped)
-                    sub_p.end()
-                    cropped = full
-                return blur_premultiplied_qimage(cropped, blur_radius=max(6.0, 8.5 * density), max_side=360)
 
-            backdrop_rects = [a for a in ordered_annotations if a.get('tool') == 'rect' and a.get('backdrop') == 'blur_dark']
-            foreground_anns = [a for a in ordered_annotations if not (a.get('tool') == 'rect' and a.get('backdrop') == 'blur_dark')]
-            for ann in backdrop_rects:
-                check_cancelled(cancel)
+        def _sample_export_backdrop(scene_box):
+            px_rc = QRectF(
+                (scene_box.x() - bounds.x()) * density,
+                (scene_box.y() - bounds.y()) * density,
+                scene_box.width() * density,
+                scene_box.height() * density,
+            )
+            aligned = px_rc.toAlignedRect()
+            clipped = aligned.intersected(image.rect())
+            if clipped.isEmpty():
+                return None
+            cropped = image.copy(clipped)
+            if clipped != aligned and aligned.width() > 0 and aligned.height() > 0:
+                full = QImage(aligned.size(), QImage.Format_ARGB32_Premultiplied)
+                full.fill(Qt.transparent)
+                sub_p = QPainter(full)
+                sub_p.drawImage(clipped.topLeft() - aligned.topLeft(), cropped)
+                sub_p.end()
+                cropped = full
+            return blur_premultiplied_qimage(cropped, blur_radius=max(6.0, 8.5 * density), max_side=360)
+
+        for _, layer, ann in sorted(paint_order, key=lambda entry: entry[0]):
+            check_cancelled(cancel)
+            if ann is not None:
                 render_annotation_state(painter, ann, backdrop_sampler=_sample_export_backdrop)
-            for ann in foreground_anns:
-                check_cancelled(cancel)
-                render_annotation_state(painter, ann, backdrop_sampler=_sample_export_backdrop)
+                continue
+            key, x, y, w, h = layer
+            buffer, reader = _reader(assets[key])
+            iw, ih = metadata[key]
+            target = QSize(max(1, math.ceil(w*density)), max(1, math.ceil(h*density)))
+            if target.width() < iw and target.height() < ih:
+                reader.setScaledSize(QSize(iw, ih).scaled(target, Qt.KeepAspectRatio))
+            source = reader.read()
+            if source.isNull():
+                raise ValueError('原图片数据无法读取')
+            painter.drawImage(QRectF(x, y, w, h), source)
+            del source
     finally:
         painter.end()
     check_cancelled(cancel)

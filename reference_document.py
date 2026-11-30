@@ -62,6 +62,8 @@ def validate_annotations(annotations, seen_ids=None):
             raise ValueError('画布序号值无效')
         if not _is_num(ann.get('z', 0), -100000, 100000):
             raise ValueError('画布标注层级无效')
+        if 'layer_z' in ann and not _is_num(ann['layer_z'], -10000, 10000):
+            raise ValueError('画布标注显示层级无效')
         for anchor_key in ('anchor_id', 'end_anchor_id'):
             if anchor_key in ann:
                 aval = ann[anchor_key]

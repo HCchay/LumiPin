@@ -77,6 +77,13 @@ BACKDROP_RECT_Z_BASE = 15000.0
 ANNOTATION_Z_BASE = 20000.0
 
 
+def annotation_z(tool, backdrop, z, layer_z=None):
+    if layer_z is not None:
+        return layer_z
+    base = BACKDROP_RECT_Z_BASE if tool == 'rect' and backdrop == 'blur_dark' else ANNOTATION_Z_BASE
+    return base + z
+
+
 # 固定高分辨率基准矢量字号（关闭栅格 Hinting），配合 QPainter 浮点缩放消除任意视图倍率下的整数阶跃与字距抖动
 _TEXT_REF_PX = 64.0
 TEXT_SIZE_PRESETS = {2: 12, 4: 16, 8: 24}
@@ -684,6 +691,7 @@ class ReferenceAnnotationItem(QGraphicsObject):
         self.font_size: float = float(state.get("font_size", 16.0))
         self.serial_num: int = int(state.get("serial_num", 1))
         self.z_order: float = float(state.get("z", 0.0))
+        self.layer_z = state.get("layer_z")
         self.anchor_id: str = state.get("anchor_id", "")
         self.end_anchor_id: str = state.get("end_anchor_id", "")
 
@@ -691,8 +699,7 @@ class ReferenceAnnotationItem(QGraphicsObject):
         self.sync_z_value()
 
     def sync_z_value(self) -> None:
-        base = BACKDROP_RECT_Z_BASE if (self.tool == "rect" and self.backdrop == "blur_dark") else ANNOTATION_Z_BASE
-        self.setZValue(base + self.z_order)
+        self.setZValue(annotation_z(self.tool, self.backdrop, self.z_order, self.layer_z))
 
     def has_dual_anchors(self) -> bool:
         if self.tool in DUAL_ANCHOR_TOOLS:
@@ -747,6 +754,8 @@ class ReferenceAnnotationItem(QGraphicsObject):
             "serial_num": int(self.serial_num),
             "z": round(float(self.z_order), 4),
         }
+        if self.layer_z is not None:
+            data["layer_z"] = self.layer_z
         if self.anchor_id:
             data["anchor_id"] = self.anchor_id
         if self.end_anchor_id:
@@ -943,7 +952,10 @@ class ReferenceAnnotationItem(QGraphicsObject):
         if self._backdrop_provider is None:
             return None
         scene_box = self.mapRectToScene(local_box)
-        sig, raw_patch = self._backdrop_provider(scene_box, self._blur_cache_key)
+        if self.layer_z is None:
+            sig, raw_patch = self._backdrop_provider(scene_box, self._blur_cache_key)
+        else:
+            sig, raw_patch = self._backdrop_provider(scene_box, self._blur_cache_key, under=self.layer_z)
         if sig == self._blur_cache_key:
             return self._blur_cache_img
         if raw_patch is None:

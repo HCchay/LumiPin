@@ -152,6 +152,95 @@ class ReferenceBoardTests(unittest.TestCase):
         self.wait_export()
         self.assertEqual(QImage(str(path)).pixelColor(50,50),QColor('blue'))
 
+    def test_plus_minus_reorder_images_and_preserve_multiselection_undo_and_exports(self):
+        clipboard = self.isolated_copy_clipboard()
+        red, blue, green = [self.board.add_image(self.image(color), name=color, point=QPointF())
+                            for color in ('red', 'blue', 'green')]
+        green.setSelected(False)
+        red.setSelected(True)
+        blue.setSelected(True)
+        original = self.board.board_snapshot()
+        self.board.activateWindow()
+        self.board.top_button.setFocus()
+        APP.processEvents()
+
+        QTest.keyClick(self.board.top_button, Qt.Key_Equal, Qt.ShiftModifier)
+        self.assertEqual([state['name'] for state in self.board.item_states()], ['green', 'red', 'blue'])
+        index = self.board.stack.index()
+        QTest.keyClick(self.board.view, Qt.Key_Plus, Qt.KeypadModifier)
+        self.assertEqual(self.board.stack.index(), index)
+        QTest.keyClick(self.board.view, Qt.Key_Minus, Qt.KeypadModifier)
+        self.assertEqual(self.board.board_snapshot(), original)
+        self.board.stack.undo()
+        self.assertEqual([state['name'] for state in self.board.item_states()], ['green', 'red', 'blue'])
+        self.board.stack.redo()
+        self.assertEqual(self.board.board_snapshot(), original)
+        self.board.stack.undo()
+        self.board.select_all()
+
+        self.assertTrue(self.board.copy_selected())
+        self.wait_copy()
+        copied = QImage.fromData(bytes(clipboard.mime.data('image/png')))
+        self.assertEqual(copied.pixelColor(50, 50), QColor('blue'))
+        path = self.base/'reordered.png'
+        self.assertTrue(self.board.export_to(path))
+        self.wait_export()
+        self.assertEqual(QImage(str(path)), copied)
+
+        project = self.base/'reordered.lumiref'
+        self.board.save_to(project)
+        self.board.load_path(project)
+        self.wait_imports()
+        self.assertEqual([item.name for item in self.board.image_items()], ['blue', 'red', 'green'])
+
+    def test_annotation_layer_menu_and_keys_change_overlap_between_images_and_marks(self):
+        from reference_annotations import ReferenceAnnotationItem
+        image = self.board.add_image(self.image('black'), point=QPointF())
+        arrow = ReferenceAnnotationItem(dict(tool='arrow', color='#0000ff', start=[20,45], end=[120,45], width=7, z=1))
+        highlight = ReferenceAnnotationItem(dict(tool='highlight', color='#ff0000', start=[10,15], end=[145,80], width=3, z=2))
+        self.board.scene.addItem(arrow)
+        self.board.scene.addItem(highlight)
+        self.board.scene.clearSelection()
+        arrow.setSelected(True)
+        self.board.activateWindow()
+        APP.processEvents()
+        self.assertGreater(highlight.zValue(), arrow.zValue())
+
+        def move_to_front(menu, _):
+            layers = next(action.menu() for action in menu.actions() if action.text() == '调整层级')
+            next(action for action in layers.actions() if action.text() == '移到最前').trigger()
+        with patch('reference_board.MacVectorMenu.exec_', new=move_to_front):
+            self.board.show_group_menu(self.board.pos())
+        self.assertGreater(arrow.zValue(), highlight.zValue())
+        self.assertEqual(image.zValue(), 0)
+        front = self.base/'arrow-front.png'
+        self.assertTrue(self.board.export_to(front))
+        self.wait_export()
+        front_sample = QImage(str(front)).pixelColor(100, 45)
+        self.assertEqual(front_sample, QColor('blue'))
+
+        QTest.keyClick(self.board.view, Qt.Key_Minus)
+        self.assertGreater(highlight.zValue(), arrow.zValue())
+        back = self.base/'arrow-back.png'
+        self.assertTrue(self.board.export_to(back))
+        self.wait_export()
+        self.assertGreater(QImage(str(back)).pixelColor(100, 45).red(), front_sample.red())
+
+        QTest.keyClick(self.board.view, Qt.Key_Minus)
+        self.assertLess(arrow.zValue(), image.zValue())
+        self.board.select_all()
+        clipboard = self.isolated_copy_clipboard()
+        self.assertTrue(self.board.copy_selected())
+        self.wait_copy()
+        copied = QImage.fromData(bytes(clipboard.mime.data('image/png')))
+        self.assertEqual(copied.pixelColor(100, 45).blue(), 0)
+        cross = self.base/'crossed-layers.lumiref'
+        self.board.save_to(cross)
+        self.board.load_path(cross)
+        self.wait_imports()
+        self.assertLess(next(ann for ann in self.board.annotation_items() if ann.tool == 'arrow').zValue(),
+                        self.board.image_items()[0].zValue())
+
     def test_export_background_does_not_block_ui_and_close_cancels(self):
         self.board.add_image(self.image())
         started=threading.Event()

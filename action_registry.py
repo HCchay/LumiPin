@@ -57,6 +57,7 @@ ACTIONS = (
     Action("photoshop.transform", "自由变换", "rect", "keys", "Ctrl+T", profile="photoshop", hint="Ctrl+T", keywords="ziyou bianhuan"),
     Action("photoshop.clear_guides", "清除参考线", "eraser", "photoshop", "clear_guides", profile="photoshop", hint="当前文档 · 可撤销", keywords="qingchu cankaoxian guides"),
     Action("photoshop.toggle_backdrop", "切换深灰/透明底", "ps_backdrop", "photoshop", "toggle_backdrop", profile="photoshop", hint="深灰 #333333 ↔ 透明棋盘格 · 不改图层", keywords="beijing shenhui touming qipange background dark gray transparent backdrop"),
+    Action("photoshop.rename_layers", "批量命名", "text", "photoshop", "rename_layers", profile="photoshop", hint="选中图层 · 编号、前后缀和替换 · 可撤销", keywords="piliang mingming chongmingming layer rename"),
     Action("photoshop.export_png", "导出 PNG", "save", "photoshop", "export_png", profile="photoshop", hint="当前画布 · 透明背景 · 自动编号", keywords="daochu png huabu export"),
     Action("photoshop.place_psd", "置入文件", "paste_pin", "photoshop", "place_psd", profile="photoshop", hint="PSD / PSB / PNG 等 · 嵌入智能对象 · 可撤销", keywords="zhiru wenjian psd psb png jpg jpeg tif tiff zhineng duixiang place smart object"),
     Action("photoshop.import_shortcuts", "导入快捷键预设", "ps_shortcuts_import", "photoshop", "import_shortcuts", profile="photoshop", hint="一键应用软件内置预设 · 自动备份原键位", keywords="kys kuaijiejian daoru yushe shortcut import preset"),

@@ -967,6 +967,12 @@ class ReferenceBoard(ProHudDialog):
             ('Ctrl+P', self.arrange), ('Ctrl+E', self.export_all),
             ('Ctrl+Shift+E', self.export_selected), ('Ctrl+G', self.create_group),
             ('Ctrl+Shift+G', self.ungroup_selected), ('F2', self.rename_group),
+            ('+', lambda: self.adjust_layer_order(1)),
+            ('Shift++', lambda: self.adjust_layer_order(1)),
+            ('Shift+=', lambda: self.adjust_layer_order(1)),
+            ('Num++', lambda: self.adjust_layer_order(1)),
+            ('-', lambda: self.adjust_layer_order(-1)),
+            ('Num+-', lambda: self.adjust_layer_order(-1)),
             ('V', lambda: self.set_active_tool('select')),
             ('1', lambda: self.set_active_tool('rect')),
             ('2', lambda: self.set_active_tool('ellipse')),
@@ -1138,10 +1144,11 @@ class ReferenceBoard(ProHudDialog):
         dialog.activateWindow()
 
     def item_states(self):
-        return [item.state() for item in sorted(self.image_items(), key=lambda i: i.uid)]
+        # 同 z 时 Qt 以插入顺序叠放，保存和撤销也按这个顺序重建。
+        return [item.state() for item in reversed(self.image_items())]
 
     def annotation_states(self):
-        return [ann.state() for ann in sorted(self.annotation_items(), key=lambda a: (a.z_order, a.uid))]
+        return [ann.state() for ann in sorted(reversed(self.annotation_items()), key=lambda a: a.z_order)]
 
     def board_snapshot(self):
         return {'items': self.item_states(), 'annotations': self.annotation_states()}
@@ -1163,18 +1170,18 @@ class ReferenceBoard(ProHudDialog):
     def _scene_to_ui_px(self, scene_val):
         return float(scene_val) * self._current_view_zoom() / max(1.0, ui_scale())
 
-    def _sample_canvas_backdrop(self, scene_box, prev_key=None):
+    def _sample_canvas_backdrop(self, scene_box, prev_key=None, *, under=None):
         """采样底层参考图片的局部区域供模糊压暗底衬使用；几何未变时直接命中缓存。"""
         bw, bh = scene_box.width(), scene_box.height()
         if bw < 0.08 or bh < 0.08:
             return ((), None)
         overlapping = [
-            it for it in self.image_items()
-            if it.sceneBoundingRect().intersects(scene_box) and it.asset in self._images
+            it for it in reversed(self.image_items())
+            if (under is None or it.zValue() < under)
+            and it.sceneBoundingRect().intersects(scene_box) and it.asset in self._images
         ]
         if not overlapping:
             return ((), None)
-        overlapping.sort(key=lambda i: (i.zValue(), i.uid))
         qbox = (round(scene_box.x(), 3), round(scene_box.y(), 3), round(bw, 3), round(bh, 3))
         img_sig = tuple(
             (it.uid, it.asset, round(it.x(), 2), round(it.y(), 2), round(it.scale(), 4), round(it.zValue(), 2))
@@ -1445,7 +1452,7 @@ class ReferenceBoard(ProHudDialog):
             'z': self.next_annotation_z(),
         }
         ann = ReferenceAnnotationItem(state, backdrop_provider=self._sample_canvas_backdrop)
-        self.scene.addItem(ann)
+        self._add_scene_layer(ann)
         return ann
 
     def begin_new_text_annotation(self, viewport_pt, scene_pt, callout_tip=None):
@@ -1524,7 +1531,7 @@ class ReferenceBoard(ProHudDialog):
                 'z': self.next_annotation_z(),
             }
             ann = ReferenceAnnotationItem(state, backdrop_provider=self._sample_canvas_backdrop)
-            self.scene.addItem(ann)
+            self._add_scene_layer(ann)
             bind_annotation_anchors(ann, self.image_items())
             ann.invalidate_backdrop_cache()
             ann.update()
@@ -1726,6 +1733,76 @@ class ReferenceBoard(ProHudDialog):
                 item.refresh_tooltip()
         self.record_board_change(before,'解散分组')
 
+    def _ordered_layers(self):
+        return [item for item in self.scene.items(Qt.AscendingOrder)
+                if isinstance(item, (ReferenceItem, ReferenceAnnotationItem))]
+
+    def _add_scene_layer(self, item):
+        ordered = self._ordered_layers()
+        self.scene.addItem(item)
+        if not any(isinstance(previous, ReferenceAnnotationItem) and previous.layer_z is not None for previous in ordered):
+            return
+        is_image = isinstance(item, ReferenceItem)
+        if not is_image and not (item.tool == 'rect' and item.backdrop == 'blur_dark'):
+            return  # 新绘制的普通标注默认位于图片与已手动排序项的上方。
+        insert = max((i + 1 for i, previous in enumerate(ordered) if isinstance(previous, ReferenceItem)), default=0)
+        if not is_image:
+            while (insert < len(ordered) and ordered[insert].tool == 'rect'
+                   and ordered[insert].backdrop == 'blur_dark'):
+                insert += 1
+        left = ordered[insert - 1].zValue() if insert else -1
+        right = ordered[insert].zValue() if insert < len(ordered) else left + 2
+        z = (left + right) / 2
+        if z > 10000 or not left < z < right:
+            ordered.insert(insert, item)
+            self._apply_layer_order(ordered)
+        elif is_image:
+            item.setZValue(z)
+        else:
+            item.layer_z = z
+            item.sync_z_value()
+
+    def _apply_layer_order(self, ordered):
+        for z, item in enumerate(ordered):
+            if isinstance(item, ReferenceItem):
+                item.setZValue(z)
+            else:
+                item.layer_z = z
+                item.sync_z_value()
+                item.invalidate_backdrop_cache()
+
+    def adjust_layer_order(self, direction, *, to_edge=False):
+        """调整图片和标注的共同叠放顺序，保持多选项的相对层级。"""
+        if self.text_editor.isVisible():
+            return False
+        stack = self._ordered_layers()
+        selected = {item for item in stack if item.isSelected()}
+        if not selected:
+            self.status.setText('请先选中图片或标注')
+            return False
+        if to_edge:
+            chosen = [item for item in stack if item in selected]
+            others = [item for item in stack if item not in selected]
+            ordered = others + chosen if direction > 0 else chosen + others
+        else:
+            ordered = stack.copy()
+            indices = range(len(stack) - 2, -1, -1) if direction > 0 else range(1, len(stack))
+            for index in indices:
+                neighbor = index + direction
+                if ordered[index] in selected and ordered[neighbor] not in selected:
+                    ordered[index], ordered[neighbor] = ordered[neighbor], ordered[index]
+        if ordered == stack:
+            self.status.setText('选中内容已在最前' if direction > 0 else '选中内容已在最后')
+            return False
+        before = self.board_snapshot()
+        self._apply_layer_order(ordered)
+        if to_edge:
+            label = '移到最前' if direction > 0 else '移到最后'
+        else:
+            label = '上移一层' if direction > 0 else '下移一层'
+        self.record_board_change(before, label)
+        return True
+
     def show_group_menu(self, position):
         menu = MacVectorMenu(parent=self)
         sel_imgs = self.selected_image_items()
@@ -1741,6 +1818,15 @@ class ReferenceBoard(ProHudDialog):
         copy_action = menu.add_vector_action('复制为图片  Ctrl+C', icon_name='copy')
         copy_action.setEnabled(bool(sel_imgs or sel_anns) and not self.export_task.busy)
         copy_action.triggered.connect(self.copy_selected)
+        if sel_imgs or sel_anns:
+            layers = MacVectorMenu('调整层级', menu)
+            menu.addMenu(layers)
+            for label, direction, edge in (
+                ('上移一层\t+', 1, False), ('下移一层\t−', -1, False),
+                ('移到最前', 1, True), ('移到最后', -1, True),
+            ):
+                action = layers.add_vector_action(label)
+                action.triggered.connect(lambda checked=False, d=direction, e=edge: self.adjust_layer_order(d, to_edge=e))
         menu.addSeparator()
         create = menu.add_vector_action('打组…  Ctrl+G',icon_name='table')
         create.setEnabled(len(sel_imgs)>=2)
@@ -1868,13 +1954,19 @@ class ReferenceBoard(ProHudDialog):
         self._images[key] = preview
         before = self.board_snapshot()
         point = point if point is not None else self.view.mapToScene(self.view.viewport().rect().center())
+        z = max((state['z'] for state in before['items']), default=-1) + 1
+        if z > 10000:
+            # 旧工程可能已经用到文件允许的最大层级；按当前叠放顺序腾出位置。
+            for layer, existing in enumerate(reversed(self.image_items())):
+                existing.setZValue(layer)
+            z = len(before['items'])
         item = ReferenceItem(
-            dict(id=uuid.uuid4().hex, asset=key, name=name, x=point.x(), y=point.y(), scale=1, z=len(before['items'])),
+            dict(id=uuid.uuid4().hex, asset=key, name=name, x=point.x(), y=point.y(), scale=1, z=z),
             preview,
             self.preview_for,
         )
         self.scene.clearSelection()
-        self.scene.addItem(item)
+        self._add_scene_layer(item)
         self._assign_group([item],group_id)
         item.setSelected(True)
         if not before['items'] and not before['annotations']:
@@ -2138,7 +2230,7 @@ class ReferenceBoard(ProHudDialog):
         grouped = {}
         for item in img_items:
             rect = item.mapRectToScene(item.body)
-            layers.append((item.asset,rect.x(),rect.y(),rect.width(),rect.height()))
+            layers.append((item.asset,rect.x(),rect.y(),rect.width(),rect.height(),item.zValue()))
             if item.group_id:
                 name,bounds = grouped.get(item.group_id,(item.group_name,QRectF()))
                 grouped[item.group_id] = (name,bounds.united(rect))

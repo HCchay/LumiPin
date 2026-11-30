@@ -21,6 +21,7 @@ from worker_process import WorkerProcess
 LOG_PATH = app_paths.data_dir() / 'photoshop_worker.log'
 # 导出与置入可能处理大文档并包含文件选择框，允许 selecting 阶段且执行阶段放宽到 180 秒；其余动作仍为 60 秒。
 HEAVY_ACTIONS = ('export_png', 'place_psd')
+DIALOG_ACTIONS = HEAVY_ACTIONS + ('rename_layers',)
 # 执行状态未确认后，按这些间隔（秒）复查残留的 PNG 临时文件，累计约 16 分钟。
 CLEANUP_DELAYS = (10, 20, 30, 60, 120, 240, 480)
 # 临时文件的大小和修改时间至少保持这么久不变，才视为 Photoshop 已写完。
@@ -167,7 +168,7 @@ class PhotoshopWorker:
                 if message.get('type') == 'phase':
                     new_phase = message.get('phase')
                     allowed = ('selecting', 'executing') if phase == 'connecting' else ('executing',) if phase == 'selecting' else ()
-                    if new_phase not in allowed or (new_phase == 'selecting' and action not in HEAVY_ACTIONS):
+                    if new_phase not in allowed or (new_phase == 'selecting' and action not in DIALOG_ACTIONS):
                         raise RuntimeError('Photoshop 工作进程阶段异常。' + UNCERTAIN)
                     phase = new_phase
                     deadline = time.monotonic() + limits[phase]

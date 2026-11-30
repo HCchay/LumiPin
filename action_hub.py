@@ -608,6 +608,7 @@ class ActionHub(QObject):
                     'export_png': '正在导出 PNG…',
                     'place_psd': '请选择要置入的文件…',
                     'toggle_backdrop': '正在切换画布背景显示…',
+                    'rename_layers': '正在读取选中图层并打开命名预览…',
                     'import_shortcuts': '正在导入快捷键预设…',
                     'export_shortcuts': '正在获取当前快捷键预设…',
                 }

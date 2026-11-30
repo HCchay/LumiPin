@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from xml.sax.saxutils import quoteattr
 
 import app_paths
+from photoshop_rename_layers import RENAME_LAYER_PLAN_SCRIPT, rename_layers
 from task_control import check_cancelled
 
 
@@ -594,7 +595,7 @@ class _ProgressApp:
         self._last_phase = None
 
     def DoJavaScript(self, script):
-        phase = 'selecting' if script in (PNG_DESTINATION_SCRIPT, PSD_SOURCE_SCRIPT) else 'executing'
+        phase = 'selecting' if script in (PNG_DESTINATION_SCRIPT, PSD_SOURCE_SCRIPT, RENAME_LAYER_PLAN_SCRIPT) else 'executing'
         if phase != self._last_phase:
             self._last_phase = phase
             self.progress(phase)
@@ -619,6 +620,7 @@ def run_photoshop_action(action, window, native, cancel, progress=None, temporar
         "export_png",
         "place_psd",
         "toggle_backdrop",
+        "rename_layers",
         "import_shortcuts",
         "export_shortcuts",
     ):
@@ -650,6 +652,8 @@ def run_photoshop_action(action, window, native, cancel, progress=None, temporar
             return _place_psd(app, window, native, cancel)
         if action == 'toggle_backdrop':
             return _toggle_backdrop_message(str(app.DoJavaScript(TOGGLE_BACKDROP_SCRIPT)))
+        if action == 'rename_layers':
+            return rename_layers(app, window, native, cancel)
         if action == 'import_shortcuts':
             return _import_shortcuts(app, window, native, cancel)
         if action == 'export_shortcuts':
