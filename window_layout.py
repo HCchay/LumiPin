@@ -1,8 +1,35 @@
 # -*- coding: utf-8 -*-
 """将浮动面板限制在当前显示器工作区，内容溢出交给滚动区域处理。"""
-from PyQt5.QtCore import QPoint, QRect, QSize, QPropertyAnimation, QEasingCurve
+from PyQt5.QtCore import QPoint, QRect, QSize, Qt, QPropertyAnimation, QEasingCurve
 from PyQt5.QtGui import QCursor, QGuiApplication, QTextDocument, QTextOption
-from PyQt5.QtWidgets import QPlainTextEdit, QLayout
+from PyQt5.QtWidgets import QFrame, QLayout, QPlainTextEdit, QScrollArea, QVBoxLayout, QWidget
+
+
+SOURCE_GAP = 12
+
+
+class FormScrollArea(QScrollArea):
+    """让表单在可用高度内滚动，同时把主体的建议尺寸交给外层布局。"""
+    def __init__(self, parent):
+        from ui_theme import S
+        super().__init__(parent)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setStyleSheet('QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }')
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(S(8))
+        self.setWidget(body)
+
+    def sizeHint(self):
+        return self.widget().sizeHint()
+
+    def reveal(self, widget):
+        from ui_theme import S
+        center = widget.mapTo(self.widget(), widget.rect().center())
+        self.ensureVisible(center.x(), center.y(), 0, (widget.height() + 1) // 2 + S(4))
 
 
 class ContentResultEdit(QPlainTextEdit):
@@ -20,15 +47,27 @@ def set_dialog_anchor(dialog, global_rect):
         dialog._lumipin_anchor_pending = True
 
 
-def beside_source(source, size, safe):
-    """依次尝试右、左、下、上；放不下时选择遮挡最少且靠近来源的位置。"""
-    gap = 12
+def _source_side_rooms(source, safe):
+    """来源右、左、下、上四个可用区域，保留弹窗与截图之间的间隔。"""
+    return (
+        safe.adjusted(max(0, source.right() + SOURCE_GAP + 1 - safe.left()), 0, 0, 0),
+        safe.adjusted(0, 0, min(0, source.left() - SOURCE_GAP - 1 - safe.right()), 0),
+        safe.adjusted(0, max(0, source.bottom() + SOURCE_GAP + 1 - safe.top()), 0, 0),
+        safe.adjusted(0, 0, 0, min(0, source.top() - SOURCE_GAP - 1 - safe.bottom())),
+    )
+
+
+def beside_source(source, size, safe, preferred_side=None):
+    """优先原有一侧，再尝试右、左、下、上；放不下时选择遮挡最少的位置。"""
+    gap = SOURCE_GAP
     centered = QRect(QPoint(), size)
     centered.moveCenter(source.center())
     positions = [QPoint(source.right()+1+gap, centered.y()),
                  QPoint(source.left()-size.width()-gap, centered.y()),
                  QPoint(centered.x(), source.bottom()+1+gap),
                  QPoint(centered.x(), source.top()-size.height()-gap)]
+    if preferred_side is not None:
+        positions.insert(0, positions.pop(preferred_side))
     # 四角覆盖空间不足时的最小遮挡候选，避免仅居中对齐造成额外遮挡。
     positions += [safe.topLeft(), QPoint(safe.right()-size.width()+1, safe.top()),
                   QPoint(safe.left(), safe.bottom()-size.height()+1),
@@ -66,7 +105,9 @@ def dialog_work_area(dialog):
 def fit_text_result(dialog, editor, minimum_width=460, preview_width=0):
     """按真实字体换行估算正文高度；尺寸有上限，长内容由编辑器滚动。"""
     from ui_theme import S
-    if getattr(dialog, "_lumipin_source_rect", None) is not None and not getattr(dialog, "_lumipin_user_positioned", False):
+    anchor = getattr(dialog, "_lumipin_source_rect", None)
+    anchored = anchor is not None and not getattr(dialog, "_lumipin_user_positioned", False)
+    if anchored:
         dialog._lumipin_anchor_pending = True
     available = dialog_work_area(dialog)
     safe = available.adjusted(8, 8, -8, -8)
@@ -74,18 +115,27 @@ def fit_text_result(dialog, editor, minimum_width=460, preview_width=0):
     # 尺寸由有界内容测量决定，避免 Qt 最小尺寸在动画开始前先把窗口撑大。
     layout.setSizeConstraint(QLayout.SetNoConstraint)
     layout.invalidate()
-    minimum = max(S(minimum_width), layout.minimumSize().width())
+    minimum_size = layout.minimumSize()
+    minimum = max(S(minimum_width), minimum_size.width())
+    rooms = _source_side_rooms(anchor, safe) if anchored else ()
+    preferred_side = None
+    if rooms and getattr(dialog, "_lumipin_content_ready", False):
+        current = dialog.geometry()
+        preferred_side = next((index for index, room in enumerate(rooms)
+                               if room.width() >= minimum and room.height() >= minimum_size.height()
+                               and room.contains(current)), None)
     text = editor.toPlainText()
     # 只测量有界前缀，超长文本直接使用滚动高度，避免每次编辑扫描整篇文档。
     sample = text[:12000]
     metrics = editor.fontMetrics()
     longest = max((metrics.horizontalAdvance(line[:500]) for line in sample.splitlines()), default=0)
     width = max(minimum, min(S(640)+preview_width, longest+S(80)+preview_width))
-    anchor = getattr(dialog, "_lumipin_source_rect", None)
-    if anchor is not None and not getattr(dialog, "_lumipin_user_positioned", False):
-        side_room = max(safe.right()-anchor.right()-12, anchor.left()-safe.left()-12)
-        if side_room >= minimum:
-            width = min(width, side_room)
+    if preferred_side is not None:
+        width = min(width, rooms[preferred_side].width())
+    elif rooms:
+        lateral_width = max(room.width() for room in rooms[:2])
+        if lateral_width >= minimum:
+            width = min(width, lateral_width)
     width = min(width, safe.width())
     document = QTextDocument()
     document.setDefaultFont(editor.font())
@@ -125,14 +175,63 @@ def fit_text_result(dialog, editor, minimum_width=460, preview_width=0):
     height = layout.totalSizeHint().height()
     if layout.hasHeightForWidth():
         height = max(height, layout.totalHeightForWidth(width))
-    desired = QSize(width, min(height, safe.height()))
-    if desired != dialog.size() or getattr(dialog, "_lumipin_anchor_pending", False):
+    height_limit = safe.height()
+    if preferred_side is not None:
+        height_limit = rooms[preferred_side].height()
+    elif rooms and not any(room.width() >= width for room in rooms[:2]):
+        # 横向空间不足时，上方或下方仍可能放下顶栏和按钮。限制正文高度，长结果用滚动条。
+        vertical_height = max(room.height() for room in rooms[2:])
+        minimum_height = max(layout.minimumSize().height(), layout.minimumHeightForWidth(width))
+        if vertical_height >= minimum_height:
+            height_limit = vertical_height
+    desired = QSize(width, min(height, height_limit))
+    if (desired != dialog.size() or getattr(dialog, "_lumipin_anchor_pending", False)
+            or not safe.contains(dialog.geometry())):
         fit_dialog_to_screen(dialog, desired, available,
-                             animate=dialog.isVisible() and getattr(dialog, "_lumipin_content_ready", False))
+                             animate=dialog.isVisible() and getattr(dialog, "_lumipin_content_ready", False),
+                             preferred_side=preferred_side)
     dialog._lumipin_content_ready = True
 
 
-def fit_dialog_to_screen(dialog, preferred, available=None, animate=False):
+def clamp_window_rect(rect, area):
+    """保留可用的原尺寸和位置，并将溢出部分限制在给定工作区。"""
+    width = max(1, min(rect.width(), area.width()))
+    height = max(1, min(rect.height(), area.height()))
+    x = max(area.left(), min(rect.x(), area.right() - width + 1))
+    y = max(area.top(), min(rect.y(), area.bottom() - height + 1))
+    return QRect(x, y, width, height)
+
+
+def toolbar_positions(source, area, main_size, palette_size=None, *, align_right=True, requested=None):
+    """把主栏和调色栏作为一个整体定位，优先放在选区外。"""
+    from ui_theme import S
+
+    gap = S(4)
+    width = max(main_size.width(), palette_size.width()) if palette_size else main_size.width()
+    height = main_size.height() + (gap + palette_size.height() if palette_size else 0)
+    size = QSize(width, height)
+    x = source.right() + 1 - width if align_right else source.left()
+    if requested is not None:
+        inset = width - main_size.width() if align_right else 0
+        candidates = [requested - QPoint(inset, 0)]
+    else:
+        candidates = [QPoint(x, source.bottom() + gap + 1), QPoint(x, source.top() - height - gap),
+                      QPoint(source.right() + gap + 1, source.bottom() + 1 - height),
+                      QPoint(source.left() - width - gap, source.bottom() + 1 - height)]
+    positions = [clamp_window_rect(QRect(point, size), area) for point in candidates]
+
+    def overlap(rect):
+        part = rect.intersected(source)
+        return part.width() * part.height() if not part.isEmpty() else 0
+
+    block = min(positions, key=overlap)
+    main = QPoint(block.x() + (width - main_size.width() if align_right else 0), block.y())
+    palette = (QPoint(block.x() + (width - palette_size.width() if align_right else 0),
+                      block.y() + main_size.height() + gap) if palette_size else None)
+    return main, palette
+
+
+def fit_dialog_to_screen(dialog, preferred, available=None, animate=False, *, preferred_side=None):
     # 重新适配时停止尚未结束的入场位移动画，避免其回调把窗口移回旧位置。
     animation = getattr(dialog, "_lumipin_enter_anim", None)
     if animation is not None and (not animate or animation.animationCount() > 1):
@@ -141,16 +240,12 @@ def fit_dialog_to_screen(dialog, preferred, available=None, animate=False):
     if available is None:
         available = dialog_work_area(dialog)
     safe = available.adjusted(8, 8, -8, -8)
-    width = max(1, min(preferred.width(), safe.width()))
-    height = max(1, min(preferred.height(), safe.height()))
     dialog.setMinimumSize(0, 0)
     dialog.setMaximumSize(QSize(safe.width(), safe.height()))
-    target = QRect(dialog.pos(), QSize(width, height))
+    target = clamp_window_rect(QRect(dialog.pos(), preferred), safe)
     if getattr(dialog, "_lumipin_anchor_pending", False):
-        target.moveTopLeft(beside_source(dialog._lumipin_source_rect, target.size(), safe))
+        target.moveTopLeft(beside_source(dialog._lumipin_source_rect, target.size(), safe, preferred_side))
         dialog._lumipin_anchor_pending = False
-    target.moveTopLeft(QPoint(max(safe.left(), min(target.x(), safe.right()-width+1)),
-                             max(safe.top(), min(target.y(), safe.bottom()-height+1))))
     resize_animation = getattr(dialog, "_lumipin_resize_anim", None)
     if resize_animation is not None:
         if animate and resize_animation.state() == resize_animation.Running and resize_animation.endValue() == target:

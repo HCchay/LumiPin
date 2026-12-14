@@ -4,7 +4,7 @@
 入口增减（例如资源管理器读到选区类型后补上或撤下入口）在原位置淡入淡出，不直接跳变。"""
 import math
 from PyQt5.QtCore import Qt, QPointF, QRectF, QSize, pyqtSignal, QVariantAnimation, QEasingCurve
-from PyQt5.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPixmap, QLinearGradient
+from PyQt5.QtGui import QBrush, QColor, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QLinearGradient
 from PyQt5.QtWidgets import QWidget
 from actions_bar import paint_vector_icon
 from ui_theme import S, make_font, is_dark_mode
@@ -79,6 +79,8 @@ class ActionWheel(QWidget):
         self._hover_levels = {}
         self._hover_start = {}
         self._pressed_index = -1
+        self._page_pressed = False
+        self._page_hovered = False
         self.press = 0.0
         self._background = QPixmap()
         self._background_scaled = QPixmap()
@@ -317,6 +319,8 @@ class ActionWheel(QWidget):
         self.open_animation.stop()
         self._reset_material_motion()
         self._stop_change()
+        self._page_pressed = False
+        self._set_page_hover(False)
         super().hideEvent(event)
 
     def _logical_point(self, point):
@@ -465,6 +469,43 @@ class ActionWheel(QWidget):
         center, _, inner = self.geometry_values()
         return math.hypot(point.x()-center.x(), point.y()-center.y()) < inner-S(5)
 
+    @staticmethod
+    def _scaled_font(size, factor, bold=False):
+        font = make_font(size, bold)
+        font.setPixelSize(max(9, round(font.pixelSize() * factor)))
+        return font
+
+    def _page_badge(self, center, radius, factor):
+        compact = radius < 34
+        font = self._scaled_font(9, factor, True)
+        height = max(S(19) * factor, QFontMetrics(font).height() + 2)
+        top = center.y() + (max(1.0, radius * .08) if compact else S(2) * factor)
+        width = min(radius * 1.6, S(72) * factor)
+        rect = QRectF(center.x() - width / 2, top, width, height)
+        text = f'{self.page + 1}/{self.pages} ›' if compact else f'第 {self.page + 1}/{self.pages} 页'
+        return rect, font, text
+
+    def page_badge_at(self, point):
+        if not self.isEnabled() or self.busy or self.pages < 2 or not self.in_center(point):
+            return False
+        center, outer, inner = self.geometry_values()
+        rect, _, _ = self._page_badge(center, inner - S(5), self._content_scale(outer))
+        return rect.contains(self._logical_point(point))
+
+    @staticmethod
+    def _content_scale(outer):
+        return min(1, outer / max(1, S(242)))
+
+    def _set_page_hover(self, hovered):
+        if hovered == self._page_hovered:
+            return
+        self._page_hovered = hovered
+        if hovered:
+            self.setCursor(Qt.PointingHandCursor)
+        else:
+            self.unsetCursor()
+        self.update()
+
     def turn_page(self, step):
         if not self.isEnabled() or self.busy or self.pages < 2:
             return
@@ -482,6 +523,7 @@ class ActionWheel(QWidget):
         self._animate_hover()
 
     def mouseMoveEvent(self, event):
+        self._set_page_hover(self.page_badge_at(event.pos()))
         index = self.index_at(event.pos())
         if self._pressed_index >= 0 and index != self._pressed_index:
             self._animate_press(0)
@@ -491,6 +533,7 @@ class ActionWheel(QWidget):
             self._animate_hover()
 
     def leaveEvent(self, event):
+        self._set_page_hover(False)
         self.hovered = -1
         self.selected.emit(-1)
         self._animate_hover()
@@ -498,6 +541,7 @@ class ActionWheel(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self._page_pressed = self.page_badge_at(event.pos())
             self._pressed_index = self.index_at(event.pos())
             if self._pressed_index >= 0:
                 self._animate_press(1)
@@ -506,9 +550,16 @@ class ActionWheel(QWidget):
             super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
+        pressed_page = False
         if event.button() == Qt.LeftButton:
             self._animate_press(0)
+            pressed_page, self._page_pressed = self._page_pressed, False
         if event.button() == Qt.LeftButton and self.isEnabled():
+            on_page = self.page_badge_at(event.pos())
+            if pressed_page or on_page:
+                if pressed_page and on_page:
+                    self.turn_page(1)
+                return
             index = self.index_at(event.pos())
             if index >= 0:
                 self.activated.emit(index)
@@ -572,14 +623,17 @@ class ActionWheel(QWidget):
         icon_size = S(24)*factor*(1 if self.background_mode == 'glass' else (1+.10*highlight if active else 1))
         paint_vector_icon(painter, action.icon, blue,
                           QRectF(point.x()-icon_size/2, point.y()-S(23)*factor, icon_size, icon_size))
-        painter.setFont(make_font(11*factor, True))
+        painter.setFont(self._scaled_font(11, factor, True))
         painter.setPen(QColor(fg))
-        width = S(88 if slot < 8 else 112)*factor
-        self._draw_text(painter, QRectF(point.x()-width/2, point.y()+S(7)*factor, width, S(22)*factor),
+        bounds = (self.sector(slot) if self.background_mode == 'glass' else path).boundingRect()
+        half_width = min(point.x() - bounds.left(), bounds.right() - point.x()) - max(1, S(2) * factor)
+        width = max(1, min(S(88 if slot < 8 else 112) * factor, 2 * half_width))
+        label_height = max(S(22)*factor, painter.fontMetrics().height())
+        self._draw_text(painter, QRectF(point.x()-width/2, point.y()+S(7)*factor, width, label_height),
                         Qt.AlignHCenter | Qt.AlignTop, action.title, elide=True)
         if action.id in self.favorites:
             painter.setPen(QColor(blue))
-            painter.setFont(make_font(9*factor))
+            painter.setFont(self._scaled_font(9, factor))
             painter.drawText(QRectF(point.x()+S(17)*factor, point.y()-S(25)*factor,
                                    S(18)*factor, S(18)*factor), Qt.AlignCenter, "★")
         painter.restore()
@@ -596,7 +650,7 @@ class ActionWheel(QWidget):
         painter.scale(self.display_scale(), self.display_scale())
         painter.translate(-center)
         # 字号与实际可用直径同步，保证高缩放下的小屏窗口仍能容纳轮盘。
-        factor = min(1, outer / max(1, S(242)))
+        factor = self._content_scale(outer)
         opacity = self.display_opacity() * (1 if self.isEnabled() else .45)
         painter.setOpacity(opacity)
         glass = self._active_glass()
@@ -641,28 +695,45 @@ class ActionWheel(QWidget):
             painter.setBrush(center_fill)
             painter.setPen(QPen(QColor(border), 1))
             painter.drawEllipse(center, inner-S(5), inner-S(5))
+        self._paint_center_text(painter, center, inner - S(5), factor, dark, fg, muted, blue)
+
+    def _paint_center_text(self, painter, center, radius, factor, dark, fg, muted, blue):
+        disc = QPainterPath()
+        disc.addEllipse(center, radius, radius)
+        painter.setClipPath(disc, Qt.IntersectClip)
         active = self.items[self.hovered] if 0 <= self.hovered < len(self.items) else None
         painter.setPen(QColor(fg))
-        painter.setFont(make_font(12*factor, True))
+        painter.setFont(self._scaled_font(12, factor, True))
         title = self.feedback_title or (active.title if active else "快捷轮盘")
         multiple_pages = self.pages > 1
-        box = QRectF(center.x()-inner+S(10), center.y()-S(37 if multiple_pages else 25)*factor,
-                     inner*2-S(20), S(34 if multiple_pages else 45)*factor)
-        self._draw_text(painter, box, Qt.AlignCenter | Qt.TextWordWrap, title)
-        if multiple_pages:
-            # 页码不随动作标题变化；独立的蓝色胶囊提示第二页，中心点击仍然收起。
-            badge = QRectF(center.x()-S(36)*factor, center.y()+S(2)*factor,
-                           S(72)*factor, S(19)*factor)
+        compact = radius < 34
+        badge_info = self._page_badge(center, radius, factor) if multiple_pages else None
+        if compact:
+            title = self.feedback_title or (active.title if active else "收起")
+            height = painter.fontMetrics().height()
+            y = center.y() - (radius * .87 if multiple_pages else height / 2)
+            box = QRectF(center.x() - radius * .75, y, radius * 1.5, height)
+            if badge_info is None or box.bottom() <= badge_info[0].top():
+                self._draw_text(painter, box, Qt.AlignCenter, title, elide=True)
+        else:
+            y = center.y() - S(37 if multiple_pages else 25) * factor
+            box = QRectF(center.x() - radius * .86, y, radius * 1.72, S(34 if multiple_pages else 45) * factor)
+            self._draw_text(painter, box, Qt.AlignCenter | Qt.TextWordWrap, title)
+        if badge_info:
+            badge, font, label = badge_info
             pill = QPainterPath()
-            pill.addRoundedRect(badge, S(9)*factor, S(9)*factor)
+            pill.addRoundedRect(badge, badge.height() / 2, badge.height() / 2)
             tint = QColor(blue)
-            tint.setAlpha(45 if dark else 24)
+            tint.setAlpha((85 if dark else 54) if self._page_hovered and not self.busy else (45 if dark else 24))
             painter.fillPath(pill, tint)
-            painter.setFont(make_font(9*factor, True))
+            painter.setFont(font)
             painter.setPen(QColor(blue))
-            self._draw_text(painter, badge, Qt.AlignCenter, f"第 {self.page+1}/{self.pages} 页")
+            self._draw_text(painter, badge, Qt.AlignCenter, label, elide=True)
+        if compact:
+            return
         painter.setPen(QColor(fg if multiple_pages else muted))
-        painter.setFont(make_font((9 if multiple_pages else 10)*factor))
+        painter.setFont(self._scaled_font(9 if multiple_pages else 10, factor))
         hint = self.feedback_hint or ("滚轮翻页" if multiple_pages else "点击取消")
-        self._draw_text(painter, QRectF(center.x()-inner, center.y()+S(25)*factor, inner*2, S(20)*factor),
-                        Qt.AlignCenter, hint)
+        help_height = max(S(20)*factor, painter.fontMetrics().height())
+        self._draw_text(painter, QRectF(center.x()-radius, center.y()+S(25)*factor, radius*2, help_height),
+                        Qt.AlignCenter, hint, elide=True)

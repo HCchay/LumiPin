@@ -1,4 +1,5 @@
 """参考画布文件：嵌入 PNG、校验清单、原子保存，不依赖原图片路径。"""
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -9,12 +10,58 @@ import tempfile
 import zipfile
 
 MAX_IMAGE_BYTES = 64 * 1024 * 1024
+MAX_BOARD_IMAGES = 1000
 MAX_DOCUMENT_BYTES = 512 * 1024 * 1024
+MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+MAX_ANNOTATION_TEXT_LENGTH = 4000
 _ALLOWED_ANNOTATION_TOOLS = {
     'rect', 'ellipse', 'highlight', 'arrow', 'line', 'pencil', 'marker', 'text', 'serial',
 }
 _ALLOWED_BACKDROPS = {'none', 'blur_dark', 'solid', 'callout'}
 _HEX_COLOR_RE = re.compile(r'^#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?$')
+
+
+class OutputConflict(FileExistsError):
+    """输出文件在确认后被其他操作更新。"""
+
+
+@dataclass(frozen=True)
+class OutputTarget:
+    """用户选定的目标及当时的文件版本。路径相同不代表仍是已确认的那份文件。"""
+    path: Path
+    version: tuple[int, int, int, int] | None
+
+    @classmethod
+    def capture(cls, path):
+        path = Path(path)
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return cls(path, None)
+        return cls(path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+
+    def check(self):
+        if self != self.capture(self.path):
+            raise OutputConflict('目标文件已变化，未覆盖。请重新选择文件名')
+
+    def publish(self, temporary):
+        # 记录这一份临时文件的版本，避免把替换后其他程序的写入误当成自己的。
+        written = self.capture(temporary)
+        if written.version is None:
+            raise FileNotFoundError('临时文件已丢失')
+        if self.version is None:
+            # 不存在时不能先检查再 replace。即使同名文件刚好在提交瞬间出现，也要保留。
+            try:
+                if os.name == 'nt':
+                    os.rename(temporary, self.path)
+                else:
+                    os.link(temporary, self.path)
+            except FileExistsError as exc:
+                raise OutputConflict('同名文件已出现，未覆盖。请重新选择文件名') from exc
+        else:
+            self.check()
+            os.replace(temporary, self.path)
+        return OutputTarget(self.path, written.version)
 
 
 def _is_num(value, lower, upper):
@@ -53,7 +100,7 @@ def validate_annotations(annotations, seen_ids=None):
         if not isinstance(points, list) or len(points) > 20000 or not all(_is_point(p) for p in points):
             raise ValueError('画布画笔轨迹无效')
         text = ann.get('text', '')
-        if not isinstance(text, str) or len(text) > 4000:
+        if not isinstance(text, str) or len(text) > MAX_ANNOTATION_TEXT_LENGTH:
             raise ValueError('画布标注文本无效')
         if not _is_num(ann.get('font_size', 16), 0.2, 5000):
             raise ValueError('画布标注字号无效')
@@ -75,8 +122,8 @@ def validate(document, assets):
     if not isinstance(document, dict) or document.get('version') not in (1, 2, 3):
         raise ValueError('不支持的参考画布版本')
     items = document.get('items')
-    if not isinstance(items, list) or len(items) > 1000:
-        raise ValueError('画布项目数量无效（最多 1000 张）')
+    if not isinstance(items, list) or len(items) > MAX_BOARD_IMAGES:
+        raise ValueError(f'画布项目数量无效（最多 {MAX_BOARD_IMAGES} 张）')
     ids = set()
     groups = {}
     for item in items:
@@ -125,21 +172,30 @@ def validate(document, assets):
     return used
 
 
-def save_document(path, document, assets):
-    used = validate(document, assets)
+def save_document(path, document, assets, *, target=None):
     path = Path(path)
+    if target is not None:
+        if target.path != path:
+            raise ValueError('保存路径与确认的文件不一致')
+        target.check()
+    used = validate(document, assets)
+    manifest = json.dumps(document, ensure_ascii=False).encode('utf-8')
+    if len(manifest) > MAX_MANIFEST_BYTES:
+        raise ValueError('画布清单过大，请减少标注或分成多个画布')
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix='.' + path.name + '-', suffix='.tmp', dir=path.parent)
     try:
         with os.fdopen(fd, 'w+b') as stream:
             # PNG 已压缩，直接存储避免每次保存重复压缩图片。
             with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_STORED) as archive:
-                archive.writestr('manifest.json', json.dumps(document, ensure_ascii=False))
+                archive.writestr('manifest.json', manifest)
                 for key in sorted(used):
                     archive.writestr(f'images/{key}.png', assets[key])
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        if target is not None:
+            return target.publish(temporary)
+        os.replace(temporary, path)  # 程序管理的恢复副本不关联用户选择的文件。
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -148,13 +204,13 @@ def save_document(path, document, assets):
 def load_document(path):
     with zipfile.ZipFile(path) as archive:
         info = archive.getinfo('manifest.json')
-        if info.file_size > 8 * 1024 * 1024:
+        if info.file_size > MAX_MANIFEST_BYTES:
             raise ValueError('画布清单过大')
         document = json.loads(archive.read(info).decode('utf-8'))
         if not isinstance(document, dict):
             raise ValueError('画布清单无效')
         items = document.get('items', [])
-        if not isinstance(items, list) or len(items) > 1000:
+        if not isinstance(items, list) or len(items) > MAX_BOARD_IMAGES:
             raise ValueError('画布项目数量无效')
         keys = set()
         for item in items:

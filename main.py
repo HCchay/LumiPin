@@ -4,12 +4,15 @@ LumiPin 桌面工具主入口。
 统一管理跨屏截图、贴图、搜索、历史、系统托盘与全局快捷键。
 """
 
+from copy import deepcopy
+from functools import partial
 import os
 import socket
 import sys
 import time
 import traceback
-from typing import List, Optional
+import weakref
+from typing import Callable, List, Optional
 
 # 限制 numpy 自带 OpenBLAS 的线程数，必须在任何模块导入 numpy / onnxruntime 之前设置。
 # OpenBLAS 默认按逻辑核数为每个线程预留缓冲区：28 核机器上仅导入 numpy 就会增加约 749 MiB 私有提交内存，
@@ -163,7 +166,7 @@ _ERROR_ALREADY_EXISTS = 183
 _instance_mutex = None
 _INSTANCE_BUSY_MESSAGE = (
     "LumiPin 已经在运行（可能还在启动中），暂时没有响应。请稍等片刻再试；"
-    "如果一直这样，可以在任务管理器中结束 LumiPin 后重新打开。"
+    "如果一直这样，请在托盘右键 LumiPin，选择「重新启动」。"
 )
 
 
@@ -330,13 +333,14 @@ from PyQt5.QtCore import (
     QProcess,
     QRect,
     QRectF,
+    QSize,
     Qt,
     QTimer,
     QVariantAnimation,
     pyqtSignal,
     pyqtSlot,
 )
-from PyQt5.QtNetwork import QHostAddress, QTcpServer
+from PyQt5.QtNetwork import QAbstractSocket, QHostAddress, QTcpServer
 from PyQt5.QtGui import (
     QColor,
     QCursor,
@@ -349,32 +353,35 @@ from PyQt5.QtGui import (
 )
 from PyQt5.QtWidgets import (
     QApplication,
+    QBoxLayout,
     QButtonGroup,
     QDialog,
     QFileDialog,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
-    QMenu,
     QPushButton,
+    QScrollArea,
     QStackedWidget,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
-from actions_bar import paint_vector_icon
+from actions_bar import MacVectorMenu, paint_vector_icon
 from brand_icon import paint_brand_logo_vector
 from capture_overlay import CaptureOverlay, LongShotDialog
+from clipboard_images import MAX_PENDING_BYTES, clipboard_pin_input
 from config_manager import ConfigManager
 import app_paths
 import startup_manager
-from pin_window import OcrResultDialog, PinWindow
+from pin_window import OcrResultDialog, PinWindow, file_pin_layout
 from search_ui import SearchSettingsPage
 from search_hub import SearchHub
 from action_hub import ActionHub
 from action_settings import ActionSettingsPage
-from pro_features import RecorderVectorButton, RecorderVectorComboBox, VectorCardFrame, VectorLineEdit
+from pro_features import RecorderVectorButton, RecorderVectorComboBox, ScreenRecorderDialog, VectorCardFrame, VectorLineEdit
 from ui_theme import (
     draw_aligned_text,
     FS,
@@ -474,231 +481,6 @@ def create_lumipin_app_icon() -> QIcon:
     """返回支持小尺寸光学校正与高清导出的自有品牌图标。"""
     from brand_icon import create_brand_icon
     return create_brand_icon()
-
-
-class MacVectorMenu(QMenu):
-    """
-    100% 纯矢量绘制的 Apple HUD 弹出菜单（支持深色/浅色双主题自适应，用于系统托盘右键菜单、历史截图子菜单、悬浮台右键菜单）：
-    - 采用无边框透明窗口 + paint_hud_card 连续径向渐变环境投影与奇偶环微光描边，彻底消除 Windows 原生菜单直角白边与 QSS 圆角锯齿；
-    - 菜单项图标、勾选标记（check）、子菜单箭头（chevron_right）与右侧快捷键键帽徽章全部由 QPainter 矢量直出。
-    """
-
-    def __init__(self, title: str = "", parent: Optional[QWidget] = None):
-        super().__init__(title, parent)
-        self._shadow_pad = S(10)
-        self.setWindowFlags(
-            Qt.Popup
-            | Qt.FramelessWindowHint
-            | Qt.NoDropShadowWindowHint
-        )
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setFont(make_font(12))
-        p = self._shadow_pad
-        self.setStyleSheet(
-            f"""
-            QMenu {{
-                background-color: transparent;
-                border: none;
-                padding: {p + S(6)}px {p + S(6)}px;
-                font-family: "{Theme.FONT_UI}";
-                font-size: {FS(12)}px;
-            }}
-            QMenu::item {{
-                padding: {S(7)}px {S(28)}px {S(7)}px {S(34)}px;
-                margin: {S(1)}px {S(4)}px;
-                border-radius: {S(7)}px;
-                background: transparent;
-                color: transparent;
-            }}
-            QMenu::separator {{
-                height: {S(9)}px;
-                background: transparent;
-                margin: 0px;
-            }}
-            """
-        )
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        animate_window_entrance(self, slide_dy=S(6), duration_ms=160, spring=False)
-
-    def add_vector_action(
-        self,
-        text: str,
-        icon_name: str = "",
-        icon_color: str = "",
-        danger: bool = False,
-        checkable: bool = False,
-        checked: bool = False,
-    ):
-        act = self.addAction(text)
-        if icon_name:
-            act.setProperty("vector_icon", icon_name)
-        if icon_color:
-            act.setProperty("icon_color", icon_color)
-        if danger:
-            act.setProperty("danger", True)
-        if checkable:
-            act.setCheckable(True)
-            act.setChecked(checked)
-        return act
-
-    def paintEvent(self, event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setRenderHint(QPainter.TextAntialiasing, True)
-
-        dark = is_dark_mode()
-        pad = float(self._shadow_pad)
-        card_rc = QRectF(
-            pad,
-            pad,
-            max(16.0, float(self.width()) - pad * 2.0),
-            max(16.0, float(self.height()) - pad * 2.0),
-        )
-        paint_hud_card(p, card_rc, SF(12.0), shadow=True, alpha=246 if dark else 252, dark=dark)
-
-        sep_col = QColor(255, 255, 255, 22) if dark else QColor(0, 0, 0, 18)
-        default_icon_hex = "#EBEBF5" if dark else "#3A3A3C"
-        disabled_hex = "#636366" if dark else "#AEAEB2"
-        normal_fg_hex = "#F5F5F7" if dark else "#1D1D1F"
-        muted_hex = "#98989D" if dark else "#6E6E73"
-
-        active_act = self.activeAction()
-        for act in self.actions():
-            if not act.isVisible():
-                continue
-            geo = self.actionGeometry(act)
-            if geo.isEmpty():
-                continue
-
-            if act.isSeparator():
-                y = float(geo.center().y()) + 0.5
-                p.setPen(QPen(sep_col, 1.0))
-                p.drawLine(
-                    QPointF(card_rc.left() + S(12), y),
-                    QPointF(card_rc.right() - S(12), y),
-                )
-                continue
-
-            item_rc = QRectF(
-                card_rc.left() + S(5),
-                float(geo.top()) + 1.0,
-                card_rc.width() - S(10),
-                max(18.0, float(geo.height()) - 2.0),
-            )
-            enabled = act.isEnabled()
-            hovered = (act == active_act) and enabled
-            is_danger = bool(act.property("danger"))
-
-            if hovered:
-                hl_path = QPainterPath()
-                hl_r = min(SF(7.0), item_rc.height() * 0.5)
-                hl_path.addRoundedRect(item_rc, hl_r, hl_r)
-                p.fillPath(hl_path, QColor("#FF453A") if is_danger else QColor("#0A84FF"))
-
-            # 1. 左侧纯矢量图标或勾选标记
-            icon_sz = SF(15.0)
-            icon_rc = QRectF(
-                item_rc.left() + S(9),
-                item_rc.center().y() - icon_sz * 0.5,
-                icon_sz,
-                icon_sz,
-            )
-            vec_icon = str(act.property("vector_icon") or "")
-            if act.isCheckable() and act.isChecked():
-                chk_col = "#FFFFFF" if hovered else "#0A84FF"
-                paint_vector_icon(p, "check", chk_col, icon_rc)
-            elif vec_icon:
-                if not enabled:
-                    ic_col = disabled_hex
-                elif hovered:
-                    ic_col = "#FFFFFF"
-                elif is_danger:
-                    ic_col = "#FF453A"
-                else:
-                    raw_ic = str(act.property("icon_color") or "")
-                    if not raw_ic or raw_ic.upper() == Theme.HUD_ICON.upper():
-                        ic_col = default_icon_hex
-                    else:
-                        ic_col = raw_ic
-                paint_vector_icon(p, vec_icon, ic_col, icon_rc)
-
-            # 2. 拆分主标题与右侧快捷键文本
-            raw_text = act.text() or ""
-            if "\t" in raw_text:
-                title_txt, shortcut_txt = raw_text.split("\t", 1)
-            else:
-                title_txt, shortcut_txt = raw_text, ""
-
-            if not enabled:
-                fg_col = QColor(disabled_hex)
-            elif hovered:
-                fg_col = QColor("#FFFFFF")
-            elif is_danger:
-                fg_col = QColor("#FF453A")
-            else:
-                fg_col = QColor(normal_fg_hex)
-
-            p.setFont(make_font(12, bold=hovered))
-            p.setPen(fg_col)
-            text_rc = QRectF(
-                item_rc.left() + S(31),
-                item_rc.top(),
-                item_rc.width() - S(42),
-                item_rc.height(),
-            )
-            draw_aligned_text(p, text_rc, title_txt)
-
-            # 3. 右侧子菜单矢量箭头或快捷键胶囊键帽
-            if act.menu() is not None:
-                arr_sz = SF(12.0)
-                arr_rc = QRectF(
-                    item_rc.right() - S(18),
-                    item_rc.center().y() - arr_sz * 0.5,
-                    arr_sz,
-                    arr_sz,
-                )
-                arr_col = "#FFFFFF" if hovered else muted_hex
-                paint_vector_icon(p, "chevron_right", arr_col, arr_rc)
-            elif shortcut_txt:
-                sc_font = make_font(10, bold=True, mono=True)
-                p.setFont(sc_font)
-                fm = p.fontMetrics()
-                sc_w = float(fm.horizontalAdvance(shortcut_txt)) + SF(12.0)
-                sc_h = min(SF(19.0), item_rc.height() - SF(6.0))
-                sc_rc = QRectF(
-                    item_rc.right() - S(8) - sc_w,
-                    item_rc.center().y() - sc_h * 0.5,
-                    sc_w,
-                    sc_h,
-                )
-                sc_r = min(SF(5.0), sc_h * 0.5)
-                sc_path = QPainterPath()
-                sc_path.addRoundedRect(sc_rc, sc_r, sc_r)
-                if hovered:
-                    badge_bg = QColor(255, 255, 255, 48)
-                    badge_ring = QColor(255, 255, 255, 72)
-                elif dark:
-                    badge_bg = QColor(255, 255, 255, 20)
-                    badge_ring = QColor(255, 255, 255, 30)
-                else:
-                    badge_bg = QColor(0, 0, 0, 14)
-                    badge_ring = QColor(0, 0, 0, 24)
-                p.fillPath(sc_path, badge_bg)
-
-                ring_path = QPainterPath()
-                ring_path.setFillRule(Qt.OddEvenFill)
-                ring_path.addRoundedRect(sc_rc, sc_r, sc_r)
-                in_rc = sc_rc.adjusted(0.8, 0.8, -0.8, -0.8)
-                if in_rc.width() > 2.0 and in_rc.height() > 2.0:
-                    ring_path.addRoundedRect(in_rc, max(0.5, sc_r - 0.8), max(0.5, sc_r - 0.8))
-                p.fillPath(ring_path, badge_ring)
-
-                p.setPen(QColor("#FFFFFF") if hovered else QColor(muted_hex))
-                draw_aligned_text(p, sc_rc, shortcut_txt, Qt.AlignHCenter)
-
-        p.end()
 
 
 class VectorRowDivider(QWidget):
@@ -909,7 +691,7 @@ class DarkHudDialog(QDialog):
         super().mouseReleaseEvent(event)
 
 
-from window_layout import fit_dialog_to_screen, set_dialog_anchor
+from window_layout import dialog_work_area, fit_dialog_to_screen, set_dialog_anchor
 
 
 class ConfigurationWindow(DarkHudDialog):
@@ -931,16 +713,19 @@ class ConfigurationWindow(DarkHudDialog):
         self._apply_autostart = apply_autostart
         self._initial_theme_mode = str(self.config.get("System.ThemeMode", "system") or "system")
         self._sidebar_w = S(204)
+        self._card_rows = []
         self.setWindowTitle("LumiPin (流光贴) · 系统设置")
         pad = self._shadow_pad
         self.resize(S(760) + pad * 2, S(634) + pad * 2)
 
         root_row = QHBoxLayout(self)
+        root_row.setSizeConstraint(QLayout.SetNoConstraint)
         root_row.setContentsMargins(pad, pad, pad, pad)
         root_row.setSpacing(0)
 
         # ================= 1. 左侧 macOS 风格纯矢量分类导航栏 =================
         sidebar = QWidget(self)
+        self.sidebar = sidebar
         sidebar.setFixedWidth(self._sidebar_w)
         side_layout = QVBoxLayout(sidebar)
         side_layout.setContentsMargins(S(16), S(20), S(16), S(18))
@@ -976,12 +761,21 @@ class ConfigurationWindow(DarkHudDialog):
         # ================= 2. 右侧内容区 (Pure Vector Grouped Inset Cards) =================
         right_panel = QWidget(self)
         right_layout = QVBoxLayout(right_panel)
+        self._right_layout = right_layout
         right_layout.setContentsMargins(S(26), S(18), S(26), S(18))
         right_layout.setSpacing(S(12))
 
         # 顶部右侧纯矢量关闭按钮行
         top_ctrl_row = QHBoxLayout()
         top_ctrl_row.setContentsMargins(0, 0, 0, 0)
+        self.category_choice = RecorderVectorComboBox(right_panel)
+        self.category_choice.setAccessibleName("设置分类")
+        self.category_choice.setSizeAdjustPolicy(RecorderVectorComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.category_choice.setMinimumWidth(S(170))
+        for _, _, label, _ in nav_items:
+            self.category_choice.addItem(label)
+        self.category_choice.hide()
+        top_ctrl_row.addWidget(self.category_choice)
         top_ctrl_row.addStretch(1)
         close_top_btn = RecorderVectorButton("", right_panel, icon_name="close", radius=7.0)
         close_top_btn.setFixedSize(S(28), S(28))
@@ -992,7 +786,8 @@ class ConfigurationWindow(DarkHudDialog):
 
         self.stack = QStackedWidget(right_panel)
         self.nav_group.idClicked.connect(self.stack.setCurrentIndex)
-        self.stack.currentChanged.connect(lambda index: self.nav_group.button(index).setChecked(True))
+        self.category_choice.currentIndexChanged.connect(self.stack.setCurrentIndex)
+        self.stack.currentChanged.connect(self._sync_category)
 
         # --- 页面 0：快捷键与工作台 ---
         page_hk = QWidget(self.stack)
@@ -1078,7 +873,7 @@ class ConfigurationWindow(DarkHudDialog):
             self._add_card_row(card_hk_vbox, lbl_txt, editor, add_divider=(idx_r < len(hk_rows) - 1))
         hk_vbox.addWidget(card_hk)
         hk_vbox.addStretch(1)
-        self.stack.addWidget(page_hk)
+        self._add_settings_page(page_hk)
 
         # --- 页面 1：跨屏截图与取色 ---
         page_cap = QWidget(self.stack)
@@ -1116,7 +911,7 @@ class ConfigurationWindow(DarkHudDialog):
 
         cap_vbox.addWidget(card_cap)
         cap_vbox.addStretch(1)
-        self.stack.addWidget(page_cap)
+        self._add_settings_page(page_cap)
 
         # --- 页面 2：贴图与防伪水印偏好 ---
         page_pin = QWidget(self.stack)
@@ -1147,24 +942,13 @@ class ConfigurationWindow(DarkHudDialog):
 
         pin_vbox.addWidget(card_pin)
         pin_vbox.addStretch(1)
-        self.stack.addWidget(page_pin)
+        self._add_settings_page(page_pin)
 
         self.search_page = SearchSettingsPage(self.config, self.stack)
-        self.stack.addWidget(self.search_page)
+        self._add_settings_page(self.search_page)
         self.actions_page = ActionSettingsPage(self.config, self.stack)
-        self.stack.addWidget(self.actions_page)
-
-        # 页面内容可滚动，底部保存与取消栏保留在可见工作区内。
-        from PyQt5.QtWidgets import QScrollArea
-        self.page_scroll = QScrollArea(right_panel)
-        self.page_scroll.setWidgetResizable(True)
-        self.page_scroll.setFrameShape(QScrollArea.NoFrame)
-        self.page_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        self.page_scroll.viewport().setAutoFillBackground(False)
-        self.page_scroll.setWidget(self.stack)
-        # setWidget 会自动启用内容控件的背景填充，需恢复透明以跟随 HUD 深浅主题。
-        self.stack.setAutoFillBackground(False)
-        right_layout.addWidget(self.page_scroll, 1)
+        self._add_settings_page(self.actions_page)
+        right_layout.addWidget(self.stack, 1)
 
         # 底部保存与取消栏
         btn_row = QHBoxLayout()
@@ -1184,22 +968,64 @@ class ConfigurationWindow(DarkHudDialog):
         root_row.addWidget(right_panel, 1)
         self.apply_theme_styles()
 
+    def _add_settings_page(self, page):
+        scroll = QScrollArea(self.stack)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.viewport().setAutoFillBackground(False)
+        scroll.setWidget(page)
+        page.setAutoFillBackground(False)
+        self.stack.addWidget(scroll)
+
+    @property
+    def page_scroll(self):
+        return self.stack.currentWidget()
+
+    def _sync_category(self, index):
+        if index >= 0:
+            self.nav_group.button(index).setChecked(True)
+            self.category_choice.setCurrentIndex(index)
+
     def showEvent(self, event) -> None:
+        area = dialog_work_area(self)
+        compact = area.width() < S(680) or area.height() < S(500)
+        self.sidebar.setVisible(not compact)
+        self.category_choice.setVisible(compact)
+        horizontal = S(12 if compact else 26)
+        vertical = S(8 if compact else 18)
+        self._right_layout.setContentsMargins(horizontal, vertical, horizontal, vertical)
+        self._right_layout.setSpacing(S(6 if compact else 12))
+        for combo in (self.cmb_theme_mode, self.cmb_dock_close):
+            combo.setMinimumWidth(S(130 if compact else 250))
+        self.ed_watermark.setMinimumWidth(S(120 if compact else 220))
+        row_width = area.width() - 16 - 2 * self._shadow_pad - 2 * horizontal - S(40)
+        for row in self._card_rows:
+            label, control = row.itemAt(0).widget(), row.itemAt(1).widget()
+            needed = label.fontMetrics().horizontalAdvance(label.text()) + S(12)
+            needed += max(control.minimumWidth(), control.minimumSizeHint().width())
+            stacked = compact and needed > row_width
+            row.setDirection(QBoxLayout.TopToBottom if stacked else QBoxLayout.LeftToRight)
+            row.setSpacing(S(4 if stacked else 12))
+        self.search_page.set_compact_layout(compact)
+        self.actions_page.set_compact_layout(compact)
         pad = self._shadow_pad
-        from PyQt5.QtCore import QSize
-        fit_dialog_to_screen(self, QSize(S(760) + pad * 2, S(590) + pad * 2))
-        super().showEvent(event)
+        fit_dialog_to_screen(self, QSize(S(760) + pad * 2, S(590) + pad * 2), area)
+        QDialog.showEvent(self, event)
+        animate_window_entrance(self, slide_dy=0, duration_ms=195, spring=False)
 
     def apply_theme_styles(self) -> None:
         dark = is_dark_mode()
         scroll_handle = "#48484a" if dark else "#c7c7cc"
-        self.page_scroll.setStyleSheet(f"""
+        scroll_style = f"""
             QScrollArea {{background: transparent; border: none;}}
             QScrollBar:vertical {{background: transparent; width: {S(8)}px; margin: 0;}}
             QScrollBar::handle:vertical {{background: {scroll_handle}; min-height: {S(24)}px;}}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{height: 0;}}
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{background: transparent;}}
-        """)
+        """
+        for index in range(self.stack.count()):
+            self.stack.widget(index).setStyleSheet(scroll_style)
         fg_main = "#F5F5F7" if dark else "#1D1D1F"
         fg_desc = "#98989D" if dark else "#6E6E73"
         fg_sub = "#98989d" if dark else "#6e6e73"
@@ -1272,6 +1098,9 @@ class ConfigurationWindow(DarkHudDialog):
         r = SF(self._card_radius)
         paint_hud_card(p, card_rc, r, shadow=True, alpha=248 if dark else 252, dark=dark)
 
+        if self.sidebar.isHidden():
+            p.end()
+            return
         # 左侧导航栏微暗/微亮材质分层 + 1px 垂直矢量分割线
         clip_path = QPainterPath()
         clip_path.addRoundedRect(card_rc.adjusted(1.0, 1.0, -1.0, -1.0), max(1.0, r - 1.0), max(1.0, r - 1.0))
@@ -1287,12 +1116,12 @@ class ConfigurationWindow(DarkHudDialog):
         p.restore()
         p.end()
 
-    @staticmethod
-    def _add_card_row(card_vbox: QVBoxLayout, label_text: str, control: QWidget, add_divider: bool = True) -> None:
+    def _add_card_row(self, card_vbox: QVBoxLayout, label_text: str, control: QWidget, add_divider: bool = True) -> None:
         """向纯矢量 Grouped Inset Card 中添加一行左标题 + 右控件 + 1px 矢量分割线"""
         row_widget = QWidget()
         row_widget.setMinimumHeight(S(44))
-        row_layout = QHBoxLayout(row_widget)
+        row_layout = QBoxLayout(QBoxLayout.LeftToRight, row_widget)
+        self._card_rows.append(row_layout)
         row_layout.setContentsMargins(0, S(6), 0, S(6))
         row_layout.setSpacing(S(12))
 
@@ -1307,6 +1136,8 @@ class ConfigurationWindow(DarkHudDialog):
             card_vbox.addWidget(VectorRowDivider(row_widget))
 
     def _save_all(self) -> None:
+        from PyQt5.QtWidgets import QMessageBox
+
         try:
             search_settings = self.search_page.value()
             actions_settings = self.actions_page.value()
@@ -1330,26 +1161,24 @@ class ConfigurationWindow(DarkHudDialog):
                         raise ValueError("动作台快捷键与其他快捷键重复，请换一个组合。")
             actions_settings = self.actions_page.persist_background(actions_settings)
         except ValueError as exc:
-            from PyQt5.QtWidgets import QMessageBox
             QMessageBox.warning(self, "设置未保存", str(exc))
             return
         autostart = self.chk_autostart.isChecked()
         autostart_changed = autostart != self._initial_autostart
-        if self._apply_autostart is None:
+        synchronous_autostart = self._apply_autostart is None and autostart_changed
+        if synchronous_autostart:
             try:
                 startup_manager.set_enabled(autostart)
             except OSError as exc:
-                from PyQt5.QtWidgets import QMessageBox
                 QMessageBox.warning(self, "设置未保存", startup_manager.describe_error(exc))
                 return
-            self.config.set("System.AutoStart", autostart, auto_save=False)
-        elif autostart_changed:
-            # 只在开关被改动时修改启动项，避免把启动时仍在后台登记的结果覆盖掉。
+        previous = deepcopy(self.config.data)
+        if self._apply_autostart is None or autostart_changed:
+            # 后台登记模式下，避免未改动的开关覆盖正在处理的启动设置。
             self.config.set("System.AutoStart", autostart, auto_save=False)
         self.config.set("Search", search_settings, auto_save=False)
         self.config.set("Actions", actions_settings, auto_save=False)
         chosen_theme = str(self.cmb_theme_mode.currentData() or "system")
-        set_theme_mode(chosen_theme)
         self.config.set("System.ThemeMode", chosen_theme, auto_save=False)
         self.config.set("System.ShowFloatingDock", self.chk_show_dock.isChecked(), auto_save=False)
         self.config.set("System.DockCloseAction", self.cmb_dock_close.currentData() or "ask", auto_save=False)
@@ -1361,7 +1190,18 @@ class ConfigurationWindow(DarkHudDialog):
         self.config.set("Capture.ShowMagnifier", self.chk_magnifier.isChecked(), auto_save=False)
         self.config.set("Capture.ColorFormat", self.cmb_color_fmt.currentText(), auto_save=False)
         self.config.set("Mark.Watermark.Text", self.ed_watermark.text().strip(), auto_save=False)
-        self.config.set("Pin.ShadowEnabled", self.chk_shadow.isChecked(), auto_save=True)
+        self.config.set("Pin.ShadowEnabled", self.chk_shadow.isChecked(), auto_save=False)
+        if not self.config.save():
+            self.config.data = previous
+            message = "配置写入失败。请检查配置目录的写入权限或磁盘空间，然后重试。"
+            if synchronous_autostart:
+                try:
+                    startup_manager.set_enabled(self._initial_autostart)
+                except OSError as exc:
+                    message += "\n开机启动项恢复失败。" + startup_manager.describe_error(exc)
+            QMessageBox.warning(self, "设置未保存", message)
+            return
+        set_theme_mode(chosen_theme)
         if self._apply_autostart is not None and autostart_changed:
             # 安全软件拦截时注册表写入可能被挂起几十秒：交给后台线程，其他设置已照常保存；
             # 结果由通知胶囊提示，失败时配置会改回实际状态。
@@ -1593,14 +1433,26 @@ class HudToastWidget(QWidget):
     - 支持灵动岛弹簧滑入（OutBack）与丝滑上滑渐隐退场（OutCubic）。
     """
 
+    _WRAP_FLAGS = Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap | Qt.TextWrapAnywhere
+
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._shadow_pad = S(12)
         self._title = ""
         self._subtitle = ""
+        self._display_title = ""
+        self._display_subtitle = ""
+        self._title_rect = QRect()
+        self._subtitle_rect = QRect()
+        self._title_font = make_font(13, bold=True)
+        self._subtitle_font = make_font(11)
+        self._top_margin = 0
         self._icon_name = "check"
         self._badge_color = "#30D158"
         self._badge_scale = 1.0
+        self._retry_button = None
+        self._copy_button = None
+        self._on_retry = None
         self.setWindowFlags(
             Qt.Tool
             | Qt.FramelessWindowHint
@@ -1624,11 +1476,73 @@ class HudToastWidget(QWidget):
         self.update()
 
     def _dismiss_toast(self) -> None:
-        animate_window_exit(self, slide_dy=-S(12), duration_ms=175)
+        animate_window_exit(self, slide_dy=-min(S(12), self._top_margin), duration_ms=175)
 
     def hideEvent(self, event) -> None:
         self._hide_timer.stop()
+        self._on_retry = None
         super().hideEvent(event)
+
+    def _retry(self) -> None:
+        callback = self._on_retry
+        if callback is not None:
+            self.hide()
+            callback()
+
+    def _copy_full_message(self) -> None:
+        text = self._title if not self._subtitle else self._title + "\n" + self._subtitle
+        QApplication.clipboard().setText(text)
+        self._copy_button.setText("已复制")
+
+    @classmethod
+    def _fit_text_height(cls, text, metrics, width, available_height):
+        if not text:
+            return 0, False
+        if available_height < metrics.height():
+            return 0, True
+        measured = metrics.boundingRect(QRect(0, 0, width, 0), int(cls._WRAP_FLAGS), text).height()
+        spacing = max(1, metrics.lineSpacing())
+        visible = metrics.height() + (available_height - metrics.height()) // spacing * spacing
+        return min(measured, visible), measured > visible
+
+    def _layout_content(self, max_width, max_height, buttons):
+        pad = self._shadow_pad
+        left, right = pad + S(56), pad + S(14)
+        inset = pad + S(7)
+        button_gap = S(6)
+        button_width = max((max(S(52), button.sizeHint().width()) for button in buttons), default=0)
+        button_width = min(button_width, max(1, max_width - left - right - S(46)))
+        button_space = button_width + S(10) if buttons else 0
+        title_metrics, sub_metrics = QFontMetrics(self._title_font), QFontMetrics(self._subtitle_font)
+        natural_width = max((metrics.horizontalAdvance(line)
+                             for text, metrics in ((self._display_title, title_metrics),
+                                                   (self._display_subtitle, sub_metrics))
+                             for line in text.splitlines()), default=1)
+        width = min(max_width, left + right + button_space + natural_width)
+        text_width = max(1, width - left - right - button_space)
+
+        available_height = max(0, max_height - 2 * inset)
+        title_limit = min(available_height, title_metrics.height() + title_metrics.lineSpacing())
+        title_height, title_overflow = self._fit_text_height(self._display_title, title_metrics, text_width, title_limit)
+        gap = S(3) if title_height and self._display_subtitle else 0
+        subtitle_height, subtitle_overflow = self._fit_text_height(
+            self._display_subtitle, sub_metrics, text_width, available_height - title_height - gap)
+        text_height = title_height + gap + subtitle_height
+        button_height = min(S(30), max(1, (available_height - max(0, len(buttons) - 1) * button_gap)
+                                          // max(1, len(buttons))))
+        buttons_height = len(buttons) * button_height + max(0, len(buttons) - 1) * button_gap
+        compact_height = S(54 if self._subtitle else 40) + 2 * pad
+        height = min(max_height, max(compact_height, 2 * inset + max(text_height, buttons_height)))
+        self.setFixedSize(width, height)
+
+        top = (height - text_height) // 2
+        self._title_rect = QRect(left, top, text_width, title_height)
+        self._subtitle_rect = QRect(left, top + title_height + gap, text_width, subtitle_height)
+        button_top = (height - buttons_height) // 2
+        for button in buttons:
+            button.setGeometry(width - right - button_width, button_top, button_width, button_height)
+            button_top += button_height + button_gap
+        return title_overflow or subtitle_overflow
 
     def show_toast(
         self,
@@ -1637,35 +1551,57 @@ class HudToastWidget(QWidget):
         icon_name: str = "check",
         badge_color: str = "#30D158",
         duration_ms: int = 2000,
+        *,
+        on_retry: Optional[Callable[[], None]] = None,
     ) -> None:
         self._title = title
         self._subtitle = subtitle
+        # 大量日志只排版开头，完整内容仍可复制。
+        self._display_title = title[:4096]
+        self._display_subtitle = subtitle[:4096]
+        self._title_font = make_font(13, bold=True)
+        self._subtitle_font = make_font(11)
+        self.setAccessibleName(title)
+        self.setAccessibleDescription(subtitle)
         self._icon_name = icon_name
         self._badge_color = badge_color
-
-        f_title = make_font(13, bold=True)
-        f_sub = make_font(11, bold=False)
-        fm_t = QFontMetrics(f_title)
-        fm_s = QFontMetrics(f_sub)
-
-        text_w = max(
-            fm_t.horizontalAdvance(self._title),
-            fm_s.horizontalAdvance(self._subtitle) if self._subtitle else 0,
-        )
-        pad = self._shadow_pad
-        card_w = S(16) + S(32) + S(12) + text_w + S(20)
-        card_h = S(54) if self._subtitle else S(40)
-        self.setFixedSize(card_w + pad * 2, card_h + pad * 2)
+        self._on_retry = on_retry
+        buttons = []
+        if on_retry is not None:
+            if self._retry_button is None:
+                self._retry_button = RecorderVectorButton("重试", self, primary=True)
+                self._retry_button.setFocusPolicy(Qt.NoFocus)
+                self._retry_button.clicked.connect(self._retry)
+            buttons.append(self._retry_button)
+        if self._retry_button is not None:
+            self._retry_button.setVisible(on_retry is not None)
 
         pt = QCursor.pos()
         mon_rc = get_monitor_rect_at(pt.x(), pt.y(), work_area=True)
+        if mon_rc.isEmpty():
+            mon_rc = QApplication.primaryScreen().availableGeometry()
+        self._top_margin = min(S(32), mon_rc.height() // 8)
+        max_width = max(1, min(S(620), mon_rc.width() - S(16)))
+        max_height = max(1, min(S(240), mon_rc.height() - self._top_margin - S(8)))
+        overflow = self._layout_content(max_width, max_height, buttons)
+        overflow = overflow or (self._display_title != title or self._display_subtitle != subtitle)
+        if overflow:
+            if self._copy_button is None:
+                self._copy_button = RecorderVectorButton("复制全文", self)
+                self._copy_button.setFocusPolicy(Qt.NoFocus)
+                self._copy_button.clicked.connect(self._copy_full_message)
+            self._copy_button.setText("复制全文")
+            buttons.append(self._copy_button)
+            self._layout_content(max_width, max_height, buttons)
+        if self._copy_button is not None:
+            self._copy_button.setVisible(overflow)
         x = mon_rc.x() + (mon_rc.width() - self.width()) // 2
-        y = mon_rc.y() + S(32)
+        y = mon_rc.y() + self._top_margin
         self.move(x, y)
         self._badge_scale = 1.0
         self.show()
         self.raise_()
-        animate_window_entrance(self, slide_dy=-S(16), duration_ms=250, spring=True)
+        animate_window_entrance(self, slide_dy=-min(S(16), self._top_margin), duration_ms=250, spring=True)
         self._badge_anim.stop()
         self._badge_anim.setStartValue(0.35)
         self._badge_anim.setEndValue(1.0)
@@ -1686,7 +1622,7 @@ class HudToastWidget(QWidget):
         # 左侧绘制 LumiPin 纯矢量品牌徽标 + 右下角完成状态弹簧小圆标
         logo_sz = float(S(30))
         lx = card_rc.left() + float(S(14))
-        ly = card_rc.center().y() - logo_sz * 0.5
+        ly = card_rc.top() + max(0.0, min((card_rc.height() - logo_sz) * 0.5, S(12)))
         paint_brand_logo_vector(p, QRectF(lx, ly, logo_sz, logo_sz))
 
         base_dot = float(S(13))
@@ -1701,31 +1637,14 @@ class HudToastWidget(QWidget):
         inset = SF(2.2) * sc
         paint_vector_icon(p, self._icon_name, "#FFFFFF", dot_rc.adjusted(inset, inset, -inset, -inset))
 
-        tx = lx + logo_sz + float(S(12))
-        tw = max(20.0, card_rc.right() - tx - float(S(14)))
-        if self._subtitle:
-            p.setFont(make_font(13, bold=True))
-            p.setPen(QColor("#F5F5F7" if dark else "#1D1D1F"))
-            p.drawText(
-                QRectF(tx, card_rc.top() + SF(7.0), tw, SF(20.0)),
-                Qt.AlignLeft | Qt.AlignVCenter,
-                self._title,
-            )
-            p.setFont(make_font(11, bold=False))
+        p.setFont(self._title_font)
+        p.setPen(QColor("#F5F5F7" if dark else "#1D1D1F"))
+        if not self._title_rect.isEmpty():
+            p.drawText(QRectF(self._title_rect), int(self._WRAP_FLAGS), self._display_title)
+        if not self._subtitle_rect.isEmpty():
+            p.setFont(self._subtitle_font)
             p.setPen(QColor("#98989D" if dark else "#6E6E73"))
-            p.drawText(
-                QRectF(tx, card_rc.top() + SF(26.0), tw, SF(19.0)),
-                Qt.AlignLeft | Qt.AlignVCenter,
-                self._subtitle,
-            )
-        else:
-            p.setFont(make_font(13, bold=True))
-            p.setPen(QColor("#F5F5F7" if dark else "#1D1D1F"))
-            p.drawText(
-                QRectF(tx, card_rc.top(), tw, card_rc.height()),
-                Qt.AlignLeft | Qt.AlignVCenter,
-                self._title,
-            )
+            p.drawText(QRectF(self._subtitle_rect), int(self._WRAP_FLAGS), self._display_subtitle)
         p.end()
 
 
@@ -1929,7 +1848,7 @@ class _AutoStartBridge(QObject):
 class LumiPinController:
     """LumiPin (流光贴) 核心业务总控制器"""
 
-    def __init__(self, app: QApplication):
+    def __init__(self, app: QApplication, *, listen_for_commands=True):
         self.app = app
         from action_context import WindowsInput
         self._action_initial_source = WindowsInput().snapshot()
@@ -1943,6 +1862,8 @@ class LumiPinController:
         self.app.installNativeEventFilter(self.shortcut_mgr)
 
         self.active_overlay: Optional[CaptureOverlay] = None
+        self._capture_transition_pending = False
+        self._hidden_capture_results = []
         self.pin_windows: List[PinWindow] = []
         self.reference_board = None
         self._should_restore_dock: bool = False
@@ -1959,6 +1880,7 @@ class LumiPinController:
 
         # 搜索模块复用同一 Qt 应用、托盘与全局快捷键管理器。
         self.search = SearchHub(self)
+        self._history_changed = self.search.service.historyChanged.emit
         self.app.aboutToQuit.connect(self.search.close)
         self.actions = ActionHub(self)
         self.app.aboutToQuit.connect(self.actions.close)
@@ -1967,6 +1889,7 @@ class LumiPinController:
         self.tray = QSystemTrayIcon(create_lumipin_app_icon(), self.app)
         self.tray.setToolTip("LumiPin (流光贴)\nF1/Ctrl+1: 跨屏截图 | F2/Ctrl+2: 贴图")
         self.tray_menu = MacVectorMenu()
+        self.tray_history_menu = self.build_history_menu(self.tray_menu)
         self._rebuild_tray_menu()
         self.tray.setContextMenu(self.tray_menu)
         self.tray.activated.connect(self._on_tray_activated)
@@ -1976,13 +1899,7 @@ class LumiPinController:
         self.register_all_hotkeys()
 
         # 4. 启动本地回环 IPC 监听服务 (127.0.0.1:47892)，支持 Quicker / 命令行毫秒级单实例命令唤醒
-        self.ipc_server = QTcpServer(self.dock)
-        self.ipc_server.newConnection.connect(self._on_ipc_connection)
-        if not self.ipc_server.listen(QHostAddress.LocalHost, LUMIPIN_IPC_PORT):
-            # 端口被占用时，重复打开 LumiPin 和 Quicker 指令都无法转交给本实例，记入日志便于排查。
-            import logging
-            logging.getLogger(__name__).warning(
-                "本地指令端口 127.0.0.1:%d 监听失败：%s", LUMIPIN_IPC_PORT, self.ipc_server.errorString())
+        self._init_command_listener(listen_for_commands)
 
         # 5. 定时监听 Windows 系统深浅色主题切换（当处于 "system" 跟随系统模式时实时同步刷新 UI）
         self._theme_watch_timer = QTimer(self.dock)
@@ -2115,6 +2032,34 @@ class LumiPinController:
             elif chosen == "hide_dock":
                 self.set_dock_enabled(False)
 
+    def _init_command_listener(self, enabled: bool) -> None:
+        self.ipc_server = QTcpServer(self.dock)
+        self.ipc_server.newConnection.connect(self._on_ipc_connection)
+        self._ipc_retry_timer = QTimer(self.ipc_server)
+        self._ipc_retry_timer.setInterval(1500)
+        self._ipc_retry_timer.timeout.connect(self._listen_for_commands)
+        if enabled:
+            self._listen_for_commands()
+
+    def _listen_for_commands(self) -> None:
+        import logging
+
+        retrying = self._ipc_retry_timer.isActive()
+        if self.ipc_server.listen(QHostAddress.LocalHost, LUMIPIN_IPC_PORT):
+            self._ipc_retry_timer.stop()
+            if retrying:
+                logging.getLogger(__name__).info("本地指令端口 127.0.0.1:%d 恢复监听", LUMIPIN_IPC_PORT)
+            return
+
+        busy = self.ipc_server.serverError() == QAbstractSocket.AddressInUseError
+        if not (busy and retrying):
+            logging.getLogger(__name__).warning(
+                "本地指令端口 127.0.0.1:%d 监听失败：%s", LUMIPIN_IPC_PORT, self.ipc_server.errorString())
+        if busy and not retrying:
+            self._ipc_retry_timer.start()
+        elif not busy:
+            self._ipc_retry_timer.stop()
+
     def _on_ipc_connection(self) -> None:
         while self.ipc_server.hasPendingConnections():
             conn = self.ipc_server.nextPendingConnection()
@@ -2167,7 +2112,11 @@ class LumiPinController:
         elif low == "reference-board":
             self.show_reference_board()
         elif low == "capture-reference":
-            self.capture_to_reference()
+            # 画布已打开时复用工具栏入口，在隐藏窗口之前记住选区和落点。
+            if self.reference_board is not None and self.reference_board.isVisible():
+                self.reference_board.request_capture()
+            else:
+                self.capture_to_reference()
         elif low == "restore":
             self.restore_last_history_pin()
         elif low == "toggle-dock":
@@ -2249,8 +2198,7 @@ class LumiPinController:
 
         self.tray_menu.addSeparator()
 
-        hist_menu = self.build_history_menu(self.tray_menu, dark_hud=True)
-        hist_act = self.tray_menu.addMenu(hist_menu)
+        hist_act = self.tray_menu.addMenu(self.tray_history_menu)
         hist_act.setProperty("vector_icon", "history")
         hist_act.setProperty("icon_color", Theme.HUD_ICON)
 
@@ -2309,27 +2257,32 @@ class LumiPinController:
         )
         act_quit.triggered.connect(lambda checked=False: self.quit_app())
 
-    def build_history_menu(self, parent_widget: QWidget, dark_hud: bool = False) -> MacVectorMenu:
-        menu = MacVectorMenu("历史截图记录 (_ScreenshotRecord)", parent_widget)
+    def build_history_menu(self, parent_widget: QWidget) -> MacVectorMenu:
+        menu = MacVectorMenu("截图历史", parent_widget, populate=self._refresh_history_menu)
         action = menu.add_vector_action("搜索全部截图历史…", icon_name="magnifier", icon_color="#0071e3")
         action.triggered.connect(lambda checked=False: self.search.show(scope="history"))
         menu.addSeparator()
-        records = self.config.list_history_records()
+        return menu
+
+    def _refresh_history_menu(self, menu: MacVectorMenu) -> None:
+        # 保留搜索入口和分隔线，只更新最近截图。
+        for action in menu.actions()[2:]:
+            menu.removeAction(action)
+            action.deleteLater()
+        records = self.config.list_history_records(include_pending=True)
         if not records:
             empty_act = menu.add_vector_action("（暂无历史截图记录）")
             empty_act.setEnabled(False)
-        else:
-            for rec in records[:12]:
-                dt = rec.get("datetime", "")
-                w, h = rec.get("width", 0), rec.get("height", 0)
-                img_path = rec.get("image_path", "")
-                act = menu.add_vector_action(
-                    f"{'★ ' if rec.get('keep') else ''}{rec.get('title') or dt}\t{w} × {h} px",
-                    icon_name="pin",
-                    icon_color="#0A84FF",
-                )
-                act.triggered.connect(lambda checked=False, p=img_path: self.pin_from_file(p))
-        return menu
+            return
+        for rec in records[:12]:
+            title = rec.get("title") or rec.get("datetime", "")
+            w, h = rec.get("width", 0), rec.get("height", 0)
+            act = menu.add_vector_action(
+                f"{'★ ' if rec.get('keep') else ''}{title}\t{w} × {h} px",
+                icon_name="pin",
+                icon_color="#0A84FF",
+            )
+            act.triggered.connect(lambda checked=False, path=rec["image_path"]: self.pin_from_file(path))
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.Trigger or reason == QSystemTrayIcon.DoubleClick:
@@ -2338,104 +2291,179 @@ class LumiPinController:
     # ================= 核心跨屏截屏与贴图动作 =================
     def _restore_dock_if_needed(self) -> None:
         """仅当截屏前悬浮窗处于开启状态且配置允许显示时，才在截屏结束后恢复显示"""
-        if self._should_restore_dock and bool(self.config.get("System.ShowFloatingDock", True)):
+        should_restore, self._should_restore_dock = self._should_restore_dock, False
+        if (should_restore and not getattr(self, '_quitting', False)
+                and bool(self.config.get("System.ShowFloatingDock", True))):
             self.dock.show()
 
-    def start_capture_with_delay(self, auto_ocr: bool = False, delay_ms: int = 25, auto_translate: bool = False, auto_reference: bool = False, auto_ai: bool = False) -> None:
+    def _capture_in_progress(self) -> bool:
+        # 长截图和录制会暂时隐藏遮罩，直到真正关闭时才释放本次截图。
+        return self._capture_transition_pending or self.active_overlay is not None
+
+    def _hide_results_for_capture(self) -> None:
+        self._hidden_capture_results = []
+        for dialog in QApplication.topLevelWidgets():
+            if (getattr(dialog, '_lumipin_capture_result', False) and dialog.parentWidget() is self.dock
+                    and dialog.isVisible() and not dialog.isMinimized()):
+                self._hidden_capture_results.append(weakref.ref(dialog))
+                dialog.hide()
+
+    def _restore_results_after_capture(self) -> None:
+        hidden, self._hidden_capture_results = getattr(self, '_hidden_capture_results', ()), []
+        if getattr(self, '_quitting', False):
+            return
+        for reference in hidden:
+            dialog = reference()
+            if dialog is None:
+                continue
+            try:
+                show_without_activation = dialog.testAttribute(Qt.WA_ShowWithoutActivating)
+                dialog.setAttribute(Qt.WA_ShowWithoutActivating)
+                dialog.show()
+                dialog.setAttribute(Qt.WA_ShowWithoutActivating, show_without_activation)
+            except RuntimeError:
+                continue  # 结果可能已关闭，Qt 已释放窗口。
+
+    def start_capture_with_delay(self, auto_ocr: bool = False, delay_ms: int = 25, auto_translate: bool = False,
+                                 auto_reference: bool = False, auto_ai: bool = False, *, reference_target=None) -> None:
         """从悬浮工作台、菜单或 Quicker 点击时，立即隐藏工作台并在指定延迟后抓取干净的全虚拟桌面"""
+        if (self._capture_in_progress() or getattr(self, '_quitting', False)
+                or QApplication.activeModalWidget() is not None):
+            return
+        self._capture_transition_pending = True
+        if auto_reference and self.reference_board is not None:
+            self.reference_board.hide()
         self.search.hide_for_capture()
+        self._hide_results_for_capture()
         was_dock_visible = self.dock.isVisible() and bool(self.config.get("System.ShowFloatingDock", True))
         if self.dock.isVisible():
             self.dock.hide()
-            QApplication.processEvents()
-        QTimer.singleShot(int(delay_ms), lambda: self._do_start_capture(restore_dock=was_dock_visible, auto_ocr=auto_ocr, auto_translate=auto_translate, auto_reference=auto_reference, auto_ai=auto_ai))
+
+        def launch():
+            self._capture_transition_pending = False
+            self._do_start_capture(restore_dock=was_dock_visible, auto_ocr=auto_ocr,
+                                   auto_translate=auto_translate, auto_reference=auto_reference, auto_ai=auto_ai,
+                                   reference_target=reference_target)
+
+        QTimer.singleShot(int(delay_ms), launch)
 
     def start_capture(self) -> None:
-        self.search.hide_for_capture()
-        was_dock_visible = self.dock.isVisible() and bool(self.config.get("System.ShowFloatingDock", True))
-        if self.dock.isVisible():
-            self.dock.hide()
-            QApplication.processEvents()
-        QTimer.singleShot(15, lambda: self._do_start_capture(restore_dock=was_dock_visible))
+        self.start_capture_with_delay(delay_ms=15)
 
-    def _do_start_capture(self, restore_dock: bool = True, auto_ocr: bool = False, auto_translate: bool = False, auto_reference: bool = False, auto_ai: bool = False) -> None:
-        if self.active_overlay is not None and self.active_overlay.isVisible():
+    def _do_start_capture(self, restore_dock: bool = True, auto_ocr: bool = False, auto_translate: bool = False,
+                          auto_reference: bool = False, auto_ai: bool = False, *, reference_target=None) -> None:
+        if self._capture_in_progress() or getattr(self, '_quitting', False):
             return
 
         self._should_restore_dock = bool(restore_dock and self.config.get("System.ShowFloatingDock", True))
+        if QApplication.activeModalWidget() is not None:
+            self._restore_capture_windows(auto_reference)
+            return
 
-        # 1. 极速快照当前桌面顶层可见窗口边界 (< 2ms，子控件按需懒加载)
-        exclude = {int(self.dock.winId())}
-        for pin in self.pin_windows:
-            if pin.isVisible():
-                exclude.add(int(pin.winId()))
+        try:
+            exclude = {int(self.dock.winId())}
+            exclude.update(int(pin.winId()) for pin in self.pin_windows if pin.isVisible())
+            if self.config.get("Capture.AutoDetectWindow", True):
+                self.detector.snapshot_all_win_rect(exclude_hwnds=exclude)
+            else:
+                self.detector.regions.clear()
 
-        if self.config.get("Capture.AutoDetectWindow", True):
-            self.detector.snapshot_all_win_rect(exclude_hwnds=exclude)
-        else:
-            self.detector.regions.clear()
+            virtual_geo = get_virtual_desktop_rect()
+            full_qimg = grab_screen_rect(virtual_geo.x(), virtual_geo.y(), virtual_geo.width(), virtual_geo.height())
+            if full_qimg.isNull():
+                raise OSError("未能获取屏幕画面")
+            overlay = CaptureOverlay(full_qimg, virtual_geo, self.detector, self.config, auto_ocr=auto_ocr,
+                                     auto_translate=auto_translate, auto_reference=auto_reference, auto_ai=auto_ai)
+        except (OSError, RuntimeError, MemoryError) as exc:
+            import logging
+            logging.getLogger(__name__).warning("截图启动失败：%s", exc)
+            self._restore_capture_windows(auto_reference)
+            self.hud_toast.show_toast("截图失败", "暂时无法读取屏幕画面，请稍后重试。")
+            return
 
-        # 2. 获取横跨所有显示器的完整虚拟桌面矩形，并使用 Win32 GDI BitBlt 一次性无损抓取全桌面
-        virtual_geo = get_virtual_desktop_rect()
-        full_qimg = grab_screen_rect(
-            virtual_geo.x(), virtual_geo.y(), virtual_geo.width(), virtual_geo.height()
-        )
+        self.active_overlay = overlay
+        overlay_ref = weakref.ref(overlay)
 
-        # 3. 启动覆盖全虚拟桌面的 CaptureOverlay（支持选区跨屏幕自由移动与拉伸）
-        self.active_overlay = CaptureOverlay(full_qimg, virtual_geo, self.detector, self.config, auto_ocr=auto_ocr, auto_translate=auto_translate, auto_reference=auto_reference, auto_ai=auto_ai)
+        def closing():
+            closed = overlay_ref()
+            if closed is not None and closed is self.active_overlay and not self._capture_transition_pending:
+                self._capture_transition_pending = True
+                QTimer.singleShot(0, lambda: self._finish_capture_overlay(closed, auto_reference))
+
+        overlay.captureClosed.connect(closing)
+        # 落点只属于这次框选，取消、启动失败或重复触发都不能影响下一次截图。
+        overlay.captureCompleted.connect(partial(self._on_capture_completed, reference_target=reference_target))
+        overlay.show()
+        overlay.activateWindow()
+
+    def _finish_capture_overlay(self, overlay, auto_reference: bool) -> None:
+        if self.active_overlay is not overlay:
+            return
+        try:
+            self.active_overlay = None
+            self._restore_capture_windows(auto_reference)
+        finally:
+            self._capture_transition_pending = False
+
+    def _restore_capture_windows(self, auto_reference: bool) -> None:
+        self._restore_dock_if_needed()
+        self._restore_results_after_capture()
+        self.search.restore_after_capture()
         if auto_reference:
-            # close() 只隐藏覆盖层；延后一轮恢复，先让成功截图完成加入。
-            self.active_overlay.captureClosed.connect(lambda: QTimer.singleShot(0, self._restore_reference_after_capture))
-        self.active_overlay.captureCompleted.connect(self._on_capture_completed)
-        self.active_overlay.destroyed.connect(self._restore_dock_if_needed)
-        self.active_overlay.show()
-        self.active_overlay.activateWindow()
+            self._restore_reference_after_capture()
 
-    def _on_capture_completed(self, qimg: QImage, global_rect: QRect, annotations: list, action: str) -> None:
-        if action != "long_shot":
-            self._restore_dock_if_needed()
+    def _show_capture_result(self, dialog, global_rect: QRect) -> None:
+        set_dialog_anchor(dialog, global_rect)
+        dialog._lumipin_capture_result = True
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
+    def _on_capture_completed(self, qimg: QImage, global_rect: QRect, annotations: list, action: str,
+                              *, reference_target=None) -> None:
         if qimg.isNull():
             self._restore_dock_if_needed()
+            self._restore_results_after_capture()
             return
+        if action != "long_shot":
+            self._restore_dock_if_needed()
+            self._restore_results_after_capture()
 
         if action == "ai":
             from screenshot_ai_dialog import ScreenshotAIDialog
             dlg = ScreenshotAIDialog(qimg, self.config, self.dock)
-            set_dialog_anchor(dlg, global_rect)
-            # 非模态窗口允许继续查看原软件；父对象持有，关闭时释放图片与请求。
-            dlg.show()
-            dlg.raise_()
-            dlg.activateWindow()
+            self._show_capture_result(dlg, global_rect)
             return
 
-        # 记录到 _ScreenshotRecord 历史库
-        history_path = self.config.save_history_record(qimg, (global_rect.x(), global_rect.y(), global_rect.width(), global_rect.height()))
+        if action == "pin":
+            pin = self.create_pin_window(qimg, global_rect.topLeft(), annotations=annotations)
+            # 恢复历史时保留截图当时的标注和遮挡，当前贴图仍可继续编辑。
+            history_image = pin.render_flattened_qimage() if annotations else qimg
+            pin.history_path = self._queue_capture_history(history_image, global_rect)
+            return
+
+        history_path = self._queue_capture_history(qimg, global_rect)
 
         if action == "reference":
-            self.add_to_reference(qimg)
+            self.add_to_reference(qimg, destination=reference_target)
             return
 
         if action == "ocr":
-            self._restore_dock_if_needed()
             dlg = OcrResultDialog("", qimg, self.dock, config=self.config,
-                                 history_path=history_path, auto_start=True)
-            set_dialog_anchor(dlg, global_rect)
-            dlg.exec_()
+                                 history_path=history_path, auto_start=True,
+                                 on_pin_image=lambda image: self.create_pin_window(image, global_rect.topLeft()))
+            self._show_capture_result(dlg, global_rect)
             return
 
         if action == "translate":
             from pro_features import TranslateDialog
             dlg = TranslateDialog(qimg, "", on_pin_image=lambda image: self.create_pin_window(image, global_rect.topLeft()),
                                   parent=self.dock, config=self.config, history_path=history_path)
-            set_dialog_anchor(dlg, global_rect)
-            dlg.exec_()
+            self._show_capture_result(dlg, global_rect)
             return
 
-        if action == "pin":
-            pin = self.create_pin_window(qimg, global_rect.topLeft(), annotations=annotations)
-            pin.history_path = history_path
-        elif action == "copy":
+        if action == "copy":
             QApplication.clipboard().setImage(qimg)
             self.hud_toast.show_toast(
                 "LumiPin (流光贴) · 截图已复制到剪贴板",
@@ -2448,20 +2476,24 @@ class LumiPinController:
             self.search.save_image(qimg, "保存截图",
                 lambda path: self.config.history_store.update(history_path, saved_path=path))
         elif action == "long_shot":
-            if self.active_overlay is not None:
-                self.active_overlay.hide()
-            QApplication.processEvents()
-            dlg = LongShotDialog(global_rect, qimg, None)
-            dlg.finishedLongShot.connect(
-                lambda stitched_img, final_act: self._on_long_shot_finished(stitched_img, global_rect.topLeft(), final_act)
-            )
-            dlg.exec_()
-            self._restore_dock_if_needed()
+            self._capture_transition_pending = True
+            try:
+                if self.active_overlay is not None:
+                    self.active_overlay.hide()
+                QApplication.processEvents()
+                dlg = LongShotDialog(global_rect, qimg, None)
+                dlg.finishedLongShot.connect(
+                    lambda stitched_img, final_act: self._on_long_shot_finished(stitched_img, global_rect.topLeft(), final_act)
+                )
+                dlg.exec_()
+            finally:
+                self._restore_dock_if_needed()
+                self._capture_transition_pending = False
 
     def _on_long_shot_finished(self, stitched_qimg: QImage, pos: QPoint, final_action: str) -> None:
         if stitched_qimg.isNull():
             return
-        history_path = self.config.save_history_record(stitched_qimg, (pos.x(), pos.y(), stitched_qimg.width(), stitched_qimg.height()))
+        history_path = self._queue_capture_history(stitched_qimg, QRect(pos, stitched_qimg.size()))
         if final_action == "pin":
             pin = self.create_pin_window(stitched_qimg, pos)
             pin.history_path = history_path
@@ -2478,18 +2510,25 @@ class LumiPinController:
             self.search.save_image(stitched_qimg, "保存长截图",
                 lambda path: self.config.history_store.update(history_path, saved_path=path))
 
+    def _queue_capture_history(self, image: QImage, rect: QRect) -> str:
+        return self.config.save_history_record(
+            image, rect.getRect(), background=True, on_changed=getattr(self, "_history_changed", None)
+        )
+
     def create_pin_window(
         self,
         qimg: QImage,
         pos: QPoint,
         annotations: Optional[list] = None,
+        *, initial_scale=1.0,
     ) -> PinWindow:
-        pin = PinWindow(qimg, pos, self.config, annotations=annotations)
+        pin = PinWindow(qimg, pos, self.config, annotations=annotations, initial_scale=initial_scale)
         self._register_pin(pin)
         return pin
 
     def _register_pin(self, pin: PinWindow) -> None:
         pin.reference_handler = self.add_to_reference
+        pin.create_pin_handler = self.create_pin_window
         pin.save_handler = lambda image, callback: self.search.save_image(image, "保存贴图", callback)
         pin.save_as_handler = lambda image, callback: self.search.save_image(image, "贴图另存为", callback)
         pin.closed.connect(self._on_pin_closed)
@@ -2509,19 +2548,15 @@ class LumiPinController:
         self.reference_board.activateWindow()
         return self.reference_board
 
-    def add_to_reference(self, image):
+    def add_to_reference(self, image, *, destination=None):
         board = self.show_reference_board()
         try:
-            board.add_image_async(image)
+            board.add_image_async(image, destination=destination)
         except Exception as exc:
             board.status.setText(str(exc))
 
-    def capture_to_reference(self):
-        if self.active_overlay is not None and self.active_overlay.isVisible():
-            return
-        if self.reference_board is not None:
-            self.reference_board.hide()
-        self.start_capture_with_delay(delay_ms=120, auto_reference=True)
+    def capture_to_reference(self, destination=None):
+        self.start_capture_with_delay(delay_ms=120, auto_reference=True, reference_target=destination)
 
     def _restore_reference_after_capture(self, *args):
         if not getattr(self, '_quitting', False):
@@ -2538,57 +2573,109 @@ class LumiPinController:
         对应 F2 / Ctrl+2 剪贴板贴图：
         自动识别剪贴板中的【图像】、【#HEX 颜色代码】或【多行文字】并生成对应的置顶贴图窗！
         """
-        cb = QApplication.clipboard()
-        mime = cb.mimeData()
-        pos = QCursor.pos() - QPoint(S(60), S(40))
-
-        if mime is not None and mime.hasImage():
-            qimg = cb.image()
-            if not qimg.isNull():
-                self.create_pin_window(qimg, pos)
+        cursor = QCursor.pos()
+        pos = cursor - QPoint(S(60), S(40))
+        try:
+            available = MAX_PENDING_BYTES - getattr(self, '_pin_pending_bytes', 0)
+            source = clipboard_pin_input(QApplication.clipboard(), available)
+            if source is not None:
+                if source.text:
+                    self._register_pin(PinWindow.create_from_text(source.text, pos, self.config))
+                elif source.files or source.png or (getattr(self, '_pin_jobs', None) and self._pin_jobs.busy):
+                    if source.queued_bytes > available:
+                        raise ValueError("待处理图片已达内存上限，请稍后再试")
+                    self._queue_pin_image(source, cursor)
+                else:
+                    self.create_pin_window(source.image, pos)
                 return
-
-        text = cb.text().strip() if mime is not None else ""
-        if text:
-            # 如果是本地存在的图片路径，直接加载图片贴图
-            if os.path.isfile(text) and text.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp")):
-                qimg = QImage(text)
-                if not qimg.isNull():
-                    self.create_pin_window(qimg, pos)
-                    return
-            pin = PinWindow.create_from_text(text, pos, self.config)
-            self._register_pin(pin)
+        except (ValueError, RuntimeError) as exc:
+            self.hud_toast.show_toast("无法贴图", str(exc))
             return
 
         # 若剪贴板为空，优先尝试恢复最近一次历史截图贴图；若历史也为空，则生成友好的提示贴图卡片
-        if not self.restore_last_history_pin():
+        if not self.restore_last_history_pin(notify_failure=False):
             tip_text = "LumiPin (流光贴) 贴图已就绪\n当前剪贴板暂无内容，您可以：\n1. 按 F1 框选截图后点击「贴图」\n2. 复制任意图片、文字或 #2563EB 色号后按 F2 贴到桌面"
             pin = PinWindow.create_from_text(tip_text, pos, self.config)
             self._register_pin(pin)
 
-    def pin_from_file(self, filepath: str) -> bool:
-        if os.path.exists(filepath):
-            qimg = QImage(filepath)
-            if not qimg.isNull():
-                pt = QCursor.pos()
-                mon_rc = get_monitor_rect_at(pt.x(), pt.y())
-                pin = self.create_pin_window(qimg, QPoint(mon_rc.x() + S(220), mon_rc.y() + S(160)))
-                pin.source_path = os.path.abspath(filepath)
-                pin.history_path = pin.source_path
-                return True
-        return False
+    def present_pin_images(self, images, cursor):
+        pos = cursor - QPoint(S(60), S(40))
+        if not images[0][0]:
+            self.create_pin_window(images[0][1], pos)
+            return
+        area = get_monitor_rect_at(cursor.x(), cursor.y(), work_area=True)
+        placements = file_pin_layout(images, pos, area)
+        for (path, image), (point, scale) in zip(images, placements):
+            pin = self.create_pin_window(image, point, initial_scale=scale)
+            pin.source_path = path
+            pin.history_path = path
 
-    def restore_last_history_pin(self) -> bool:
-        records = self.config.list_history_records()
+    def _queue_pin_image(self, source, cursor):
+        # 每次 F2 保留按下时的图片与落点，连续贴图按顺序交付。
+        if getattr(self, '_pin_jobs', None) is None:
+            from serial_jobs import SerialJobs
+            self._pin_jobs = SerialJobs(name="LumiPinImages")
+            self._pin_pending_bytes = 0
+        size = source.queued_bytes
+        self._pin_pending_bytes += size
+
+        def ready(images):
+            self.present_pin_images(images, cursor)
+            self._pin_pending_bytes -= size
+
+        def failed(message):
+            self._pin_pending_bytes -= size
+            self.hud_toast.show_toast("无法贴图", message)
+
+        self._pin_jobs.submit(source.load_images, ready, failed)
+
+    def pin_from_file(self, filepath: str) -> bool:
+        # 截图历史可能还在编码。待写的路径和内存快照可以先用于贴图。
+        path = os.path.abspath(filepath)
+        pending = self.config.history_store.pending_image(path)
+        qimg = pending if pending is not None else QImage(path)
+        if qimg.isNull():
+            return False
+        pin = self.create_pin_window(qimg, self._pin_anchor_near_cursor())
+        pin.history_path = path
+        if pending is None:
+            pin.source_path = path
+        return True
+
+    @staticmethod
+    def _pin_anchor_near_cursor() -> QPoint:
+        cursor = QCursor.pos()
+        area = get_monitor_rect_at(cursor.x(), cursor.y(), work_area=True)
+        if area.isEmpty():
+            return cursor
+        return QPoint(area.left() + min(S(220), area.width() // 4),
+                      area.top() + min(S(160), area.height() // 4))
+
+    def restore_last_history_pin(self, *, notify_failure=True) -> bool:
+        records = self.config.list_history_records(include_pending=True)
         for latest in records:
-            img_path = latest.get("image_path", "")
-            rc = latest.get("rect", [200, 150, 300, 200])
-            if img_path and os.path.exists(img_path):
-                qimg = QImage(img_path)
-                if not qimg.isNull():
-                    pin = self.create_pin_window(qimg, QPoint(rc[0], rc[1]))
-                    pin.history_path = img_path
-                    return True
+            img_path = latest["image_path"]
+            pending = latest.get("_image")
+            qimg = pending if pending is not None else QImage(img_path)
+            if qimg.isNull():
+                continue
+            position = None
+            rect = latest.get("rect")
+            if isinstance(rect, (list, tuple)) and len(rect) >= 2:
+                try:
+                    point = QPoint(int(rect[0]), int(rect[1]))
+                except (OverflowError, ValueError, TypeError):
+                    pass
+                else:
+                    if get_monitor_rect_at(point.x(), point.y(), work_area=True).contains(point):
+                        position = point
+            pin = self.create_pin_window(qimg, position if position is not None else self._pin_anchor_near_cursor())
+            pin.history_path = img_path
+            if pending is None:
+                pin.source_path = img_path
+            return True
+        if notify_failure:
+            self.hud_toast.show_toast("没有可恢复的截图", "可在截图历史中查看其他记录。")
         return False
 
     def clear_all_mouse_through(self) -> None:
@@ -2597,6 +2684,12 @@ class LumiPinController:
                 pin.set_mouse_through(False)
 
     def close_all_pins(self) -> None:
+        if getattr(self, 'actions', None) is not None:
+            self.actions.cancel_pending_pin()
+        if getattr(self, '_pin_jobs', None) is not None:
+            self._pin_jobs.close()
+            self._pin_jobs = None
+            self._pin_pending_bytes = 0
         for pin in list(self.pin_windows):
             pin.close_pin()
 
@@ -2753,12 +2846,56 @@ class LumiPinController:
         dlg.exec_()
 
     def quit_app(self, *, restart: bool = False) -> None:
-        if getattr(self, '_reference_quit_pending', False):
+        if getattr(self, '_quit_pending', False):
             return
-        if not self.actions.prepare_quit():
+
+        def restart_block_reason():
+            if self._capture_in_progress():
+                return "截图尚未结束，请完成或取消截图后再重启。"
+            if any(pin.is_editing_mark for pin in self.pin_windows):
+                return "贴图正在标注，请保留需要的内容，按空格结束标注后再重启。"
+            # 截图、选中文字和画布打开的问答窗口有不同的父窗口，统一检查各自的工作状态。
+            if QApplication.instance() is not None:
+                for window in QApplication.topLevelWidgets():
+                    check = getattr(window, 'restart_block_reason', None)
+                    if check and window.isVisible():
+                        reason = check()
+                        if reason:
+                            return reason
+            return ""
+
+        def ready_windows():
+            recorders = ScreenRecorderDialog.open_workspaces()
+            for recorder in recorders:
+                reason = recorder.quit_block_reason()
+                if reason:
+                    self.hud_toast.show_toast("录屏工作台仍在使用", reason, duration_ms=4500)
+                    return None
+            if restart:
+                reason = restart_block_reason()
+                if reason:
+                    self.hud_toast.show_toast("暂未重新启动", reason, duration_ms=4500)
+                    return None
+            return recorders
+
+        if not self.actions.prepare_quit() or ready_windows() is None:
             return
         board = getattr(self, 'reference_board', None)
+
+        def after_image_saves():
+            self._quit_pending = False
+            self.quit_app(restart=restart)
+
         def finish():
+            # 写入画布恢复副本时用户仍能开始新的截图、编辑或录制。
+            recorders = ready_windows()
+            if recorders is None:
+                return
+            if self.search.defer_quit_for_saves(after_image_saves):
+                self._quit_pending = True
+                self.hud_toast.show_toast("正在保存图片", "保存完成后将重新启动" if restart else "保存完成后将退出",
+                                          duration_ms=3000)
+                return
             restart_command = None
             if restart:
                 try:
@@ -2768,12 +2905,16 @@ class LumiPinController:
                     return
             self._restart_command = restart_command
             self._quitting = True
+            for recorder in recorders:
+                recorder.done(QDialog.Rejected)
             self.actions.close()
             self.search.close()
             if hasattr(self, "_theme_watch_timer") and self._theme_watch_timer.isActive():
                 self._theme_watch_timer.stop()
             if hasattr(self, "hud_toast"):
                 self.hud_toast.hide()
+            if hasattr(self, "_ipc_retry_timer"):
+                self._ipc_retry_timer.stop()
             if hasattr(self, "ipc_server") and self.ipc_server.isListening():
                 self.ipc_server.close()
             self.shortcut_mgr.unregister_all()
@@ -2787,14 +2928,14 @@ class LumiPinController:
         if board is None:
             finish()
             return
-        self._reference_quit_pending = True
+        self._quit_pending = True
         def saved():
-            self._reference_quit_pending = False
+            self._quit_pending = False
             # 保存期间可能又启动了动作，仍遵守正在执行任务的退出保护。
             if self.actions.prepare_quit():
                 finish()
         def failed(message):
-            self._reference_quit_pending = False
+            self._quit_pending = False
             self.hud_toast.show_toast("参考画布保存失败", message, duration_ms=4500)
         board.flush_session(saved, failed)
 
@@ -2855,7 +2996,7 @@ def main() -> None:
     import input_hook_client
     input_hook_client.enable_out_of_process()
 
-    controller = LumiPinController(app)
+    controller = LumiPinController(app, listen_for_commands="--selftest" not in sys.argv)
 
     # 仅正常运行时同步，导入模块、测试和 --selftest 不修改系统启动项。
     if "--selftest" not in sys.argv:
@@ -2939,7 +3080,8 @@ def main() -> None:
         print(f"[SelfTest] CaptureOverlay + ActionsBar + ColorPalette 黑白双主题渲染与防截断校验通过: {t_ov_paint:.2f} ms")
         test_ov.close()
 
-        hist_sub = controller.build_history_menu(controller.dock, dark_hud=True)
+        hist_sub = controller.tray_history_menu
+        hist_sub.aboutToShow.emit()
         hist_sub.adjustSize()
         _ = hist_sub.grab()
         hist_sub.close()
@@ -3024,6 +3166,8 @@ def main() -> None:
         QTimer.singleShot(150, controller.quit_app)
 
     exit_code = app.exec_()
+    # 退出或重启前写完本轮已确认的截图。
+    controller.config.history_store.close()
     # 事件循环一结束就释放单实例互斥量：退出时个别后台线程（例如被安全软件挂起的注册表写入）
     # 可能让进程多停留几十秒，这期间重新打开或重新启动都应正常启动新实例。
     _release_instance_mutex()

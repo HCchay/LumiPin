@@ -6,7 +6,7 @@ LumiPin 悬浮动作栏、二级调色板与矢量图标。
 
 import logging
 import math
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 from PyQt5.QtCore import QPoint, QPointF, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import (
     QBrush,
@@ -20,13 +20,17 @@ from PyQt5.QtGui import (
     QPolygonF,
 )
 from PyQt5.QtWidgets import (
+    QApplication,
     QColorDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
     QMenu,
+    QProxyStyle,
     QPushButton,
+    QStyle,
     QToolButton,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -118,6 +122,21 @@ def paint_vector_icon(p: QPainter, icon_name: str, color_hex: str = ICON_COLOR, 
         path.lineTo(15, 14)
         p.drawPath(path)
         p.drawRoundedRect(QRectF(3.5, 7.5, 11, 11), 1.2, 1.2)
+    elif icon_name == "layers":
+        p.drawPolygon(QPolygonF([QPointF(2.5, 7), QPointF(11, 3), QPointF(19.5, 7), QPointF(11, 11)]))
+        for y in (11, 15):
+            p.drawPolyline(QPolygonF([QPointF(2.5, y), QPointF(11, y + 4), QPointF(19.5, y)]))
+    elif icon_name == "ungroup":
+        p.drawRoundedRect(QRectF(3, 3, 7, 7), 1.5, 1.5)
+        p.drawRoundedRect(QRectF(12, 12, 7, 7), 1.5, 1.5)
+        p.drawPolyline(QPolygonF([QPointF(14, 3), QPointF(19, 3), QPointF(19, 8)]))
+        p.drawPolyline(QPolygonF([QPointF(3, 14), QPointF(3, 19), QPointF(8, 19)]))
+    elif icon_name == "trash":
+        p.drawLine(QPointF(3, 6), QPointF(19, 6))
+        p.drawLine(QPointF(8.5, 3), QPointF(13.5, 3))
+        p.drawPolyline(QPolygonF([QPointF(5, 6), QPointF(6, 19), QPointF(16, 19), QPointF(17, 6)]))
+        for x in (9, 13):
+            p.drawLine(QPointF(x, 10), QPointF(x, 15))
     elif icon_name == "rect":
         p.drawRoundedRect(QRectF(3.5, 4.5, 15.0, 13.0), 2.4, 2.4)
     elif icon_name == "ellipse":
@@ -329,6 +348,19 @@ def paint_vector_icon(p: QPainter, icon_name: str, color_hex: str = ICON_COLOR, 
         p.drawLine(QPointF(4.5, 2.2), QPointF(4.5, 6.0))
         p.drawLine(QPointF(16.0, 17.5), QPointF(19.8, 17.5))
         p.drawLine(QPointF(17.5, 16.0), QPointF(17.5, 19.8))
+    elif icon_name == "image_add":
+        p.drawRoundedRect(QRectF(3, 5, 16, 13), 2, 2)
+        p.drawPolyline(QPolygonF([QPointF(4, 16), QPointF(8, 11), QPointF(11, 14), QPointF(14, 11), QPointF(18, 16)]))
+        p.drawPoint(QPointF(14, 8))
+    elif icon_name == "folder_open":
+        p.drawPolyline(QPolygonF([QPointF(3, 17), QPointF(3, 5), QPointF(9, 5), QPointF(11, 7),
+                                  QPointF(18, 7), QPointF(18, 10), QPointF(20, 10), QPointF(17, 17), QPointF(3, 17)]))
+        p.drawPolyline(QPolygonF([QPointF(3, 17), QPointF(6, 10), QPointF(18, 10)]))
+    elif icon_name == "file_new":
+        p.drawPolygon(QPolygonF([QPointF(5, 3), QPointF(13, 3), QPointF(17, 7), QPointF(17, 19), QPointF(5, 19)]))
+        p.drawPolyline(QPolygonF([QPointF(13, 3), QPointF(13, 7), QPointF(17, 7)]))
+        p.drawLine(QPointF(8.5, 12.5), QPointF(13.5, 12.5))
+        p.drawLine(QPointF(11, 10), QPointF(11, 15))
     elif icon_name == "paste_pin":
         p.drawRoundedRect(QRectF(4.5, 5.0, 13.0, 14.0), 2.2, 2.2)
         p.drawRoundedRect(QRectF(8.0, 3.0, 6.0, 3.2), 1.2, 1.2)
@@ -1082,6 +1114,13 @@ class PalettePillButton(QPushButton):
         p.end()
 
 
+class _ScrollableMenuStyle(QProxyStyle):
+    def styleHint(self, hint, option=None, widget=None, returnData=None):
+        if hint == QStyle.SH_Menu_Scrollable:
+            return 1
+        return super().styleHint(hint, option, widget, returnData)
+
+
 class MacVectorMenu(QMenu):
     """
     100% 纯矢量绘制的 Apple HUD 弹出菜单（支持深色/浅色双主题自适应，用于系统托盘、贴图右键菜单、动作栏更多菜单）：
@@ -1089,9 +1128,14 @@ class MacVectorMenu(QMenu):
     - 菜单项图标、勾选标记（check）、子菜单箭头（chevron_right）与右侧快捷键键帽徽章全部由 QPainter 纯矢量直出。
     """
 
-    def __init__(self, title: str = "", parent: Optional[QWidget] = None):
+    def __init__(self, title: str = "", parent: Optional[QWidget] = None, *, animate: bool = True,
+                 compact: bool = False, populate: Optional[Callable[["MacVectorMenu"], None]] = None):
         super().__init__(title, parent)
+        self._animate = animate
         self._shadow_pad = S(10)
+        style = _ScrollableMenuStyle()
+        style.setParent(self)
+        self.setStyle(style)
         self.setWindowFlags(
             Qt.Popup
             | Qt.FramelessWindowHint
@@ -1099,6 +1143,17 @@ class MacVectorMenu(QMenu):
         )
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setFont(make_font(12))
+        self._row_pad = S(6 if compact else 7)
+        self._scroll_reserve = 0
+        self._tight_rows = False
+        self._popup_point = None
+        self._apply_row_padding(self._row_pad)
+        if populate is not None:
+            # 截图历史等动态菜单要先刷新数据，再测量这一轮的行数和尺寸。
+            self.aboutToShow.connect(lambda: populate(self))
+        self.aboutToShow.connect(self._fit_work_area)
+
+    def _apply_row_padding(self, row_pad: int) -> None:
         p = self._shadow_pad
         self.setStyleSheet(
             f"""
@@ -1110,7 +1165,7 @@ class MacVectorMenu(QMenu):
                 font-size: {FS(12)}px;
             }}
             QMenu::item {{
-                padding: {S(7)}px {S(28)}px {S(7)}px {S(34)}px;
+                padding: {row_pad}px {S(28)}px {row_pad}px {S(34)}px;
                 margin: {S(1)}px {S(4)}px;
                 border-radius: {S(7)}px;
                 background: transparent;
@@ -1124,9 +1179,83 @@ class MacVectorMenu(QMenu):
             """
         )
 
+    def _popup_screen(self, *, positioned=False):
+        # Windows 上新建菜单的 HWND 可能到显示后才更新所属屏幕。跨屏画布以点击位置为准。
+        screen = self.screen()
+        point = self._popup_point
+        if point is None:
+            # Qt 内部弹出的子菜单没有显式落点，排版时参考父菜单，显示时采用 Qt 的实际位置。
+            if positioned:
+                point = self.geometry().center()
+            elif isinstance(self.parentWidget(), QMenu):
+                point = self.parentWidget().geometry().center()
+        if point is not None and not screen.geometry().contains(point):
+            return QApplication.screenAt(point) or screen
+        return screen
+
+    def _fit_work_area(self) -> None:
+        # Qt 5 在弹出前按整屏决定是否滚动。事后只缩小窗口会让任务栏占用的几行无法访问。
+        self._scroll_reserve = 0
+        screen = self._popup_screen()
+        available = screen.availableGeometry().height()
+        height = super().sizeHint().height()
+        if height <= available:
+            return
+        rows = sum(a.isVisible() and not a.isSeparator() for a in self.actions())
+        if not rows:
+            return
+        pad = self._row_pad - math.ceil((height - available) / (2 * rows))
+        if pad >= S(2):
+            self._tight_rows = True
+            self._apply_row_padding(pad)
+        elif height <= screen.geometry().height():
+            # 保留文字和图标的点击空间。仅在 Qt 计算弹出布局时把任务栏计入所需高度。
+            self._scroll_reserve = screen.geometry().height() - available
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        if self._scroll_reserve:
+            hint.setHeight(hint.height() + self._scroll_reserve)
+        return hint
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        if self._tight_rows:
+            self._tight_rows = False
+            self._apply_row_padding(self._row_pad)
+
     def showEvent(self, event) -> None:
+        self._scroll_reserve = 0
         super().showEvent(event)
-        animate_window_entrance(self, slide_dy=S(6), duration_ms=160, spring=False)
+        # Windows 上跨屏移动可能同步回写尚未显示的 HWND 的 100×30 初始尺寸。
+        # 先记住完整尺寸，用它避开任务栏，移动结束后再定尺寸，确保首帧有内容。
+        area = self._popup_screen(positioned=True).availableGeometry()
+        size = self.size().expandedTo(self.sizeHint()).boundedTo(area.size())
+        self.move(max(area.left(), min(self.x(), area.right() + 1 - size.width())),
+                  max(area.top(), min(self.y(), area.bottom() + 1 - size.height())))
+        self.resize(size)
+        if self._animate:
+            animate_window_entrance(self, slide_dy=0, duration_ms=160, spring=False)
+
+    def popup(self, pos, atAction=None):
+        self._popup_point = QPoint(pos)
+        try:
+            return super().popup(pos, atAction)
+        finally:
+            self._popup_point = None
+
+    def exec_(self, *args):
+        self._popup_point = QPoint(args[0]) if args and isinstance(args[0], QPoint) else None
+        # Qt 的菜单特效会先显示临时的裁切窗口。透明菜单用完整尺寸绘制，入场由 showEvent 控制。
+        animate = QApplication.isEffectEnabled(Qt.UI_AnimateMenu)
+        if animate:
+            QApplication.setEffectEnabled(Qt.UI_AnimateMenu, False)
+        try:
+            return super().exec_(*args)
+        finally:
+            self._popup_point = None
+            if animate:
+                QApplication.setEffectEnabled(Qt.UI_AnimateMenu, True)
 
     def add_vector_action(
         self,
@@ -1170,29 +1299,53 @@ class MacVectorMenu(QMenu):
         normal_fg_hex = "#F5F5F7" if dark else "#1D1D1F"
         muted_hex = "#98989D" if dark else "#6E6E73"
 
-        active_act = self.activeAction()
-        for act in self.actions():
-            if not act.isVisible():
-                continue
-            geo = self.actionGeometry(act)
-            if geo.isEmpty():
-                continue
+        rows = []
+        for action in self.actions():
+            if action.isVisible():
+                rect = self.actionGeometry(action)
+                if not rect.isEmpty():
+                    # 长标题可能把 Qt 的逻辑行撑到屏幕外，右侧键帽仍须画在可见菜单内。
+                    rect.setWidth(min(rect.width(), self.width() - 2 * rect.left()))
+                    rows.append((action, QRectF(rect)))
+        style = self.style()
+        margin = (style.pixelMetric(QStyle.PM_MenuVMargin, None, self)
+                  + style.pixelMetric(QStyle.PM_MenuPanelWidth, None, self))
+        viewport = QRectF(self.rect()).adjusted(0.0, margin, 0.0, -margin)
+        if rows:
+            scroller_height = style.pixelMetric(QStyle.PM_MenuScrollerHeight, None, self)
+            # Qt 负责滚轮、键盘和滚动区域命中。绘制裁到同一可见区域，给上下箭头留出空间。
+            p.setPen(QPen(QColor(muted_hex), SF(1.4), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            for edge, offset in ((viewport.top(), 1), (viewport.bottom(), -1)):
+                has_more = rows[0][1].top() < edge if offset > 0 else rows[-1][1].bottom() > edge
+                if not has_more:
+                    continue
+                x = viewport.center().x()
+                y = edge + offset * scroller_height / 2
+                p.drawPolyline(QPolygonF([
+                    QPointF(x - SF(4), y + offset * SF(2)),
+                    QPointF(x, y - offset * SF(2)),
+                    QPointF(x + SF(4), y + offset * SF(2)),
+                ]))
+                if offset > 0:
+                    viewport.setTop(edge + scroller_height)
+                else:
+                    viewport.setBottom(edge - scroller_height)
 
+        p.setClipRect(viewport)
+        active_act = self.activeAction()
+        for act, row in rows:
+            if not viewport.intersects(row):
+                continue
             if act.isSeparator():
-                y = float(geo.center().y()) + 0.5
+                y = row.center().y()
                 p.setPen(QPen(sep_col, 1.0))
                 p.drawLine(
-                    QPointF(card_rc.left() + S(12), y),
-                    QPointF(card_rc.right() - S(12), y),
+                    QPointF(row.left() + S(6), y),
+                    QPointF(row.right() - S(6), y),
                 )
                 continue
 
-            item_rc = QRectF(
-                card_rc.left() + S(5),
-                float(geo.top()) + 1.0,
-                card_rc.width() - S(10),
-                max(18.0, float(geo.height()) - 2.0),
-            )
+            item_rc = row.adjusted(-S(1), 1.0, S(1), -1.0)
             enabled = act.isEnabled()
             hovered = (act == active_act) and enabled
             is_danger = bool(act.property("danger"))
@@ -1254,7 +1407,19 @@ class MacVectorMenu(QMenu):
                 item_rc.width() - S(42),
                 item_rc.height(),
             )
-            draw_aligned_text(p, text_rc, title_txt)
+            sc_rc = None
+            if act.menu() is not None:
+                text_rc.setRight(item_rc.right() - S(23))
+            elif shortcut_txt:
+                sc_font = make_font(10, bold=True, mono=True)
+                sc_w = QFontMetrics(sc_font, p.device()).horizontalAdvance(shortcut_txt) + SF(12.0)
+                sc_h = min(SF(19.0), item_rc.height() - SF(6.0))
+                if sc_w + S(40) <= text_rc.width():
+                    sc_rc = QRectF(item_rc.right() - S(8) - sc_w, item_rc.center().y() - sc_h * .5, sc_w, sc_h)
+                    text_rc.setRight(sc_rc.left() - S(8))
+            # 保留首尾以辨别带相同前缀的截图名称，原始动作及其文件路径不变。
+            shown = p.fontMetrics().elidedText(title_txt, Qt.ElideMiddle, max(0, int(text_rc.width())))
+            draw_aligned_text(p, text_rc, shown)
 
             # 3. 右侧子菜单矢量箭头或快捷键胶囊键帽
             if act.menu() is not None:
@@ -1267,19 +1432,9 @@ class MacVectorMenu(QMenu):
                 )
                 arr_col = "#FFFFFF" if hovered else muted_hex
                 paint_vector_icon(p, "chevron_right", arr_col, arr_rc)
-            elif shortcut_txt:
-                sc_font = make_font(10, bold=True, mono=True)
+            elif sc_rc is not None:
                 p.setFont(sc_font)
-                fm = p.fontMetrics()
-                sc_w = float(fm.horizontalAdvance(shortcut_txt)) + SF(12.0)
-                sc_h = min(SF(19.0), item_rc.height() - SF(6.0))
-                sc_rc = QRectF(
-                    item_rc.right() - S(8) - sc_w,
-                    item_rc.center().y() - sc_h * 0.5,
-                    sc_w,
-                    sc_h,
-                )
-                sc_r = min(SF(5.0), sc_h * 0.5)
+                sc_r = min(SF(5.0), sc_rc.height() * 0.5)
                 sc_path = QPainterPath()
                 sc_path.addRoundedRect(sc_rc, sc_r, sc_r)
                 if hovered:
@@ -1319,6 +1474,7 @@ class ColorPalette(QWidget):
     mosaicModeChanged = pyqtSignal(str)
     subToolChanged = pyqtSignal(str)
     watermarkTextChanged = pyqtSignal(str)
+    textBackgroundChanged = pyqtSignal(str)
 
     def __init__(self, palette_colors: List[str], default_color: str = "#ff453a", parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -1327,6 +1483,7 @@ class ColorPalette(QWidget):
         self.current_color = default_color
         self.current_width = 4
         self.is_filled = False
+        self.text_background = "none"
         self.mosaic_mode = "pixelate"
         self.arrow_subtool = "arrow"  # "arrow" | "line"
         self.mosaic_subtool = "mosaic_brush"  # "mosaic_brush" | "mosaic_rect"
@@ -1350,14 +1507,17 @@ class ColorPalette(QWidget):
         if self._last_dark != is_dark_mode():
             self.apply_theme()
         super().showEvent(event)
-        animate_window_entrance(self, slide_dy=S(6), duration_ms=160, spring=False)
+        animate_window_entrance(self, slide_dy=0, duration_ms=160, spring=False)
 
     def _init_ui(self) -> None:
         self.apply_theme()
         pad = self.shadow_pad
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(pad + S(8), pad + S(5), pad + S(8), pad + S(5))
+        root = QVBoxLayout(self)
+        root.setContentsMargins(pad + S(8), pad + S(5), pad + S(8), pad + S(5))
+        root.setSpacing(S(4))
+        layout = QHBoxLayout()
         layout.setSpacing(S(5))
+        root.addLayout(layout)
 
         # 1. 粗细档位按钮 (小 2px / 中 4px / 大 8px)
         for w_val, dot_r, tip in [
@@ -1405,6 +1565,42 @@ class ColorPalette(QWidget):
         layout.addWidget(self.more_btn)
 
         self._refresh_color_styles()
+        self._controls = [layout.itemAt(index).widget() for index in range(layout.count())]
+        self._rows = [layout]
+        self._packed_controls = None
+
+    def fit_width(self, width):
+        root = self.layout()
+        margins = root.contentsMargins()
+        available = width - margins.left() - margins.right()
+        gap = S(5)
+        rows = [[]]
+        used = 0
+        for widget in self._controls:
+            if widget.isHidden():
+                continue
+            if rows[-1] and used + gap + widget.width() > available:
+                rows.append([])
+                used = 0
+            used += widget.width() + (gap if rows[-1] else 0)
+            rows[-1].append(widget)
+        if rows != self._packed_controls:
+            self._packed_controls = rows
+            for row in self._rows:
+                while row.count():
+                    row.takeAt(0)
+                root.removeItem(row)
+                row.deleteLater()
+            self._rows = []
+            for widgets in rows:
+                row = QHBoxLayout()
+                row.setSpacing(gap)
+                for widget in widgets:
+                    row.addWidget(widget)
+                row.addStretch()
+                root.addLayout(row)
+                self._rows.append(row)
+        self.adjustSize()
 
     def _set_pill_text(self, btn: PalettePillButton, text: str, icon_name: str = "") -> None:
         """设置胶囊按钮纯矢量特效图标与文案，并按实际像素宽度预留安全内边距"""
@@ -1456,6 +1652,11 @@ class ColorPalette(QWidget):
             self._set_pill_text(self.sub_shape_btn, "矩形框打码", icon_name="rect")
             self.sub_shape_btn.setToolTip("切换【自由画笔涂抹】与【矩形框区域打码】")
             self.sub_shape_btn.setChecked(tool_name == "mosaic_rect")
+        elif tool_name == "text":
+            self.mode_btn.setVisible(True)
+            self.mode_btn.setCheckable(False)
+            self.set_text_background(self.text_background)
+            self.mode_btn.setToolTip("点击切换：无底色 → 气泡底 → 深色底。气泡使用所选颜色，文字自动适配黑白。")
         elif tool_name == "watermark":
             self.mode_btn.setVisible(True)
             self.mode_btn.setCheckable(False)
@@ -1480,7 +1681,11 @@ class ColorPalette(QWidget):
 
     def _on_mode_btn_clicked(self, checked: bool) -> None:
         txt = self.mode_btn.text()
-        if txt == "半透填充":
+        if txt in ("文字无底", "气泡底", "深色底"):
+            modes = ('none', 'solid', 'dark')
+            self.set_text_background(modes[(modes.index(self.text_background)+1) % len(modes)])
+            self.textBackgroundChanged.emit(self.text_background)
+        elif txt == "半透填充":
             self.is_filled = checked
             self.fillToggled.emit(checked)
         elif txt == "直线模式":
@@ -1504,6 +1709,12 @@ class ColorPalette(QWidget):
             text, ok = QInputDialog.getText(self.window(), "设置防伪水印文字", "请输入水印内容：")
             if ok and text.strip():
                 self.watermarkTextChanged.emit(text.strip())
+
+    def set_text_background(self, mode: str) -> None:
+        self.text_background = mode if mode in ('none', 'solid', 'dark') else 'none'
+        label = {'none': '文字无底', 'solid': '气泡底', 'dark': '深色底'}[self.text_background]
+        self._set_pill_text(self.mode_btn, label, icon_name='callout' if self.text_background == 'solid' else 'highlight')
+        self.adjustSize()
 
     def _on_sub_shape_clicked(self, checked: bool) -> None:
         self.mosaic_subtool = "mosaic_rect" if checked else "mosaic_brush"
@@ -1552,6 +1763,8 @@ class ActionsBar(QWidget):
         self.active_tool: Optional[str] = None
         self.tool_buttons: Dict[str, ToolButton] = {}
         self.advanced_menu: Optional[MacVectorMenu] = None
+        self._overflow_buttons = ()
+        self._visible_controls = None
         self._last_dark: Optional[bool] = None
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self._init_ui()
@@ -1568,7 +1781,7 @@ class ActionsBar(QWidget):
         if self._last_dark != is_dark_mode():
             self.apply_theme()
         super().showEvent(event)
-        animate_window_entrance(self, slide_dy=S(6), duration_ms=165, spring=False)
+        animate_window_entrance(self, slide_dy=0, duration_ms=165, spring=False)
 
     def _init_ui(self) -> None:
         self.setStyleSheet(get_adaptive_tooltip_qss())
@@ -1578,9 +1791,9 @@ class ActionsBar(QWidget):
         layout.setSpacing(S(3))
 
         # 左侧拖拽握把
-        grip = MoveGripHandle(self)
-        grip.dragged.connect(self.barDragged.emit)
-        layout.addWidget(grip)
+        self.grip = MoveGripHandle(self)
+        self.grip.dragged.connect(self.barDragged.emit)
+        layout.addWidget(self.grip)
 
         # 标注工具全集（保持 self.tool_buttons 完整以兼容数字快捷键 1~9 与自动化测试）
         all_drawing_tools = [
@@ -1655,9 +1868,11 @@ class ActionsBar(QWidget):
                 t_act.setData(t_name)
                 t_act.triggered.connect(lambda checked=False, tn=t_name: self.select_tool_programmatically(tn))
 
-            self.more_button = ToolButton("more", "更多工具：表格识别、数学公式、扫码、放大镜、水印", parent=self)
-            self.more_button.clicked.connect(self._open_advanced_menu)
-            layout.addWidget(self.more_button)
+        self.more_button = ToolButton("more", "更多标注与截图工具", parent=self)
+        self.more_button.setAccessibleName("更多工具")
+        self.more_button.clicked.connect(self._open_advanced_menu)
+        layout.addWidget(self.more_button)
+        self.more_button.setVisible(not self.compact_mode)
 
         layout.addWidget(ActionsGapLine(self))
 
@@ -1674,16 +1889,16 @@ class ActionsBar(QWidget):
             pin_btn.clicked.connect(lambda checked=False: self.actionTriggered.emit("pin"))
             layout.addWidget(pin_btn)
 
-        save_btn = ToolButton(
+        self.save_button = ToolButton(
             "save",
             "保存图片 (Ctrl+S) | 保存编码预览与 PDF 选项 (Ctrl+Shift+S)",
             checkable=False,
             parent=self,
         )
-        save_btn.clicked.connect(lambda checked=False: self.actionTriggered.emit("save"))
-        layout.addWidget(save_btn)
+        self.save_button.clicked.connect(lambda checked=False: self.actionTriggered.emit("save"))
+        layout.addWidget(self.save_button)
 
-        copy_btn = ToolButton(
+        self.copy_button = ToolButton(
             "copy",
             "复制到剪贴板并完成 (Enter / 双击选区)",
             checkable=False,
@@ -1691,26 +1906,78 @@ class ActionsBar(QWidget):
             label_text="复制",
             variant="primary",
         )
-        copy_btn.clicked.connect(lambda checked=False: self.actionTriggered.emit("copy"))
-        layout.addWidget(copy_btn)
+        self.copy_button.clicked.connect(lambda checked=False: self.actionTriggered.emit("copy"))
+        layout.addWidget(self.copy_button)
 
-        close_btn = ToolButton(
+        self.close_button = ToolButton(
             "close",
             "取消并退出截图 (Esc / 右键)",
             checkable=False,
             parent=self,
             variant="danger",
         )
-        close_btn.clicked.connect(lambda checked=False: self.actionTriggered.emit("close"))
-        layout.addWidget(close_btn)
+        self.close_button.clicked.connect(lambda checked=False: self.actionTriggered.emit("close"))
+        layout.addWidget(self.close_button)
+
+        self._bar_widgets = tuple(layout.itemAt(index).widget() for index in range(layout.count()))
+        self._bar_buttons = {widget.icon_name: widget for widget in self._bar_widgets if isinstance(widget, ToolButton)}
+        self._full_width = layout.sizeHint().width()
 
         self.apply_theme()
         self.adjustSize()
 
+    def fit_width(self, width):
+        if width >= self._full_width:
+            visible = set(self._bar_widgets)
+            if self.compact_mode:
+                visible.remove(self.more_button)
+            self._overflow_buttons = ()
+        else:
+            visible = {self.grip, self.more_button, self.save_button, self.copy_button, self.close_button}
+            layout = self.layout()
+            margins = layout.contentsMargins()
+            gap = layout.spacing()
+            available = width - margins.left() - margins.right() - sum(widget.width() for widget in visible)
+            available -= (len(visible) - 1) * gap
+            priority = (self.active_tool, 'ocr', 'pin', 'rect', 'arrow', 'text', 'translate', 'undo', 'redo')
+            for name in priority:
+                button = self._bar_buttons.get(name)
+                if button is not None and button not in visible and button.width() + gap <= available:
+                    visible.add(button)
+                    available -= button.width() + gap
+            self._overflow_buttons = tuple(widget for widget in self._bar_widgets
+                                           if isinstance(widget, ToolButton) and widget not in visible)
+        if visible != self._visible_controls:
+            self._visible_controls = visible
+            for widget in self._bar_widgets:
+                widget.setVisible(widget in visible)
+        self.adjustSize()
+
+    @property
+    def drag_cursor_position(self):
+        return self.grip._drag_last_global
+
     def _open_advanced_menu(self) -> None:
+        point = self.more_button.mapToGlobal(self.more_button.rect().bottomLeft())
+        if not self._overflow_buttons:
+            if self.advanced_menu is not None:
+                self.advanced_menu.exec_(point)
+            return
+
+        menu = MacVectorMenu(parent=self, animate=False)
+        for button in self._overflow_buttons:
+            title = button.toolTip().split(' | ', 1)[0]
+            action = menu.add_vector_action(title, icon_name=button.icon_name,
+                                            checkable=button.isCheckable(), checked=button.isChecked())
+            action.setEnabled(button.isEnabled())
+            action.triggered.connect(button.click)
         if self.advanced_menu is not None:
-            self.apply_theme()
-            self.advanced_menu.exec_(self.more_button.mapToGlobal(self.more_button.rect().bottomLeft()))
+            menu.addSeparator()
+            menu.addActions(self.advanced_menu.actions())
+        try:
+            menu.exec_(point)
+        finally:
+            menu.deleteLater()
 
     def paintEvent(self, event) -> None:
         if self._last_dark != is_dark_mode():

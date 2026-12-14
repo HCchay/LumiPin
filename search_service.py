@@ -6,10 +6,11 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import threading
 
 from PyQt5.QtCore import QObject, pyqtSignal
-from search_core.engine import FileSearchEngine
+from search_core.engine import FileSearchEngine, ResultCategory, SearchResultItem
 from search_core.live_index import LiveIndex
 from search_core.index_migration import MigratingGlobalIndex as GlobalFileIndex
 from search_core.interop import FileAppPluginHost
@@ -32,6 +33,22 @@ DEFAULT_SEARCH = {
     "double_ctrl": True, "hotkey": "Ctrl+Alt+Space",
     "explorer_menu": True, "dialog_follow": True,
 }
+
+
+def literal_path(query: str) -> str | None:
+    """识别可直接检查的完整路径，兼容资源管理器复制时附带的引号。"""
+    text = query.strip()
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        text = text[1:-1]
+    path = Path(text)
+    if not path.is_absolute() or "\0" in text:
+        return None
+    if os.name == "nt":
+        _, tail = os.path.splitdrive(text)
+        # 保留带 ext: 等过滤词的普通搜索，并避开 Windows 设备路径。
+        if path.drive.startswith("\\\\.\\") or any(char in tail for char in '<>:"|?*\r\n'):
+            return None
+    return os.path.normpath(text)
 
 
 def validate_settings(data):
@@ -104,6 +121,7 @@ class SearchService(QObject):
         self._query_cancel = threading.Event()
         self.opened_folders = []
         self._query_pool = ThreadPoolExecutor(1, thread_name_prefix="LumiSearchQuery")
+        self._path_pool = ThreadPoolExecutor(2, thread_name_prefix="LumiPath")
         self._maintenance = ThreadPoolExecutor(1, thread_name_prefix="LumiSearchIndex")
         self._ocr_pool = ThreadPoolExecutor(1, thread_name_prefix="LumiHistoryOCR")
         self._ocr_future = None
@@ -186,18 +204,43 @@ class SearchService(QObject):
             self.liveNotificationFailed.emit()
 
     def search(self, token, query, folders_only=False, refresh_context=False, scope="files"):
+        path = literal_path(query) if folders_only or scope == "files" else None
+        if path is not None:
+            self.search_path(token, path, folders_only)
+        else:
+            self._submit_query(self._query_pool, self._search, token, query, folders_only, refresh_context, scope)
+
+    def search_path(self, token, path, folders_only):
+        self._submit_query(self._path_pool, self._search_path, token, path, folders_only)
+
+    def _submit_query(self, pool, operation, *args):
         if self.closed.is_set():
             return
         if self._future:
             self._future.cancel()
         self._query_cancel.set()
         self._query_cancel = threading.Event()
-        self._future = self._query_pool.submit(self._search, token, query, folders_only, refresh_context, scope, self._query_cancel)
+        self._future = pool.submit(operation, *args, self._query_cancel)
+
+    def _search_path(self, token, path, folders_only, cancel):
+        if cancel.is_set() or self.closed.is_set():
+            return
+        items = []
+        try:
+            info = os.stat(path)
+        except (OSError, ValueError):
+            info = None
+        is_dir = info is not None and stat.S_ISDIR(info.st_mode)
+        if is_dir or (not folders_only and info is not None and stat.S_ISREG(info.st_mode)):
+            items.append(SearchResultItem(title=Path(path).name or path, subtitle=path, path=path,
+                                          category=ResultCategory.FOLDER if is_dir else ResultCategory.FILE,
+                                          is_dir=is_dir, size=info.st_size, mtime=info.st_mtime))
+        if not (cancel.is_set() or self.closed.is_set()):
+            self.resultsReady.emit(token, items)
 
     def _search(self, token, query, folders_only, refresh_context, scope="files", cancel=None):
         try:
             if not folders_only and (scope == "tools" or query.lstrip().startswith(">")):
-                from search_core.engine import SearchResultItem, ResultCategory
                 terms = query.lstrip().lstrip(">").casefold().split()
                 items = [SearchResultItem(title, detail, "lumipin:" + command,
                          ResultCategory.COMMAND, action_type="lumipin_command", extra_data=command)
@@ -207,15 +250,19 @@ class SearchService(QObject):
                     self.resultsReady.emit(token, items)
                 return
             if not folders_only and scope == "history":
-                from search_core.engine import SearchResultItem, ResultCategory
                 items = []
-                for rec in self.history.search(query):
-                    detail = f'{rec.get("datetime", "")} · {rec.get("width", 0)} × {rec.get("height", 0)}'
-                    detail += " · 已识字" if rec.get("ocr_text") else " · 可识字后搜索内容"
-                    items.append(SearchResultItem(rec.get("title") or "截图 " + rec.get("datetime", ""),
+                for rec in self.history.search(query, include_pending=True):
+                    date = str(rec.get("datetime") or "")
+                    text = str(rec.get("ocr_text") or "")
+                    pending = "_image" in rec
+                    detail = f'{date} · {rec.get("width", 0)} × {rec.get("height", 0)}'
+                    if pending:
+                        detail += " · 保存中"
+                    detail += " · 已识字" if text else " · 可识字后搜索内容"
+                    items.append(SearchResultItem(str(rec.get("title") or f"截图 {date}".rstrip()),
                         detail, rec["image_path"], ResultCategory.FILE,
                         action_type="history_pin", is_pinned=bool(rec.get("keep")),
-                        extra_data=rec.get("ocr_text", "")))
+                        extra_data=text, file_pending=pending))
                 if not self.closed.is_set():
                     self.resultsReady.emit(token, items)
                 return
@@ -232,15 +279,10 @@ class SearchService(QObject):
             if folders_only:
                 items = [item for item in items if item.is_dir and os.path.isdir(item.path)]
                 # 显式根目录也可以作为保存目标；原引擎不把根本身放入索引。
-                from search_core.engine import SearchResultItem, ResultCategory
-                roots = [str(p) for p in self.engine.custom_roots]
-                raw_path = query.strip().strip('"')
-                if os.path.isabs(raw_path) and os.path.isdir(raw_path):
-                    roots.insert(0, raw_path)
                 existing = {os.path.normcase(i.path) for i in items}
-                for path in roots:
+                for path in map(str, self.engine.custom_roots):
                     if os.path.isdir(path) and os.path.normcase(path) not in existing and (
-                            not query or query.lower() in path.lower() or path == raw_path):
+                            not query or query.lower() in path.lower()):
                         items.insert(0, SearchResultItem(title=Path(path).name or path,
                             subtitle=path, path=path, category=ResultCategory.FOLDER, score=0, is_dir=True))
                         existing.add(os.path.normcase(path))
@@ -265,7 +307,9 @@ class SearchService(QObject):
         try:
             from PyQt5.QtGui import QImage
             from recognition_service import recognize_image
-            image = QImage(path)
+            image = self.history.pending_image(path)
+            if image is None:
+                image = QImage(path)
             if image.isNull():
                 raise ValueError("截图已不可用")
             text, _ = recognize_image(image, cancel=self.closed)
@@ -293,6 +337,7 @@ class SearchService(QObject):
         if self.live:
             self.live.stop_event.set()
         self._query_pool.shutdown(wait=False, cancel_futures=True)
+        self._path_pool.shutdown(wait=False, cancel_futures=True)
         self._ocr_pool.shutdown(wait=False, cancel_futures=True)
         # 保留已开始的停止清理，避免 Qt 主线程等待磁盘扫描。
         self._maintenance.submit(self._stop_watchers)

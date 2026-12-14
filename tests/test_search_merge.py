@@ -7,23 +7,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sqlite3
 import json
 from contextlib import closing
+from dataclasses import replace
 import tempfile
+import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 # 与生产入口一致：先加载 ONNX，再加载 Qt 的 Windows DLL。
 import main
 from PyQt5.QtCore import QPoint, Qt, QRect
 from PyQt5.QtGui import QImage, QColor
-from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtTest import QSignalSpy, QTest
+from PyQt5.QtWidgets import QApplication, QFileDialog, QWidget
 from config_manager import ConfigManager
 from legacy_import import LEGACY_SEARCH_DATABASE, LEGACY_CONFIG_NAME, LEGACY_VERSION, LEGACY_WATERMARK
-from search_core.engine import FileSearchEngine
+from search_core.engine import FileSearchEngine, ResultCategory, SearchResultItem
 from search_core.live_index import LiveIndex
-from search_service import validate_settings, migrate_search
+from search_service import literal_path, validate_settings, migrate_search
 from search_hub import SearchHub, save_image_atomic
 from ui_theme import set_theme_mode
 
@@ -38,6 +40,7 @@ class HistoryTests(unittest.TestCase):
         self.image.fill(QColor("#0071e3"))
 
     def tearDown(self):
+        self.store.close()
         self.tmp.cleanup()
 
     def save(self, limit=25):
@@ -76,6 +79,27 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(len(self.store.records()), 1)
         self.assertFalse(list(self.store.directory.glob("*.tmp")))
 
+    def test_failed_background_write_does_not_prevent_later_capture_from_saving(self):
+        original = self.save()
+        write = self.store._write
+        failures = iter((True, False))
+
+        def write_record(path, record):
+            if next(failures):
+                raise OSError("模拟历史元数据写入失败")
+            write(path, record)
+
+        with patch.object(self.store, "_write", side_effect=write_record), self.assertLogs(level="WARNING"):
+            failed = self.store.enqueue(self.image, (0, 0, 80, 50), 0)
+            saved = self.store.enqueue(self.image, (0, 0, 80, 50), 25)
+            self.image.fill(QColor("red"))
+            self.store.close()
+        self.assertFalse(Path(failed).exists())
+        self.assertEqual(QImage(saved).pixelColor(0, 0), QColor("#0071e3"))
+        self.assertEqual({record["image_path"] for record in self.store.records(include_pending=True)},
+                         {original, saved})
+        self.assertFalse(list(self.store.directory.glob("*.tmp")))
+
     def test_same_millisecond_capture_and_invalid_metadata(self):
         with patch("history_store.time.time", return_value=1000):
             paths = [self.save() for _ in range(3)]
@@ -83,6 +107,18 @@ class HistoryTests(unittest.TestCase):
         (self.store.directory / "broken.his.json").write_text("{")
         (self.store.directory / "array.his.json").write_text("[]")
         self.assertEqual(len(self.store.records()), 3)
+
+    def test_invalid_timestamps_do_not_hide_readable_screenshots(self):
+        original = self.save()
+        for name, timestamp in (("overflow", 10 ** 400), ("nan", "NaN"), ("infinite", "Inf")):
+            image = self.store.directory / (name + ".png")
+            self.image.save(str(image))
+            image.with_suffix(".his.json").write_text(json.dumps({
+                "timestamp": timestamp, "image_path": str(image), "title": name,
+            }), encoding="utf-8")
+        records = self.store.records()
+        self.assertEqual(records[0]["image_path"], original)
+        self.assertEqual({record.get("title") for record in records[1:]}, {"overflow", "nan", "infinite"})
 
 class BrandingMigrationTests(unittest.TestCase):
     def test_old_config_migrates_once_without_losing_preferences(self):
@@ -127,6 +163,33 @@ class BrandingMigrationTests(unittest.TestCase):
 
 
 class CoreTests(unittest.TestCase):
+    def test_cancelled_shell_action_during_path_check_skips_native_dispatch(self):
+        from search_core.interop import ShellInterop
+        from task_control import TaskCancelled
+
+        for action in (ShellInterop.open_folder_and_select_item, ShellInterop.execute_item):
+            with self.subTest(action=action.__name__):
+                cancel = threading.Event()
+
+                def finish_path_check(_):
+                    cancel.set()
+                    return True
+
+                with patch("search_core.interop.os.path.exists", side_effect=finish_path_check), \
+                        patch("search_core.interop.ole32.CoInitialize") as initialize, \
+                        patch("search_core.interop.os.startfile") as opened:
+                    with self.assertRaises(TaskCancelled):
+                        action(str(self.file), cancel=cancel)
+                    initialize.assert_not_called()
+                    opened.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows 目录路径")
+    def test_literal_path_accepts_quoted_drive_and_unc_paths(self):
+        self.assertEqual(literal_path('"C:/UI 素材/截图/"'), r"C:\UI 素材\截图")
+        self.assertEqual(literal_path(r'"\\server\share\UI 素材\参考图.png"'), r"\\server\share\UI 素材\参考图.png")
+        for text in ("C:截图", r"\截图", "folder:素材", "素材", r"C:\素材\ ext:png"):
+            self.assertIsNone(literal_path(text))
+
     def test_event_number_finds_matching_names_and_related_files_in_folder(self):
         folder = self.root/'Event168'
         folder.mkdir()
@@ -320,6 +383,108 @@ class CoreTests(unittest.TestCase):
 
 
 class InteractionTests(unittest.TestCase):
+    def test_translation_settings_write_failure_preserves_the_form_for_retry(self):
+        from pro_features import AiEngineConfigDialog, RecorderVectorButton
+
+        config = self.controller.config
+        config.set('AI.CustomField', '保留的设置')
+        old = config.get('AI').copy()
+        original = config.config_path.read_bytes()
+        dialog = AiEngineConfigDialog(config=config)
+        dialog.setAttribute(Qt.WA_DontShowOnScreen)
+        self.addCleanup(dialog.deleteLater)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        dialog.model_edit.setText('mock-translate')
+        dialog.provider_combo.setCurrentIndex(dialog.provider_combo.findData('neural'))
+        save = next(button for button in dialog.findChildren(RecorderVectorButton)
+                    if button.text() == '保存并立即生效')
+
+        with patch('config_manager.os.replace', side_effect=PermissionError('test disk failure')) as replace_file:
+            QTest.mouseClick(save, Qt.LeftButton)
+        replace_file.assert_called_once()
+        self.assertTrue(dialog.isVisible())
+        self.assertIn('保存失败', dialog.status.text())
+        self.assertEqual(config.config_path.read_bytes(), original)
+        self.assertEqual(config.get('AI'), old)
+        self.assertEqual(dialog.model_edit.text(), 'mock-translate')
+        self.assertEqual(dialog.provider_combo.currentData(), 'neural')
+
+        QTest.mouseClick(save, Qt.LeftButton)
+        self.assertEqual(dialog.result(), dialog.Accepted)
+        stored = ConfigManager(str(config.base_dir))
+        self.assertEqual(stored.get('AI.Model'), 'mock-translate')
+        self.assertEqual(stored.get('AI.Provider'), 'neural')
+        self.assertEqual(stored.get('AI.CustomField'), '保留的设置')
+
+    def test_translation_engine_settings_fit_small_work_area(self):
+        from pro_features import AiEngineConfigDialog, RecorderVectorButton
+
+        area = QRect(-480, 130, 320, 240)
+        dialog = AiEngineConfigDialog(config=self.controller.config)
+        dialog.setAttribute(Qt.WA_DontShowOnScreen)
+        self.addCleanup(dialog.deleteLater)
+        self.addCleanup(dialog.close)
+        with patch('window_layout.dialog_work_area', return_value=area):
+            dialog.show()
+            APP.processEvents()
+        save = next(button for button in dialog.findChildren(RecorderVectorButton)
+                    if button.text() == '保存并立即生效')
+        self.assertTrue(area.contains(dialog.geometry()), dialog.geometry())
+        self.assertTrue(dialog.rect().contains(QRect(save.mapTo(dialog, QPoint()), save.size())))
+        dialog.form_scroll.reveal(dialog.key_edit)
+        self.assertTrue(dialog.form_scroll.viewport().rect().contains(
+            QRect(dialog.key_edit.mapTo(dialog.form_scroll.viewport(), QPoint()), dialog.key_edit.size())))
+
+    def test_compact_settings_keeps_categories_fields_and_save_accessible(self):
+        area = QRect(0, 0, 400, 300)
+        with patch('main.dialog_work_area', return_value=area), \
+                patch('main.startup_manager.is_enabled', return_value=False):
+            dialog = main.ConfigurationWindow(self.controller.config, None, apply_autostart=Mock())
+            dialog.setAttribute(Qt.WA_DontShowOnScreen)
+            self.addCleanup(dialog.deleteLater)
+            dialog.show()
+            QTest.qWait(220)
+            self.assertTrue(area.contains(dialog.geometry()), dialog.geometry())
+            self.assertTrue(dialog.category_choice.isVisible())
+            category = dialog.category_choice
+            self.assertGreaterEqual(category.width(),
+                                    category.fontMetrics().horizontalAdvance(category.currentText()) + category.height())
+
+            positions = []
+            for index in range(dialog.stack.count()):
+                dialog.category_choice.setCurrentIndex(index)
+                APP.processEvents()
+                self.assertEqual(dialog.nav_group.checkedId(), index)
+                self.assertEqual(dialog.stack.currentIndex(), index)
+                scroll = dialog.page_scroll
+                self.assertLessEqual(scroll.widget().width(), scroll.viewport().width())
+                self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+                positions.append(scroll)
+            self.assertEqual(len(set(positions)), dialog.stack.count())
+            final_scroll = dialog.page_scroll.verticalScrollBar()
+            self.assertGreater(final_scroll.maximum(), 0)
+            final_scroll.setValue(final_scroll.maximum())
+            dialog.category_choice.setCurrentIndex(1)
+            self.assertEqual(dialog.page_scroll.verticalScrollBar().value(), 0)
+            dialog.category_choice.setCurrentIndex(4)
+            self.assertEqual(dialog.page_scroll.verticalScrollBar().value(), final_scroll.maximum())
+
+            dialog.category_choice.setCurrentIndex(3)
+            follow = dialog.search_page.follow
+            dialog.page_scroll.ensureWidgetVisible(follow, 0, 0)
+            viewport = dialog.page_scroll.viewport()
+            self.assertTrue(viewport.rect().contains(QRect(follow.mapTo(viewport, QPoint()), follow.size())))
+            expected = not follow.isChecked()
+            QTest.mouseClick(follow, Qt.LeftButton, pos=QPoint(6, follow.height() // 2))
+            self.assertEqual(follow.isChecked(), expected)
+            save = next(button for button in dialog.findChildren(main.RecorderVectorButton)
+                        if button.text() == '完成并保存')
+            self.assertTrue(dialog.rect().contains(QRect(save.mapTo(dialog, QPoint()), save.size())))
+            QTest.mouseClick(save, Qt.LeftButton)
+            self.assertFalse(dialog.isVisible())
+            self.assertEqual(ConfigManager(self.controller.config.base_dir).get('Search.dialog_follow'), expected)
+
     def test_show_can_seed_selected_text_and_default_clears_old_query(self):
         self.hub.show(initial='参考图')
         self.assertEqual(self.window.query.text(), '参考图')
@@ -368,11 +533,14 @@ class InteractionTests(unittest.TestCase):
 
     def tearDown(self):
         self.hub.close()
+        self.hub._image_saves.task._pool.shutdown(wait=True)
         self.hub.service._maintenance.shutdown(wait=True)
         self.hub.service._query_pool.shutdown(wait=True)
+        self.hub.service._path_pool.shutdown(wait=True)
         self.hub.service._ocr_pool.shutdown(wait=True)
         self.window._preview_pool.shutdown(wait=True)
         self.window._icon_pool.shutdown(wait=True)
+        self.window._shell_task._pool.shutdown(wait=True)
         self.window.close()
         self.controller.dock.close()
         APP.processEvents()
@@ -384,6 +552,11 @@ class InteractionTests(unittest.TestCase):
         items = self.hub.service.engine.search(query, limit=100)
         self.window._received(self.window.token, items)
         return items
+
+    def wait_shell_action(self):
+        self.assertIsNotNone(self.window._shell_task.future)
+        self.window._shell_task.future.result(2)
+        APP.processEvents()
 
     def test_scroll_keyboard_and_preserve_selection_on_refresh(self):
         self.window.show()
@@ -412,6 +585,78 @@ class InteractionTests(unittest.TestCase):
         self.window._received(self.window.token, items)
         self.assertEqual(self.window.current().path, chosen)  # 保留用户新选的项，不跳回刷新前的位置
 
+    def test_index_refresh_does_not_open_a_replacement_when_the_selected_file_disappears(self):
+        self.window.show()
+        items = self.feed("素材")
+        self.window.results.setCurrentRow(2)
+        removed = self.window.current().path
+        remaining = [item for item in items if item.path != removed]
+
+        def refresh(results):
+            self.window.refresh()
+            self.window.debounce.stop()
+            self.window._received(self.window.token, results)
+
+        refresh(remaining)
+        self.assertIsNone(self.window.current())
+        self.assertFalse(self.window.locate_btn.isEnabled())
+        self.assertFalse(self.window.open_btn.isEnabled())
+        self.assertIn("重新选择", self.window.status.text())
+        refresh([])
+        refresh(remaining)
+        self.assertIsNone(self.window.current())
+
+        with patch("search_ui.ShellInterop.open_folder_and_select_item", return_value=False) as locate, \
+                patch("search_ui.ShellInterop.execute_item", return_value=False) as execute:
+            QTest.keyClick(self.window.query, Qt.Key_Return, Qt.AltModifier)
+            QTest.keyClick(self.window.query, Qt.Key_Return)
+            locate.assert_not_called()
+            execute.assert_not_called()
+            QTest.keyClick(self.window.query, Qt.Key_Up)
+            self.assertEqual(self.window.current().path, remaining[-1].path)
+            self.assertTrue(self.window.locate_btn.isEnabled())
+            QTest.keyClick(self.window.query, Qt.Key_Return, Qt.AltModifier)
+            self.wait_shell_action()
+            locate.assert_called_once_with(remaining[-1].path, cancel=self.window._shell_task._cancel)
+
+    def test_save_picker_requires_a_new_selection_if_the_original_folder_disappears(self):
+        original, replacement = self.root / "保存一", self.root / "保存二"
+        original.mkdir()
+        replacement.mkdir()
+        old, new = [
+            SearchResultItem(path.name, "", str(path), ResultCategory.FOLDER, is_dir=True)
+            for path in (original, replacement)
+        ]
+        self.window.present(folders_only=True, initial="保存", saving=True)
+        self.window.debounce.stop()
+        self.window._received(self.window.token, [old, new])
+        self.assertEqual(self.window.current().path, str(original))
+
+        self.window.refresh()
+        self.window.debounce.stop()
+        self.window._received(self.window.token, [new])
+        chosen = QSignalSpy(self.window.folderChosen)
+        with patch.object(self.hub.service, "search_path") as check:
+            QTest.keyClick(self.window.query, Qt.Key_Return)
+            check.assert_not_called()
+            self.assertFalse(chosen)
+            self.assertTrue(self.window.isVisible())
+            QTest.keyClick(self.window.query, Qt.Key_Down)
+            QTest.keyClick(self.window.query, Qt.Key_Return)
+            check.assert_called_once_with(self.window.token, str(replacement), True)
+            self.window._received(self.window.token, [new])
+        self.assertEqual(list(chosen), [[str(replacement)]])
+
+    def test_refresh_during_a_new_query_does_not_preselect_the_old_result(self):
+        self.window.show()
+        old, preferred, *_ = self.feed("素材")
+        self.assertEqual(self.window.current().path, old.path)
+        self.window.query.setText("另一个查询")
+        self.window.refresh()  # 全盘索引在防抖期间通知更新。
+        self.window.debounce.stop()
+        self.window._received(self.window.token, [preferred, old])
+        self.assertEqual(self.window.current().path, preferred.path)
+
     def test_stale_query_and_menu_updates(self):
         old = self.feed("素材")
         token = self.window.token
@@ -427,10 +672,220 @@ class InteractionTests(unittest.TestCase):
         self.window._received(*self.window._deferred_results)
         self.assertEqual(self.window.current().path, str(self.image_path))
 
+    def test_search_menu_opens_on_current_result_and_copies_its_path(self):
+        self.window.show()
+        items = self.feed("素材")
+        clipboard = Mock()
+
+        def choose_copy(menu, position):
+            self.assertIs(menu.parent(), self.window)
+            return next(action for action in menu.actions() if action.text().startswith("复制路径"))
+
+        exists = Mock(side_effect=AssertionError("搜索菜单不应同步访问磁盘"))
+        with patch("search_ui.MacVectorMenu.exec_", new=choose_copy), \
+                patch("search_ui.os", SimpleNamespace(path=SimpleNamespace(exists=exists))), \
+                patch.object(QApplication, "clipboard", return_value=clipboard):
+            QTest.keyClick(self.window.query, Qt.Key_Tab)
+            clipboard.setText.assert_called_once_with(items[0].path)
+            clipboard.reset_mock()
+            row = self.window.results.visualItemRect(self.window.results.item(1))
+            self.window.results.customContextMenuRequested.emit(row.center())
+            clipboard.setText.assert_called_once_with(items[1].path)
+        exists.assert_not_called()
+
+    def test_search_menu_ignores_blank_area_and_stale_query(self):
+        self.window.show()
+        self.feed("参考图")
+        blank = self.window.results.viewport().rect().bottomRight() - QPoint(5, 5)
+        self.assertIsNone(self.window.results.itemAt(blank))
+        with patch("search_ui.MacVectorMenu") as menu:
+            self.window.show_actions(blank)
+            menu.assert_not_called()
+
+        row = self.window.results.visualItemRect(self.window.results.currentItem())
+        fresh = self.hub.service.engine.search("素材", limit=100)
+
+        def select_after_query_change(menu, position):
+            chosen = next(action for action in menu.actions() if action.text() == "从搜索中排除")
+            self.window.query.setText("素材")
+            self.window.debounce.stop()
+            self.assertEqual(self.window.status.text(), "正在搜索…")
+            self.window._received(self.window.token, fresh)
+            self.assertEqual(self.window.current().path, str(self.image_path))
+            chosen.trigger()
+            return chosen
+
+        with patch("search_ui.MacVectorMenu.exec_", new=select_after_query_change), \
+                patch.object(self.hub.service.engine, "exclude_path") as exclude:
+            self.window.show_actions(row.center())
+            exclude.assert_not_called()
+        self.assertEqual(self.window.current().path, fresh[0].path)
+
     def test_search_image_pins_selected_file(self):
         self.feed("参考图")
         self.window.pin_selected()
         self.assertEqual(self.pins, [str(self.image_path)])
+
+    def test_locate_selected_file_by_button_and_shortcut(self):
+        self.window.show()
+        self.feed("素材")
+        QTest.keyClick(self.window.query, Qt.Key_Down)
+        chosen = self.window.current().path
+        self.assertTrue(self.window.locate_btn.isVisible())
+        with patch("search_ui.ShellInterop.open_folder_and_select_item", return_value=False) as locate:
+            QTest.mouseClick(self.window.locate_btn, Qt.LeftButton)
+            self.wait_shell_action()
+            locate.assert_called_once_with(chosen, cancel=self.window._shell_task._cancel)
+        self.assertTrue(self.window.isVisible())
+        self.assertIn("无法打开所在文件夹", self.window.status.text())
+
+        with patch("search_ui.ShellInterop.open_folder_and_select_item", return_value=True) as locate:
+            QTest.keyClick(self.window.query, Qt.Key_Return, Qt.AltModifier)
+            self.wait_shell_action()
+            locate.assert_called_once_with(chosen, cancel=self.window._shell_task._cancel)
+        self.assertFalse(self.window.isVisible())
+
+    def test_small_search_window_keeps_locate_accessible_when_previewing(self):
+        area = QRect(0, 0, 400, 300)
+        with patch('search_ui.dialog_work_area', return_value=area), \
+                patch('search_ui.FileAppPluginHost.capture_foreground_context', return_value=None):
+            self.window.present(initial='参考图')
+            self.feed('参考图')
+            QTest.qWait(220)
+            self.assertTrue(area.contains(self.window.geometry()), self.window.geometry())
+            self.assertTrue(self.window.results.viewport().rect().contains(
+                self.window.results.visualItemRect(self.window.results.currentItem())))
+            QTest.keyClick(self.window.query, Qt.Key_P, Qt.AltModifier)
+            self.window._preview_future.result(2)
+            APP.processEvents()
+            self.assertTrue(self.window.preview.isVisible())
+            self.assertFalse(self.window.preview.pixmap().isNull())
+            self.assertFalse(self.window.results.isVisible())
+            self.assertTrue(self.window.locate_btn.isVisible())
+            controls = (self.window.query, self.window.preview, self.window.status,
+                        self.window.pin_btn, self.window.locate_btn, self.window.open_btn)
+            rects = [QRect(widget.mapTo(self.window, QPoint()), widget.size()) for widget in controls]
+            self.assertTrue(all(self.window.rect().contains(rect) for rect in rects), rects)
+            self.assertFalse(any(left.intersects(right) for i, left in enumerate(rects) for right in rects[i + 1:]))
+
+            QTest.mouseClick(self.window.preview_btn, Qt.LeftButton)
+            self.assertTrue(self.window.results.isVisible())
+            self.assertFalse(self.window.preview.isVisible())
+            with patch('search_ui.ShellInterop.open_folder_and_select_item', return_value=True) as locate:
+                QTest.mouseClick(self.window.locate_btn, Qt.LeftButton)
+                self.wait_shell_action()
+                locate.assert_called_once_with(str(self.image_path), cancel=self.window._shell_task._cancel)
+            self.assertFalse(self.window.isVisible())
+
+    def test_small_search_preview_can_scroll_to_the_end_of_a_text_excerpt(self):
+        text = '\n'.join(f'预览第 {line} 行' for line in range(1, 8))
+        (self.root / '素材-00.txt').write_text(text, encoding='utf-8')
+        with patch('search_ui.dialog_work_area', return_value=QRect(0, 0, 400, 300)), \
+                patch('search_ui.FileAppPluginHost.capture_foreground_context', return_value=None):
+            self.window.present(initial='素材-00')
+            self.feed('素材-00')
+            bar = self.window.preview_area.verticalScrollBar()
+            range_changed = QSignalSpy(bar.rangeChanged)
+            QTest.mouseClick(self.window.preview_btn, Qt.LeftButton)
+            self.window._preview_future.result(2)
+            if not bar.maximum():
+                self.assertTrue(range_changed.wait(1000))
+            self.assertGreater(bar.maximum(), 0)
+            bar.setValue(bar.maximum())
+            self.assertEqual(self.window.preview.text(), text)
+            viewport = self.window.preview_area.viewport()
+            bottom = self.window.preview.mapTo(viewport, self.window.preview.rect().bottomLeft())
+            self.assertTrue(viewport.rect().contains(bottom))
+
+    def test_small_work_area_keeps_both_overwrite_choices_visible(self):
+        from search_ui import SaveOverwriteDialog
+
+        area = QRect(0, 0, 400, 300)
+        with patch('search_ui.dialog_work_area', return_value=area):
+            dialog = SaveOverwriteDialog(str(self.image_path), self.controller.dock)
+            dialog.setAttribute(Qt.WA_DontShowOnScreen)
+            self.addCleanup(dialog.deleteLater)
+            dialog.show()
+            QTest.qWait(220)
+            self.assertTrue(area.contains(dialog.geometry()), dialog.geometry())
+            for widget in (dialog.path_edit, dialog.cancel_button, dialog.overwrite_button):
+                self.assertTrue(dialog.rect().contains(QRect(widget.mapTo(dialog, QPoint()), widget.size())))
+            QTest.mouseClick(dialog.cancel_button, Qt.LeftButton)
+            self.assertFalse(dialog.isVisible())
+            self.assertEqual(dialog.result(), dialog.Rejected)
+
+    def test_slow_locate_does_not_block_input_or_hide_a_new_query(self):
+        self.window.show()
+        self.feed("参考图")
+        entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+
+        def slow_location(path, **_):
+            self.assertEqual(path, str(self.image_path))
+            entered.set()
+            release.wait(.5)
+            returned.set()
+            return True
+
+        try:
+            with patch("search_ui.ShellInterop.open_folder_and_select_item", side_effect=slow_location):
+                self.window.locate_selected()
+                self.assertTrue(entered.wait(1))
+                self.assertFalse(returned.is_set(), "搜索窗口等待了资源管理器返回")
+                self.feed("素材")
+                status = self.window.status.text()
+                self.assertTrue(self.window.isVisible())
+                release.set()
+                self.wait_shell_action()
+                self.assertTrue(self.window.isVisible())
+                self.assertEqual(self.window.status.text(), status)
+        finally:
+            release.set()
+
+    def test_slow_open_from_enter_leaves_search_responsive_and_records_usage(self):
+        self.window.show()
+        self.feed("参考图")
+        entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+
+        def slow_open(path, action, **_):
+            self.assertEqual(path, str(self.image_path))
+            self.assertEqual(action, "open_path")
+            entered.set()
+            release.wait(.5)
+            returned.set()
+            return True
+
+        try:
+            with patch("search_ui.ShellInterop.execute_item", side_effect=slow_open) as opened, \
+                    patch.object(self.hub.service.engine, "record_usage") as used:
+                QTest.keyClick(self.window.query, Qt.Key_Return)
+                self.assertTrue(entered.wait(1))
+                self.assertFalse(returned.is_set(), "回车打开文件阻塞了搜索窗口")
+                self.assertFalse(self.window.open_btn.isEnabled())
+                QTest.keyClick(self.window.query, Qt.Key_Return)
+                self.feed("素材")
+                status = self.window.status.text()
+                release.set()
+                self.wait_shell_action()
+                opened.assert_called_once()
+                used.assert_called_once_with(str(self.image_path))
+                self.assertTrue(self.window.isVisible())
+                self.assertEqual(self.window.status.text(), status)
+        finally:
+            release.set()
+
+    def test_locate_unavailable_for_tools_and_folder_picker(self):
+        self.show_scope("tools")
+        self.assertIsNotNone(self.window.current())
+        self.assertFalse(self.window.locate_btn.isVisible())
+        self.window.present(folders_only=True, saving=True)
+        self.window.debounce.stop()
+        self.hub.service._search(self.window.token, str(self.root), True, False, "files")
+        self.assertTrue(self.window.current().is_dir)
+        self.assertFalse(self.window.locate_btn.isVisible())
+        with patch("search_ui.ShellInterop.open_folder_and_select_item") as locate:
+            QTest.keyClick(self.window.query, Qt.Key_Return, Qt.AltModifier)
+            locate.assert_not_called()
+        self.assertTrue(self.window.isVisible())
 
     def test_background_refresh_keeps_current_results_actionable(self):
         self.window.show()
@@ -439,16 +894,170 @@ class InteractionTests(unittest.TestCase):
         self.window.debounce.stop()
         self.assertNotEqual(self.window.token, self.window._display_token)
         self.assertTrue(self.window.pin_btn.isEnabled())
+        self.assertTrue(self.window.locate_btn.isEnabled())
         self.window.pin_selected()
         self.assertEqual(self.pins, [str(self.image_path)])
         self.window.query.setText("素材")  # 查询文本变化后，旧列表不能再执行
         self.window.debounce.stop()
         self.assertFalse(self.window.pin_btn.isEnabled())
-        with patch("search_ui.ShellInterop.execute_item", return_value=True) as execute:
+        self.assertFalse(self.window.locate_btn.isEnabled())
+        with patch("search_ui.ShellInterop.execute_item", return_value=True) as execute, \
+                patch("search_ui.ShellInterop.open_folder_and_select_item") as locate:
             self.window.pin_selected()
             self.window.execute_selected()
+            QTest.keyClick(self.window.query, Qt.Key_Return, Qt.AltModifier)
         execute.assert_not_called()
+        locate.assert_not_called()
         self.assertEqual(self.pins, [str(self.image_path)])
+
+    def test_index_refresh_keeps_preview_until_selected_file_version_changes(self):
+        self.window.show()
+        [item] = self.feed("参考图")
+        with patch.object(self.window, "_load_preview", wraps=self.window._load_preview) as load:
+            self.window.toggle_preview()
+            initial = self.window._preview_future
+            initial.result(2)
+            APP.processEvents()
+            self.assertFalse(self.window.preview.pixmap().isNull())
+            first_image = self.window.preview.pixmap().cacheKey()
+
+            self.window.refresh()
+            self.window.debounce.stop()
+            self.window._received(self.window.token, [replace(item)])
+            self.assertIs(self.window._preview_future, initial)
+            self.assertEqual(self.window.preview.pixmap().cacheKey(), first_image)
+            load.assert_called_once()
+
+            self.window.refresh()
+            self.window.debounce.stop()
+            self.window._received(self.window.token, [replace(item, mtime=item.mtime + 1)])
+            self.window._preview_future.result(2)
+            APP.processEvents()
+            self.assertEqual(load.call_count, 2)
+            self.assertFalse(self.window.preview.pixmap().isNull())
+
+    def test_index_refresh_reloads_directory_preview_when_children_change(self):
+        self.window.show()
+        folder = self.root / "目录预览"
+        folder.mkdir()
+        item = SearchResultItem(folder.name, "", str(folder), ResultCategory.FOLDER, is_dir=True)
+        self.window.query.setText(folder.name)
+        self.window.debounce.stop()
+        self.window._received(self.window.token, [item])
+        self.window.toggle_preview()
+        self.window._preview_future.result(2)
+        APP.processEvents()
+        self.assertEqual(self.window.preview.text(), "空文件夹")
+        (folder / "新增素材.txt").touch()
+
+        self.window.refresh()
+        self.window.debounce.stop()
+        self.window._received(self.window.token, [replace(item)])
+        self.window._preview_future.result(2)
+        APP.processEvents()
+        self.assertEqual(self.window.preview.text(), "新增素材.txt")
+
+    def test_preview_of_new_result_can_finish_during_blocked_old_read(self):
+        self.window.show()
+        items = self.feed("参考图")
+        entered, release = threading.Event(), threading.Event()
+        read = self.window._read_scaled_image
+
+        def slow_preview(path, size, file_pending):
+            if path == str(self.image_path) and size.width() > 100:
+                entered.set()
+                release.wait(2)
+            return read(path, size, file_pending)
+
+        try:
+            with patch.object(self.window, "_read_scaled_image", side_effect=slow_preview):
+                self.window.toggle_preview()
+                old = self.window._preview_future
+                self.assertTrue(entered.wait(1))
+                self.window.refresh()
+                self.window.debounce.stop()
+                self.window._received(self.window.token, items)
+                self.assertIs(self.window._preview_future, old)
+                self.feed("素材-00")
+                self.window._preview_future.result(.5)
+                APP.processEvents()
+                self.assertEqual(self.window.preview.text(), "preview text")
+                release.set()
+                old.result(2)
+                APP.processEvents()
+                self.assertEqual(self.window.preview.text(), "preview text")
+        finally:
+            release.set()
+
+    def test_new_search_discards_waiting_icons_from_previous_results(self):
+        self.window.show()
+        first, second, fresh = threading.Event(), threading.Event(), threading.Event()
+        release_first, release_second = threading.Event(), threading.Event()
+        paths = []
+
+        def extract(path, _):
+            name = Path(path).name
+            paths.append(name)
+            if name == "old-0.txt":
+                first.set()
+                release_first.wait(2)
+            elif name == "old-1.txt":
+                second.set()
+                release_second.wait(2)
+            elif name == "new.txt":
+                fresh.set()
+            return b""
+
+        def show_results(query, names):
+            self.window.query.setText(query)
+            self.window.debounce.stop()
+            items = [SearchResultItem(name, "", str(self.root / name), ResultCategory.FILE) for name in names]
+            self.window._received(self.window.token, items)
+
+        try:
+            with patch("search_ui.extract_icon_png", side_effect=extract):
+                show_results("old", [f"old-{i}.txt" for i in range(20)])
+                self.assertTrue(first.wait(.8))
+                self.assertTrue(second.wait(.8))
+                show_results("new", ["new.txt"])
+                release_second.set()
+                deadline = time.monotonic() + .8
+                while not fresh.is_set() and time.monotonic() < deadline:
+                    QTest.qWait(5)
+                self.assertTrue(fresh.is_set())
+                self.assertCountEqual(paths, ["old-0.txt", "old-1.txt", "new.txt"])
+        finally:
+            release_first.set()
+            release_second.set()
+
+    def test_changing_query_invalidates_preview_and_favorite_shortcut(self):
+        self.window.show()
+        self.feed("素材")
+        self.window.toggle_preview()
+        old_token = self.window._preview_token
+        self.window.query.setText("参考图")
+        self.window.debounce.stop()
+        self.window._show_preview(old_token, None, "上一条搜索的预览")
+        self.assertNotEqual(self.window.preview.text(), "上一条搜索的预览")
+        with patch.object(self.hub.service.engine, "toggle_pin") as toggle:
+            QTest.keyClick(self.window.query, Qt.Key_P, Qt.ControlModifier)
+        toggle.assert_not_called()
+        self.feed("参考图")
+        with patch.object(self.hub.service.engine, "toggle_pin") as toggle:
+            QTest.keyClick(self.window.query, Qt.Key_P, Qt.ControlModifier)
+        toggle.assert_called_once_with(str(self.image_path))
+
+    def test_copy_path_shortcut_respects_current_query(self):
+        self.window.show()
+        self.feed("参考图")
+        clipboard = Mock()
+        with patch.object(QApplication, "clipboard", return_value=clipboard):
+            QTest.keyClick(self.window.query, Qt.Key_C, Qt.ControlModifier | Qt.ShiftModifier)
+            clipboard.setText.assert_called_once_with(str(self.image_path))
+            clipboard.reset_mock()
+            self.window.query.setText("另一个文件")
+            QTest.keyClick(self.window.query, Qt.Key_C, Qt.ControlModifier | Qt.ShiftModifier)
+            clipboard.setText.assert_not_called()
 
     def show_scope(self, scope, query=""):
         self.window.present(scope=scope, initial=query)
@@ -469,7 +1078,10 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(self.window.current().title, "角色面板")
         output = Path(os.environ.get("LUMIPIN_TEST_ARTIFACTS", str(self.base / "renders")))
         output.mkdir(parents=True, exist_ok=True)
-        self.window._icon_pool.submit(lambda: None).result(timeout=5)
+        deadline = time.monotonic() + 5
+        while path not in self.window._icons and time.monotonic() < deadline:
+            QTest.qWait(10)
+        self.assertIn(path, self.window._icons)
         for mode in ("light", "dark"):
             set_theme_mode(mode)
             self.window.refresh_hud_theme()
@@ -498,6 +1110,75 @@ class InteractionTests(unittest.TestCase):
             with patch("pro_features.RecognitionEngine.recognize_with_layout", return_value=(hint, [])):
                 self.hub.service._recognize_history(path)
             self.assertEqual(self.hub.service.history.records()[0]["ocr_text"], "测试 Player 42")
+
+    def test_history_results_can_preview_recognize_and_pin_while_png_is_pending(self):
+        history = self.hub.service.history
+        image = QImage(str(self.image_path))
+        entered, release = threading.Event(), threading.Event()
+        write_image = history._write_image
+
+        def slow_write(*args):
+            entered.set()
+            release.wait(4)
+            return write_image(*args)
+
+        with patch.object(history, "_write_image", side_effect=slow_write):
+            try:
+                path = history.enqueue(image, (0, 0, image.width(), image.height()), 25)
+                self.assertTrue(entered.wait(1))
+                history.update(path, title="刚截的参考图")
+                self.show_scope("history", "参考图")
+                item = self.window.current()
+                self.assertIsNotNone(item)
+                self.assertEqual(item.path, path)
+                self.assertFalse(Path(path).exists())
+                self.assertFalse(self.window.locate_btn.isVisible())
+                self.window.toggle_preview()
+                self.window._preview_future.result(2)
+                APP.processEvents()
+                self.assertFalse(self.window.preview.pixmap().isNull())
+                with patch("recognition_service.recognize_image", return_value=("待保存截图的 OCR", [])) as ocr:
+                    self.hub.service.recognize_history(path)
+                    self.hub.service._ocr_future.result(2)
+                self.assertEqual(ocr.call_args.args[0], image)
+                self.show_scope("history", "待保存截图")
+                self.assertEqual(self.window.current().path, path)
+                self.window.execute_selected()
+                self.assertEqual(self.pins, [path])
+            finally:
+                release.set()
+                history.close()
+        self.assertEqual(history.records()[0]["ocr_text"], "待保存截图的 OCR")
+        self.show_scope("history", "待保存截图")
+        self.assertTrue(self.window.locate_btn.isVisible())
+
+    def test_history_search_removes_a_pending_row_when_the_disk_write_fails(self):
+        history = self.hub.service.history
+        self.show_scope("history")
+        replies = QSignalSpy(self.hub.service.resultsReady)
+        entered, release = threading.Event(), threading.Event()
+
+        def failed_write(*args):
+            entered.set()
+            release.wait(4)
+            return ""
+
+        with patch.object(history, "_write_image", side_effect=failed_write), self.assertLogs(level="WARNING"):
+            try:
+                path = history.enqueue(QImage(str(self.image_path)), (0, 0, 320, 200), 25,
+                                       on_changed=self.hub.service.historyChanged.emit)
+                self.assertTrue(entered.wait(1))
+                self.assertTrue(replies.wait(2000))
+                APP.processEvents()
+                self.assertEqual(self.window.current().path, path)
+                self.assertTrue(self.window.current().file_pending)
+            finally:
+                release.set()
+                history.close()
+        self.assertTrue(replies.wait(2000))
+        APP.processEvents()
+        self.assertIsNone(self.window.current())
+        self.assertFalse(self.window.open_btn.isEnabled())
 
     def test_tool_actions_hide_search_and_reject_unknown_commands(self):
         calls = []
@@ -528,7 +1209,9 @@ class InteractionTests(unittest.TestCase):
         self.window.debounce.stop()
         output = self.root / "已保存.png"
         with patch("search_hub.QFileDialog.getSaveFileName", return_value=(str(output), "PNG 高清无损 (*.png)")) as dialog:
+            idle = QSignalSpy(self.hub._image_saves.idle)
             self.hub._folder_chosen(str(self.root))
+            self.assertTrue(idle.wait(3000))
             self.assertTrue(output.exists())
             self.assertEqual(Path(dialog.call_args.args[2]).parent, self.root)
         self.assertFalse(QImage(str(output)).isNull())
@@ -536,13 +1219,271 @@ class InteractionTests(unittest.TestCase):
         self.hub.save_image(image)
         self.window.debounce.stop()
         self.window.reject()
-        self.assertIsNone(self.hub._pending_image)
+        self.assertIsNone(self.hub._pending_save)
+
+    def test_consecutive_save_requests_keep_each_images_directory_prompt_and_callback(self):
+        first = QImage(str(self.image_path))
+        second = first.copy()
+        second.fill(QColor('red'))
+        one, two = self.root/'第一张.png', self.root/'第二张.png'
+        callbacks = Mock()
+        self.hub.save_image(first, '保存第一张', callbacks.first)
+        self.window.query.setText(str(self.root))
+        self.hub.save_image(second, '保存第二张', callbacks.second)
+
+        self.assertEqual(self.window.query.text(), str(self.root))
+        idle = QSignalSpy(self.hub._image_saves.idle)
+        with patch('search_ui.QFileDialog.getExistingDirectory', return_value=str(self.root)), \
+                patch('search_hub.QFileDialog.getSaveFileName', side_effect=[(str(one), 'PNG'), (str(two), 'PNG')]) as names:
+            self.window._browse()
+            self.assertTrue(idle.wait(3000))
+            self.assertTrue(self.window.isVisible())
+            self.window._browse()
+            self.assertTrue(idle.wait(3000))
+
+        self.assertEqual([entry.args[1] for entry in names.call_args_list], ['保存第一张', '保存第二张'])
+        self.assertEqual(QImage(str(one)), first)
+        self.assertEqual(QImage(str(two)), second)
+        callbacks.first.assert_called_once_with(str(one))
+        callbacks.second.assert_called_once_with(str(two))
+
+    def test_pending_save_picker_is_hidden_during_capture_without_canceling(self):
+        image = QImage(str(self.image_path))
+        self.hub.save_image(image)
+        self.window.query.setText(str(self.root))
+        with patch.object(self.hub.service, 'search_path') as check, \
+                patch('search_hub.QFileDialog.getSaveFileName', return_value=('', '')) as name:
+            self.window._confirm_directory()
+            confirmed_token = check.call_args.args[0]
+            self.hub.hide_for_capture()
+            self.assertFalse(self.window.isVisible())
+            self.assertIsNotNone(self.hub._pending_save)
+            self.hub.restore_after_capture()
+            self.window.debounce.stop()
+            self.window._received(confirmed_token, [SimpleNamespace(path=str(self.root))])
+            name.assert_not_called()
+
+        self.assertTrue(self.window.isVisible())
+        self.assertEqual(self.window.query.text(), str(self.root))
+        self.assertEqual(self.hub._pending_save.image, image)
+
+    def test_overwrite_choice_waits_for_the_next_images_open_directory_picker(self):
+        first = QImage(str(self.image_path))
+        second = first.copy()
+        second.fill(QColor('red'))
+        one, two = self.root/'已有.png', self.root/'新建.png'
+        one.write_bytes(b'keep until confirmed')
+        callbacks = Mock()
+        self.hub.save_image(first, '第一张', callbacks.first)
+        idle = QSignalSpy(self.hub._image_saves.idle)
+
+        with patch('search_ui.QFileDialog.getExistingDirectory', return_value=str(self.root)), \
+                patch('search_hub.QFileDialog.getSaveFileName', side_effect=[(str(one), 'PNG'), (str(two), 'PNG')]):
+            self.window._browse()
+            self.hub.save_image(second, '第二张', callbacks.second)
+            self.assertTrue(idle.wait(3000))
+            self.assertIsNone(self.hub._overwrite_prompt)
+            self.assertEqual(one.read_bytes(), b'keep until confirmed')
+            self.window._browse()
+            self.assertTrue(idle.wait(3000))
+            self.assertEqual(QImage(str(two)), second)
+            self.hub._overwrite_prompt.overwrite_button.click()
+            self.assertTrue(idle.wait(3000))
+
+        self.assertEqual(QImage(str(one)), first)
+        callbacks.first.assert_called_once_with(str(one))
+        callbacks.second.assert_called_once_with(str(two))
 
     def test_failed_encoding_preserves_existing_file(self):
         target = self.root / "existing.unsupported"
         target.write_bytes(b"original contents")
-        self.assertFalse(save_image_atomic(QImage(str(self.image_path)), str(target)))
+        saved = Mock()
+        image = QImage(str(self.image_path))
+        self.hub.save_image(image, saved_callback=saved)
+        idle = QSignalSpy(self.hub._image_saves.idle)
+        with patch("search_ui.QFileDialog.getExistingDirectory", return_value=str(self.root)), \
+                patch("search_hub.QFileDialog.getSaveFileName", return_value=(str(target), "")), \
+                patch.object(self.controller.hud_toast, "show_toast",
+                             wraps=self.controller.hud_toast.show_toast) as toast:
+            self.window._browse()
+            self.assertTrue(idle.wait(3000))
+            self.hub._overwrite_prompt.overwrite_button.click()
+            self.assertTrue(idle.wait(3000))
+            retry = toast.call_args.kwargs["on_retry"]
         self.assertEqual(target.read_bytes(), b"original contents")
+        saved.assert_not_called()
+        self.assertEqual(self.saved_toasts[-1][0], "保存图片失败")
+        self.assertFalse(self.window.isVisible())
+        self.assertTrue(callable(retry))
+        retry()
+        self.assertTrue(self.window.isVisible())
+        self.assertEqual(self.window.query.text(), str(self.root))
+
+        output = self.base / "重试成功.png"
+        with patch("search_ui.QFileDialog.getExistingDirectory", return_value=str(self.base)), \
+                patch("search_hub.QFileDialog.getSaveFileName", return_value=(str(output), "PNG")):
+            self.window._browse()
+            self.assertTrue(idle.wait(3000))
+        self.assertEqual(QImage(str(output)), image)
+        saved.assert_called_once_with(str(output))
+        self.assertFalse(self.window.isVisible())
+
+        retry()
+        self.assertFalse(self.window.isVisible(), "一次重试成功后，旧通知不应重新打开目录选择")
+
+    def test_retry_from_an_old_image_cannot_replace_a_new_save(self):
+        image = QImage(str(self.image_path))
+        self.hub.save_image(image)
+        idle = QSignalSpy(self.hub._image_saves.idle)
+        with patch("search_ui.QFileDialog.getExistingDirectory", return_value=str(self.root)), \
+                patch("search_hub.QFileDialog.getSaveFileName", return_value=(str(self.root / "bad.png"), "PNG")), \
+                patch("search_hub.save_image_atomic", return_value=False), \
+                patch.object(self.controller.hud_toast, "show_toast") as toast:
+            self.window._browse()
+            self.assertTrue(idle.wait(3000))
+            retry = toast.call_args.kwargs["on_retry"]
+        second = image.copy()
+        second.fill(QColor("red"))
+        self.hub.save_image(second)
+        retry()
+        self.assertEqual(self.hub._pending_save.image, second)
+        self.window.reject()
+        retry()
+        self.assertFalse(self.window.isVisible())
+        self.assertIsNone(self.hub._pending_save)
+
+    def test_filename_without_extension_cannot_replace_an_existing_png_without_confirmation(self):
+        target = self.root / "同名图片.png"
+        target.write_bytes(b"existing image")
+        original = QImage(str(self.image_path))
+        self.hub.save_image(original)
+        idle = QSignalSpy(self.hub._image_saves.idle)
+        with patch("search_ui.QFileDialog.getExistingDirectory", return_value=str(self.root)), \
+                patch("search_hub.QFileDialog.getSaveFileName",
+                      return_value=(str(target.with_suffix("")), "PNG")) as filename:
+            self.window._browse()
+            self.assertTrue(idle.wait(3000))
+        confirm = self.hub._overwrite_prompt
+        self.assertIsNotNone(confirm)
+        self.assertEqual(target.read_bytes(), b"existing image")
+        self.assertEqual(confirm.path_edit.text(), str(target))
+        self.assertTrue(confirm.cancel_button.isDefault())
+        self.assertTrue(filename.call_args.kwargs["options"] & QFileDialog.DontConfirmOverwrite)
+        QTest.keyClick(confirm.cancel_button, Qt.Key_Return)
+        APP.processEvents()
+        self.assertTrue(self.window.isVisible())
+
+        idle = QSignalSpy(self.hub._image_saves.idle)
+        with patch("search_ui.QFileDialog.getExistingDirectory", return_value=str(self.root)), \
+                patch("search_hub.QFileDialog.getSaveFileName", return_value=(str(target), "PNG")):
+            self.window._browse()
+            self.assertTrue(idle.wait(3000))
+            self.hub._overwrite_prompt.overwrite_button.click()
+            self.assertTrue(idle.wait(3000))
+        self.assertEqual(QImage(str(target)), original)
+
+    def test_close_dismisses_an_unconfirmed_overwrite_and_preserves_the_file(self):
+        target = self.root / "已有.png"
+        target.write_bytes(b"keep this file")
+        callback = Mock()
+        self.hub.save_image(QImage(str(self.image_path)), saved_callback=callback)
+        idle = QSignalSpy(self.hub._image_saves.idle)
+        with patch("search_ui.QFileDialog.getExistingDirectory", return_value=str(self.root)), \
+                patch("search_hub.QFileDialog.getSaveFileName", return_value=(str(target), "PNG")):
+            self.window._browse()
+            self.assertTrue(idle.wait(3000))
+        self.assertIsNotNone(self.hub._overwrite_prompt)
+        self.hub.close()
+        APP.processEvents()
+        self.assertIsNone(self.hub._overwrite_prompt)
+        self.assertEqual(target.read_bytes(), b"keep this file")
+        callback.assert_not_called()
+
+    def test_new_file_created_during_encoding_is_not_overwritten(self):
+        from PyQt5.QtGui import QImageWriter
+
+        target = self.root / "写入期间新建.png"
+        source = QImage(str(self.image_path))
+        write = QImageWriter.write
+        saved = Mock()
+        self.hub.save_image(source, saved_callback=saved)
+
+        def finish_encoding(writer, image):
+            result = write(writer, image)
+            target.write_bytes(b"created by another app")
+            return result
+
+        idle = QSignalSpy(self.hub._image_saves.idle)
+        with patch("search_ui.QFileDialog.getExistingDirectory", return_value=str(self.root)), \
+                patch("search_hub.QFileDialog.getSaveFileName", return_value=(str(target), "PNG")), \
+                patch.object(QImageWriter, "write", new=finish_encoding):
+            self.window._browse()
+            self.assertTrue(idle.wait(3000))
+        self.assertEqual(target.read_bytes(), b"created by another app")
+        saved.assert_not_called()
+        self.assertIn("同名文件", self.saved_toasts[-1][1])
+        self.assertEqual(list(self.root.glob(".LumiPin-*")), [])
+
+    def test_canceling_filename_returns_to_directory_picker_with_the_original_image(self):
+        image = QImage(str(self.image_path))
+        saved = Mock()
+        self.hub.save_image(image, "保存截图", saved)
+        with patch("search_ui.QFileDialog.getExistingDirectory", return_value=str(self.root)), \
+                patch("search_hub.QFileDialog.getSaveFileName", return_value=("", "")):
+            self.window._browse()
+        self.assertTrue(self.window.isVisible())
+        self.assertTrue(self.window.saving)
+        self.assertEqual(self.window.query.text(), str(self.root))
+        saved.assert_not_called()
+        output = self.base / "重新选择后.png"
+        idle = QSignalSpy(self.hub._image_saves.idle)
+        with patch("search_ui.QFileDialog.getExistingDirectory", return_value=str(self.base)), \
+                patch("search_hub.QFileDialog.getSaveFileName", return_value=(str(output), "PNG")) as dialog:
+            self.window._browse()
+            self.assertTrue(idle.wait(3000))
+        self.assertEqual(dialog.call_args.args[1], "保存截图")
+        saved.assert_called_once_with(str(output))
+        self.assertEqual(QImage(str(output)), image)
+
+    def test_confirmed_save_writes_in_background_and_updates_ui_after_commit(self):
+        output = self.root / "后台保存.png"
+        entered, release = threading.Event(), threading.Event()
+        saved, encoder_threads, drained = [], [], []
+        ui_thread = threading.get_ident()
+        image = QImage(str(self.image_path))
+        self.hub.save_image(image, saved_callback=lambda path: saved.append((path, threading.get_ident())))
+
+        def delayed_save(*args, **kwargs):
+            encoder_threads.append(threading.get_ident())
+            entered.set()
+            if encoder_threads[-1] != ui_thread:
+                release.wait(3)
+            return save_image_atomic(*args, **kwargs)
+
+        with patch("search_ui.QFileDialog.getExistingDirectory", return_value=str(self.root)), \
+                patch("search_hub.QFileDialog.getSaveFileName", return_value=(str(output), "PNG")), \
+                patch("search_hub.save_image_atomic", side_effect=delayed_save):
+            try:
+                self.window._browse()
+                self.assertTrue(entered.wait(1))
+                self.assertNotIn(ui_thread, encoder_threads, "图像编码阻塞界面线程")
+                self.assertFalse(self.window.isVisible())
+                self.assertFalse(output.exists())
+                self.assertFalse(saved)
+                self.assertTrue(self.hub.defer_quit_for_saves(lambda: drained.append(output.is_file())))
+                self.assertFalse(drained)
+                self.hub.save_image(image, saved_callback=lambda path: saved.append(("duplicate", path)))
+                self.window._browse()
+                self.assertEqual(self.saved_toasts[-1][0], "该文件正在保存")
+            finally:
+                release.set()
+            deadline = time.monotonic() + 3
+            while not drained and time.monotonic() < deadline:
+                QTest.qWait(10)
+        self.assertEqual(drained, [True])
+        self.assertEqual(saved, [(str(output), ui_thread)])
+        self.assertEqual(len(encoder_threads), 1)
+        self.assertEqual(QImage(str(output)), image)
 
     def test_render_light_dark_and_directory_mode(self):
         output = Path(os.environ.get("LUMIPIN_TEST_ARTIFACTS", str(self.base / "renders")))
@@ -578,6 +1519,251 @@ class InteractionTests(unittest.TestCase):
         self.window.debounce.stop()
         self.window.pin_selected()
         self.assertFalse(self.pins)
+
+    def test_pasted_full_directory_confirms_on_first_enter_while_index_search_is_busy(self):
+        destination = self.base / "索引之外的保存目录"
+        destination.mkdir()
+        started, release = threading.Event(), threading.Event()
+
+        def busy_index(*args, **kwargs):
+            started.set()
+            release.wait(4)
+            return []
+
+        self.hub.save_image(QImage(str(self.image_path)))
+        with patch("search_service.FileAppPluginHost.query_opened_explorer_folders", return_value=[]), \
+                patch.object(self.hub.service.engine, "search", side_effect=busy_index) as indexed_search, \
+                patch("search_hub.QFileDialog.getSaveFileName", return_value=("", "")) as save:
+            try:
+                self.window.query.setText("普通目录关键词")
+                self.window.debounce.stop()
+                self.window._request()
+                self.assertTrue(started.wait(1))
+                self.window.query.setText(f'"{destination}"')
+                QTest.keyClick(self.window.query, Qt.Key_Return)
+                deadline = time.monotonic() + 1.5
+                while not save.called and time.monotonic() < deadline:
+                    QTest.qWait(10)
+                save.assert_called_once()
+                self.assertEqual(Path(save.call_args.args[2]).parent, destination)
+                self.assertEqual(indexed_search.call_count, 1)
+            finally:
+                release.set()
+
+    def test_pasted_file_opens_on_first_enter_while_index_search_is_busy(self):
+        target = self.base / "索引外 参考图.png"
+        target.write_bytes(self.image_path.read_bytes())
+        started, release = threading.Event(), threading.Event()
+
+        def busy_index(*args, **kwargs):
+            started.set()
+            release.wait(4)
+            return []
+
+        self.window.show()
+        with patch("search_service.FileAppPluginHost.query_opened_explorer_folders", return_value=[]), \
+                patch.object(self.hub.service.engine, "search", side_effect=busy_index) as indexed_search, \
+                patch("search_ui.ShellInterop.execute_item", return_value=True) as opened:
+            try:
+                self.window.query.setText("普通文件关键词")
+                self.window.debounce.stop()
+                self.window._request()
+                self.assertTrue(started.wait(1))
+                self.window.query.setText(f'"{target}"')
+                QTest.keyClick(self.window.query, Qt.Key_Return)
+                deadline = time.monotonic() + 1.5
+                while not opened.called and time.monotonic() < deadline:
+                    QTest.qWait(10)
+                self.wait_shell_action()
+                opened.assert_called_once_with(str(target), "open_path", cancel=self.window._shell_task._cancel)
+                self.assertEqual(indexed_search.call_count, 1)
+                self.assertFalse(self.window.isVisible())
+            finally:
+                release.set()
+
+    def test_pasted_file_can_be_located_before_search_results_arrive(self):
+        target = self.base / "索引外 交付稿.txt"
+        target.write_text("test", encoding="utf-8")
+        self.window.show()
+        self.feed("参考图")
+        self.window.query.setText(f'"{target}"')
+        with patch("search_ui.ShellInterop.open_folder_and_select_item", return_value=True) as located:
+            QTest.keyClick(self.window.query, Qt.Key_Return, Qt.AltModifier)
+            self.assertIsNotNone(self.hub.service._future)
+            self.hub.service._future.result(2)
+            APP.processEvents()
+            self.wait_shell_action()
+            located.assert_called_once_with(str(target), cancel=self.window._shell_task._cancel)
+        self.assertFalse(self.window.isVisible())
+
+    def test_pasted_image_can_be_copied_as_path_or_pinned_before_results_arrive(self):
+        target = self.base / "索引外 参考图.png"
+        target.write_bytes(self.image_path.read_bytes())
+        self.window.present(initial=str(target))
+        with patch.object(QApplication, "clipboard") as clipboard:
+            QTest.keyClick(self.window.query, Qt.Key_C, Qt.ControlModifier | Qt.ShiftModifier)
+            self.hub.service._future.result(2)
+            APP.processEvents()
+            clipboard.return_value.setText.assert_called_once_with(str(target))
+        self.assertTrue(self.window.isVisible())
+
+        self.window.present(initial=str(target))
+        QTest.keyClick(self.window.query, Qt.Key_Return, Qt.ControlModifier)
+        self.hub.service._future.result(2)
+        APP.processEvents()
+        self.assertEqual(self.pins, [str(target)])
+
+    def test_pasted_path_respects_file_dialog_context(self):
+        target = self.base / "索引外文件.txt"
+        target.touch()
+        self.window.show()
+        self.window._context = SimpleNamespace(hwnd=123, is_file_dialog=True)
+        self.window.query.setText(str(target))
+        with patch("search_ui.FileAppPluginHost.jump_captured_file_dialog", return_value=True) as jump, \
+                patch("search_ui.ShellInterop.execute_item") as opened:
+            QTest.keyClick(self.window.query, Qt.Key_Return)
+            self.hub.service._future.result(2)
+            APP.processEvents()
+            self.wait_shell_action()
+            self.assertEqual(jump.call_args.args, (self.window._context, str(target)))
+            opened.assert_not_called()
+
+    def test_slow_file_dialog_jump_does_not_block_search_or_dispatch_after_cancel(self):
+        self.window.show()
+        self.feed("参考图")
+        self.window._context = SimpleNamespace(hwnd=123, is_file_dialog=True)
+        entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+        dispatched = []
+
+        def slow_jump(context, path, *, cancel):
+            entered.set()
+            release.wait(.6)
+            if not cancel.is_set():
+                dispatched.append(path)
+            returned.set()
+            return bool(dispatched)
+
+        try:
+            with patch("search_ui.FileAppPluginHost.jump_captured_file_dialog", side_effect=slow_jump), \
+                    patch("search_ui.ShellInterop.execute_item") as opened:
+                QTest.keyClick(self.window.query, Qt.Key_Return)
+                self.assertTrue(entered.wait(1))
+                self.assertFalse(returned.is_set(), "搜索窗口等待了文件对话框返回")
+                self.assertFalse(self.window.open_btn.isEnabled())
+                self.feed("素材")
+                status = self.window.status.text()
+                release.set()
+                self.wait_shell_action()
+                self.assertFalse(dispatched)
+                self.assertTrue(self.window.isVisible())
+                self.assertEqual(self.window.status.text(), status)
+                opened.assert_not_called()
+        finally:
+            release.set()
+
+    def test_cancel_or_change_scope_clears_pending_file_path_action(self):
+        target = self.base / "索引外文件.txt"
+        target.touch()
+        check_path = self.hub.service._search_path
+        for operation in ("cancel", "scope"):
+            with self.subTest(operation=operation):
+                started, release = threading.Event(), threading.Event()
+
+                def slow_check(token, path, folders_only, cancel):
+                    started.set()
+                    release.wait(3)
+                    check_path(token, path, folders_only, cancel)
+
+                self.window.present(initial=str(target))
+                with patch.object(self.hub.service, "_search_path", side_effect=slow_check), \
+                        patch("search_ui.ShellInterop.execute_item") as opened:
+                    try:
+                        QTest.keyClick(self.window.query, Qt.Key_Return)
+                        self.assertTrue(started.wait(1))
+                        lookup = self.hub.service._future
+                        if operation == "cancel":
+                            self.window.reject()
+                        else:
+                            self.window.scope.setCurrentIndex(self.window.scope.findData("history"))
+                            self.window.debounce.stop()
+                    finally:
+                        release.set()
+                    lookup.result(2)
+                    APP.processEvents()
+                    opened.assert_not_called()
+
+    def test_editing_or_canceling_cannot_confirm_a_directory_from_an_old_check(self):
+        for operation in ("edit", "cancel", "browse"):
+            with self.subTest(operation=operation):
+                first = str(self.root)
+                second = str(self.base)
+                started, release = threading.Event(), threading.Event()
+                check_path = self.hub.service._search_path
+
+                def slow_check(token, path, folders_only, cancel):
+                    if path == first:
+                        started.set()
+                        release.wait(3)
+                    check_path(token, path, folders_only, cancel)
+
+                self.window.present(folders_only=True, initial=first)
+                with patch.object(self.hub.service, "_search_path", side_effect=slow_check), \
+                        patch("search_hub.ShellInterop.execute_item") as opened:
+                    try:
+                        QTest.keyClick(self.window.query, Qt.Key_Return)
+                        self.assertTrue(started.wait(1))
+                        old_check = self.hub.service._future
+                        if operation == "edit":
+                            self.window.query.setText(second)
+                            QTest.keyClick(self.window.query, Qt.Key_Return)
+                            self.hub.service._future.result(2)
+                            APP.processEvents()
+                            opened.assert_called_once_with(second)
+                        elif operation == "cancel":
+                            self.window.reject()
+                        else:
+                            def browse(*args):
+                                release.set()
+                                old_check.result(2)
+                                APP.processEvents()
+                                opened.assert_not_called()
+                                return second
+
+                            with patch("search_ui.QFileDialog.getExistingDirectory", side_effect=browse):
+                                self.window._browse()
+                            opened.assert_called_once_with(second)
+                    finally:
+                        release.set()
+                    old_check.result(2)
+                    APP.processEvents()
+                    if operation == "cancel":
+                        opened.assert_not_called()
+                    else:
+                        opened.assert_called_once_with(second)
+
+    def test_file_path_is_not_used_as_a_save_directory(self):
+        self.hub.save_image(QImage(str(self.image_path)))
+        self.window.query.setText(str(self.image_path))
+        with patch("search_hub.QFileDialog.getSaveFileName") as save:
+            QTest.keyClick(self.window.query, Qt.Key_Return)
+            self.hub.service._future.result(2)
+            APP.processEvents()
+        save.assert_not_called()
+        self.assertTrue(self.window.isVisible())
+        self.assertIn("目录暂不可用", self.window.status.text())
+
+    def test_keyword_search_refreshes_explorer_context_after_checking_a_full_path(self):
+        with patch("search_service.FileAppPluginHost.query_opened_explorer_folders", return_value=[]) as opened:
+            self.window.present(folders_only=True, initial=str(self.root))
+            self.window.debounce.stop()
+            self.window._request()
+            self.hub.service._future.result(2)
+            opened.assert_not_called()
+            self.window.query.setText("素材")
+            self.window.debounce.stop()
+            self.window._request()
+            self.hub.service._future.result(2)
+            opened.assert_called_once()
 
     def test_reconfigure_retires_old_watchers_and_closes(self):
         service = self.hub.service
@@ -672,10 +1858,11 @@ class InteractionTests(unittest.TestCase):
             stack.enter_context(patch("main.SearchHub", side_effect=lambda ctrl: SearchHub(ctrl, start=False, legacy=self.base / "missing")))
             stack.enter_context(patch("main.ActionHub", side_effect=lambda ctrl: ActionHub(ctrl, start=False)))
             stack.enter_context(patch("main.QSystemTrayIcon.show"))
-            stack.enter_context(patch("main.QTcpServer.listen", return_value=False))
+            listen = stack.enter_context(patch("main.QTcpServer.listen"))
             stack.enter_context(patch("main.GlobalShortcutManager.register_shortcut", return_value=1))
             stack.enter_context(patch("main.PinWindow.show"))
-            controller = main.LumiPinController(APP)
+            controller = main.LumiPinController(APP, listen_for_commands=False)
+            listen.assert_not_called()
             controller.dock.setAttribute(Qt.WA_DontShowOnScreen)
             controller.search.window.setAttribute(Qt.WA_DontShowOnScreen)
             controller.actions.panel.setAttribute(Qt.WA_DontShowOnScreen)
@@ -684,7 +1871,7 @@ class InteractionTests(unittest.TestCase):
                 pin = controller.pin_windows[-1]
                 self.assertEqual(pin.source_path, str(self.image_path))
                 pin.save_to_file()
-                self.assertIsNotNone(controller.search._pending_image)
+                self.assertIsNotNone(controller.search._pending_save)
                 controller.search.window.reject()
                 output = Path(os.environ.get("LUMIPIN_TEST_ARTIFACTS", str(self.base / "renders")))
                 output.mkdir(parents=True, exist_ok=True)

@@ -9,7 +9,8 @@ from ui_theme import S, is_dark_mode
 from action_wheel import ActionWheel
 from action_registry import selection_allows, order_group
 import wheel_glass
-from panel_focus import WM_HOTKEY, NavigationHotkeys, ensure_no_activate, native_windows_available
+from panel_focus import (WM_HOTKEY, NavigationHotkeys, activate_over_graphics_window,
+                         ensure_no_activate, native_windows_available, raise_without_activation)
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +43,7 @@ class ActionPanel(QDialog):
         # 轮盘不抢焦点，显示期间改用导航热键接收 Esc / Enter / 方向键 / 翻页。
         self._nav = NavigationHotkeys()
         self._presenting = False
+        self.graphics_source = 0
         self._present_generation = 0
         self._awaiting_first_paint = False
         # 暂缓显现：资源管理器唤出时先等选区读取结果，首帧提交后也保持透明，由 hub 调用 release_reveal 放行。
@@ -270,7 +272,7 @@ class ActionPanel(QDialog):
         index = self.wheel.index_at(point)
         if index >= 0:
             self.run(index)
-        elif self.wheel.in_center(point):
+        elif self.wheel.in_center(point) and not self.wheel.page_badge_at(point):
             self.dismiss(True)
 
     def refresh_hud_theme(self):
@@ -330,6 +332,11 @@ class ActionPanel(QDialog):
         if self._reveal_held:
             return  # 首帧已提交，但还在等选区读取结果：继续保持透明，release_reveal 时再显现。
         self.setWindowOpacity(1)
+        if self._native():
+            raise_without_activation(int(self.winId()))
+            if self.graphics_source:
+                active = activate_over_graphics_window(int(self.winId()), self.graphics_source)
+                log.info("图形窗口轮盘首帧：切至前台 %s", active)
         self.wheel.start_open()
         self._presenting = False
 
@@ -398,19 +405,22 @@ class ActionPanel(QDialog):
         self.wheel.feedback_hint = "点击取消" if busy else ""
         if changed:
             self.stateChanged.emit()
-        self.wheel.setToolTip(message if busy else "点击扇区执行 · 点击中心收起 · 右键收藏、调整顺序与设置")
+        self.wheel.setToolTip(message if busy else "点击扇区执行 · 点击页码或滚轮翻页 · 点击中心收起 · 右键更多操作")
         self.wheel.update()
 
     def offer_retry(self, message, title="动作未完成"):
+        self._show_error(message, title, can_retry=True)
+
+    def _show_error(self, message, title, *, can_retry):
         self.set_busy(False)
-        self._retry_available = True
+        self._retry_available = can_retry
         self.wheel.feedback_title = title
-        self.wheel.feedback_hint = "点击重试"
+        self.wheel.feedback_hint = "点击重试" if can_retry else "请检查文件"
         self.wheel.setToolTip(message)
         self.wheel.update()
 
-    def error(self, message):
-        self.offer_retry(message)
+    def error(self, message, *, can_retry=True):
+        self._show_error(message, "动作未完成", can_retry=can_retry)
 
     def dismiss(self, restore=False):
         self.hide()
@@ -467,8 +477,16 @@ class ActionPanel(QDialog):
                 self.run(self.wheel.hovered)
             return True
         if key in (Qt.Key_Down, Qt.Key_Up, Qt.Key_Left, Qt.Key_Right):
+            wheel = self.wheel
+            if not wheel.items:
+                return True
             step = 1 if key in (Qt.Key_Down, Qt.Key_Right) else -1
-            self.wheel.select_index(max(0, min(len(self.wheel.items)-1, self.wheel.hovered+step)))
+            if wheel.hovered < 0:
+                first = wheel.page * wheel.PAGE_SIZE
+                last = min(first + wheel.PAGE_SIZE, len(wheel.items)) - 1
+                wheel.select_index(first if step > 0 else last)
+            else:
+                wheel.select_index(max(0, min(len(wheel.items) - 1, wheel.hovered + step)))
             return True
         if key in (Qt.Key_PageDown, Qt.Key_PageUp):
             self.wheel.turn_page(1 if key == Qt.Key_PageDown else -1)

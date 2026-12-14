@@ -2,6 +2,7 @@
 import gc
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,7 +23,7 @@ from window_layout import fit_dialog_to_screen
 from config_manager import ConfigManager
 from PIL import Image
 from PyQt5.QtWidgets import QApplication, QPushButton
-from PyQt5.QtCore import QRect, QSize, QPoint
+from PyQt5.QtCore import Qt, QRect, QSize, QPoint
 from PyQt5.QtTest import QTest
 
 APP = QApplication.instance() or QApplication([])
@@ -174,6 +175,135 @@ class RecordingTests(unittest.TestCase):
                 dialog._export_task._pool.shutdown(wait=True)
                 dialog._preview_decoder.wait(5)
 
+    def test_escape_during_recording_stops_into_preview_and_keeps_frames(self):
+        with patch.dict(os.environ, {"LUMIPIN_RAW_RECORDING": "1"}):
+            dialog = pro_features.ScreenRecorderDialog(QRect(0, 0, 160, 90))
+        dialog.setAttribute(Qt.WA_DontShowOnScreen)
+        dialog.region_overlay.setAttribute(Qt.WA_DontShowOnScreen)
+        try:
+            for option in (dialog.chk_mouse, dialog.chk_key, dialog.chk_camera):
+                option.setChecked(False)
+            frame = Image.new("RGB", (160, 90), "blue")
+            dialog.show()
+            with patch("pro_features.grab_screen_rect_pil", return_value=frame):
+                dialog.rec_btn.click()
+                self.assertTrue(dialog.is_recording)
+                self.assertGreaterEqual(len(dialog.recorded_frames), 1)
+                QTest.keyClick(dialog, Qt.Key_Escape)
+            self.assertFalse(dialog.is_recording)
+            self.assertTrue(dialog.isVisible())
+            self.assertTrue(dialog.export_gif_btn.isEnabled())
+            self.assertEqual(dialog.recorded_frames[0].getpixel((0, 0)), (0, 0, 255))
+            with patch.object(dialog, "_confirm_discard", return_value=False, create=True) as confirm:
+                dialog.bottom_close_btn.click()
+                confirm.assert_called_once()
+                self.assertTrue(dialog.isVisible())
+        finally:
+            dialog.done(0)
+            dialog._preview_decoder.wait(5)
+
+    def test_closing_during_export_keeps_the_job_and_only_saved_ranges_can_close_directly(self):
+        with patch.dict(os.environ, {"LUMIPIN_RAW_RECORDING": "1"}):
+            dialog = pro_features.ScreenRecorderDialog(QRect(0, 0, 160, 90))
+        dialog.setAttribute(Qt.WA_DontShowOnScreen)
+        dialog.region_overlay.setAttribute(Qt.WA_DontShowOnScreen)
+        entered, release = threading.Event(), threading.Event()
+
+        def export(frames, path, durations, cancel, progress):
+            entered.set()
+            if not release.wait(4):
+                raise RuntimeError("等待测试关闭超时")
+            self.assertFalse(cancel.is_set())
+            Path(path).write_bytes(b"LumiPin export")
+
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "example.gif"
+            try:
+                for shade in ("red", "green", "blue"):
+                    dialog.recorded_frames.append(Image.new("RGB", (160, 90), shade))
+                dialog.show()
+                dialog._finish_recording_ui()
+                dialog.trim_slider.set_frames(dialog.recorded_frames, (0, 1))
+                with patch("pro_features.export_gif_stream", side_effect=export), \
+                        patch.object(dialog, "_ask_export_path", return_value=str(target)), \
+                        patch.object(dialog, "_confirm_discard", return_value=False, create=True) as confirm:
+                    dialog.export_gif_btn.click()
+                    self.assertTrue(entered.wait(2))
+                    dialog.top_close_btn.click()
+                    self.assertTrue(dialog.isVisible())
+                    self.assertTrue(dialog._export_running)
+                    self.assertFalse(dialog._export_task._cancel.is_set())
+                    release.set()
+                    dialog._export_task.future.result(2)
+                    deadline = time.monotonic() + 2
+                    while dialog._export_running and time.monotonic() < deadline:
+                        QTest.qWait(10)
+                    self.assertFalse(dialog._export_running)
+                    self.assertEqual(target.read_bytes(), b"LumiPin export")
+                    dialog.trim_slider.set_frames(dialog.recorded_frames, (1, 2))
+                    self.assertFalse(dialog.close())
+                    confirm.assert_called_once()
+                    self.assertTrue(dialog.isVisible())
+                    dialog.trim_slider.set_frames(dialog.recorded_frames, (0, 1))
+                    self.assertTrue(dialog.close())
+                    self.assertFalse(dialog.isVisible())
+                    confirm.assert_called_once()
+            finally:
+                release.set()
+                if not dialog._record_closing:
+                    dialog.done(0)
+                dialog._export_task._pool.shutdown(wait=True)
+                dialog._preview_decoder.wait(5)
+
+    def test_mp4_cancel_unblocks_stalled_encoder_and_preserves_existing_file(self):
+        with patch.dict(os.environ, {'LUMIPIN_RAW_RECORDING': '1'}):
+            dialog = pro_features.ScreenRecorderDialog(QRect(0, 0, 640, 360))
+        dialog.setAttribute(Qt.WA_DontShowOnScreen)
+        dialog.recorded_frames.append(Image.new('RGB', (640, 360), 'red'))
+        launched = []
+        popen = subprocess.Popen
+        with tempfile.TemporaryDirectory() as directory:
+            ready = Path(directory) / 'ready'
+            target = Path(directory) / 'clip.mp4'
+            target.write_bytes(b'previous export')
+
+            def start_stalled_encoder(command, **kwargs):
+                self.assertEqual(command[0], 'fixture-ffmpeg')
+                child = popen([sys.executable, '-c',
+                               'import sys,time; from pathlib import Path; '
+                               'Path(sys.argv[1]).touch(); time.sleep(30)', str(ready)], **kwargs)
+                launched.append(child)
+                return child
+
+            try:
+                with patch('pro_features._find_ffmpeg', return_value='fixture-ffmpeg'), \
+                        patch('subprocess.Popen', side_effect=start_stalled_encoder), \
+                        patch('cv2.VideoWriter') as fallback:
+                    dialog._start_export(dialog.recorded_frames[:], str(target), fps=30)
+                    deadline = time.monotonic() + 4
+                    while not ready.exists() and time.monotonic() < deadline:
+                        QTest.qWait(10)
+                    self.assertTrue(ready.exists())
+                    self.assertTrue(dialog._export_running)
+                    dialog.cancel_export_btn.click()
+                    deadline = time.monotonic() + 1.5
+                    while dialog._export_running and time.monotonic() < deadline:
+                        QTest.qWait(10)
+                    self.assertFalse(dialog._export_running, '取消仍卡在 FFmpeg 输入管道')
+                    self.assertIsNotNone(launched[0].poll())
+                    self.assertEqual(target.read_bytes(), b'previous export')
+                    self.assertEqual(list(Path(directory).glob('.LumiPin-export-*')), [])
+                    self.assertEqual(len(dialog.recorded_frames), 1)
+                    fallback.assert_not_called()
+            finally:
+                for child in launched:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(3)
+                dialog.done(0)
+                dialog._export_task._pool.shutdown(wait=True)
+                dialog._preview_decoder.wait(3)
+
     def test_record_again_replaces_old_clip_and_preview(self):
         dialog=pro_features.ScreenRecorderDialog(QRect(0,0,160,90))
         old=None
@@ -204,6 +334,135 @@ class RecordingTests(unittest.TestCase):
         finally:
             dialog.done(0)
             if dialog._record_session:dialog._record_session.wait(3)
+            dialog._preview_decoder.wait(5)
+
+    def test_failed_rerecord_restores_previous_clip_range_and_export_timing(self):
+        dialog = pro_features.ScreenRecorderDialog(QRect(0, 0, 160, 90))
+        preparing, release = threading.Event(), threading.Event()
+
+        def finish_capture():
+            deadline = time.monotonic() + 5
+            while dialog.is_recording and time.monotonic() < deadline:
+                QTest.qWait(10)
+            self.assertFalse(dialog.is_recording)
+
+        def fail_preparation(store, size, cancel):
+            preparing.set()
+            if not release.wait(3):
+                raise RuntimeError("等待测试释放录制准备超时")
+            raise OSError("第二次录制的编码器启动失败")
+
+        try:
+            for option in (dialog.chk_mouse, dialog.chk_key, dialog.chk_camera):
+                option.setChecked(False)
+            with patch("pro_features.grab_screen_rect_pil", return_value=Image.new("RGB", (160, 90), "red")):
+                dialog._toggle_recording()
+                wait_recorded_frames(dialog, 4)
+                dialog._toggle_recording()
+                finish_capture()
+            previous = dialog.recorded_frames
+            timestamps = list(dialog.frame_times)
+            dialog.trim_slider._apply_range(1, 2, 1)
+            dialog.trim_slider.previewRequested.emit(2)
+            self.assertEqual(dialog.playhead_idx, 2)
+            previous_interval = dialog._effective_interval_ms()
+            dialog.fps_combo.setCurrentIndex(dialog.fps_combo.findData(10))
+
+            with patch("pro_features.prepare_recording_store", side_effect=fail_preparation):
+                dialog._toggle_recording()
+                failed = dialog.recorded_frames
+                try:
+                    self.assertTrue(preparing.wait(2))
+                    self.assertIsNot(failed, previous)
+                finally:
+                    release.set()
+                finish_capture()
+
+            self.assertIs(dialog.recorded_frames, previous)
+            self.assertFalse(previous.closed)
+            self.assertEqual(dialog.frame_times, timestamps)
+            self.assertEqual(dialog._effective_interval_ms(), previous_interval)
+            self.assertEqual(dialog.trim_slider.trim_range(), (1, 2))
+            self.assertEqual(dialog.playhead_idx, 2)
+            self.assertEqual(dialog.trim_slider.playhead(), 2)
+            self.assertTrue(dialog.export_video_btn.isEnabled())
+            self.assertIn("已恢复上一段", dialog.clip_info_lbl.text())
+            self.assertIn("编码器启动失败", dialog.clip_info_lbl.toolTip())
+            self.assertTrue(dialog._preview_decoder.wait(3))
+            self.assertTrue(failed.closed)
+
+            with tempfile.TemporaryDirectory() as folder:
+                target = Path(folder) / "restored.gif"
+                with patch.object(dialog, "_ask_export_path", return_value=str(target)):
+                    dialog.export_gif_btn.click()
+                deadline = time.monotonic() + 5
+                while dialog._export_running and time.monotonic() < deadline:
+                    QTest.qWait(10)
+                with Image.open(target) as gif:
+                    self.assertEqual(gif.convert("RGB").getpixel((0, 0)), (255, 0, 0))
+        finally:
+            release.set()
+            dialog.done(0)
+            if dialog._record_session:
+                dialog._record_session.wait(3)
+            dialog._preview_decoder.wait(5)
+
+    def test_raw_rerecord_with_disk_error_keeps_the_previous_clip(self):
+        with patch.dict(os.environ, {"LUMIPIN_RAW_RECORDING": "1"}):
+            dialog = pro_features.ScreenRecorderDialog(QRect(0, 0, 160, 90))
+        try:
+            for option in (dialog.chk_mouse, dialog.chk_key, dialog.chk_camera):
+                option.setChecked(False)
+            frame = Image.new("RGB", (160, 90), "blue")
+            previous = dialog.recorded_frames
+            previous.append(frame)
+            dialog._finish_recording_ui()
+            with patch("pro_features.grab_screen_rect_pil", return_value=frame), \
+                    patch.object(DiskFrameStore, "append", side_effect=OSError("磁盘已满")):
+                dialog._toggle_recording()
+            self.assertIs(dialog.recorded_frames, previous)
+            self.assertEqual(dialog.recorded_frames[0].getpixel((0, 0)), (0, 0, 255))
+            self.assertFalse(dialog.rec_timer.isActive())
+            self.assertTrue(dialog.export_gif_btn.isEnabled())
+            self.assertIn("磁盘已满", dialog.clip_info_lbl.toolTip())
+        finally:
+            dialog.done(0)
+            dialog._preview_decoder.wait(5)
+
+    def test_close_while_rerecord_prepares_releases_both_stores(self):
+        from task_control import check_cancelled
+        dialog = pro_features.ScreenRecorderDialog(QRect(0, 0, 160, 90))
+        preparing, release = threading.Event(), threading.Event()
+        previous = dialog.recorded_frames
+        session = None
+
+        def wait_in_preparation(store, size, cancel):
+            preparing.set()
+            if not release.wait(3):
+                raise RuntimeError("等待测试释放录制准备超时")
+            check_cancelled(cancel)
+
+        try:
+            previous.append(Image.new("RGB", (160, 90), "red"))
+            previous.finish()
+            dialog._finish_recording_ui()
+            with patch("pro_features.prepare_recording_store", side_effect=wait_in_preparation):
+                dialog._toggle_recording()
+                session = dialog._record_session
+                replacement = dialog.recorded_frames
+                self.assertTrue(preparing.wait(2))
+                self.assertFalse(previous.closed)
+                dialog.done(0)
+                release.set()
+                self.assertTrue(session.wait(3))
+                self.assertTrue(dialog._preview_decoder.wait(5))
+            self.assertTrue(previous.closed)
+            self.assertTrue(replacement.closed)
+        finally:
+            release.set()
+            dialog.done(0)
+            if session is not None:
+                session.wait(3)
             dialog._preview_decoder.wait(5)
 
     def test_empty_recording_clears_old_preview_and_allows_retry(self):
@@ -418,6 +677,105 @@ class RecordingTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_gif_rounds_cumulative_duration_instead_of_shortening_every_frame(self):
+        frames = [Image.new("RGB", (12, 8), (i, 0, 0)) for i in range(30)]
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "out.gif"
+            export_gif_stream(frames, target, [1000 / 30] * len(frames))
+            with Image.open(target) as gif:
+                self.assertEqual(gif.n_frames, 30)
+                duration = 0
+                for i in range(gif.n_frames):
+                    gif.seek(i)
+                    duration += gif.info["duration"]
+                    self.assertLessEqual(abs(duration - (i + 1) * 1000 / 30), 5)
+                self.assertEqual(duration, 1000)
+
+    def test_trimmed_gif_and_preview_keep_capture_pause_but_exclude_gap_after_trim(self):
+        dialog = pro_features.ScreenRecorderDialog(QRect(20, 20, 12, 8))
+        try:
+            frames = [Image.new("RGB", (12, 8), (i * 50, 0, 0)) for i in range(4)]
+            dialog.recorded_frames = FrameView(frames, range(4))
+            dialog.frame_times = [0.0, .05, 2.55, 8.0]
+            dialog._on_trim_changed(0, 2)
+            self.assertEqual(dialog._frame_duration_ms(1), 2500)
+            self.assertEqual(dialog._frame_duration_ms(2), 1000)
+            timings = dialog._trimmed_gif_durations_ms(3)
+            with tempfile.TemporaryDirectory() as folder:
+                target = Path(folder) / "out.gif"
+                export_gif_stream(dialog._trimmed_frames(), target, timings)
+                with Image.open(target) as gif:
+                    delays = []
+                    for i in range(gif.n_frames):
+                        gif.seek(i)
+                        delays.append(gif.info["duration"])
+                self.assertEqual(delays, [50, 2500, 1000])
+        finally:
+            dialog.done(0)
+
+    def test_preview_catches_up_to_timeline_after_ui_stall(self):
+        dialog = pro_features.ScreenRecorderDialog(QRect(20, 20, 12, 8))
+        try:
+            dialog.recorded_frames = FrameView(list(range(6)), range(6))
+            dialog.frame_times = [0.0, .05, .10, .15, .20, .25]
+            dialog._on_trim_changed(0, 5)
+            dialog.chk_loop.setChecked(False)
+            with patch('pro_features.time.perf_counter', return_value=10.0) as clock, \
+                    patch.object(dialog, '_show_frame_at'):
+                dialog._start_playback()
+                self.assertEqual(dialog.playhead_idx, 0)
+                clock.return_value = 10.215
+                dialog._playback_tick()
+                self.assertEqual(dialog.playhead_idx, 4)
+                self.assertAlmostEqual(dialog.play_timer.interval(), 35, delta=1)
+                clock.return_value = 10.32
+                dialog._playback_tick()
+                self.assertEqual(dialog.playhead_idx, 5)
+                self.assertFalse(dialog.is_playing)
+        finally:
+            dialog.done(0)
+
+    def test_preview_loop_keeps_time_after_unchecking_loop(self):
+        dialog = pro_features.ScreenRecorderDialog(QRect(20, 20, 12, 8))
+        try:
+            dialog.recorded_frames = FrameView(list(range(3)), range(3))
+            dialog.frame_times = [10.0, 10.1, 10.3]
+            dialog._on_trim_changed(0, 2)
+            dialog.chk_loop.setChecked(True)
+            dialog.playhead_idx = 1
+            with patch('pro_features.time.perf_counter', return_value=12.0) as clock, \
+                    patch.object(dialog, '_show_frame_at'):
+                dialog._start_playback()
+                clock.return_value = 12.55  # 绕回开头后已播放了 0.20 秒。
+                dialog._playback_tick()
+                self.assertEqual(dialog.playhead_idx, 1)
+                dialog.chk_loop.setChecked(False)
+                clock.return_value = 12.68
+                dialog._playback_tick()
+                self.assertEqual(dialog.playhead_idx, 2)
+                self.assertTrue(dialog.is_playing)
+                clock.return_value = 12.85
+                dialog._playback_tick()
+                self.assertFalse(dialog.is_playing)
+        finally:
+            dialog.done(0)
+
+    def test_gif_splits_a_pause_that_exceeds_the_file_format_limit(self):
+        red = Image.new("RGB", (12, 8), "red")
+        blue = Image.new("RGB", (12, 8), "blue")
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "out.gif"
+            export_gif_stream([red, blue], target, [655360, 40])
+            with Image.open(target) as gif:
+                self.assertEqual(gif.n_frames, 3)
+                delays = []
+                for i, color in enumerate([(255, 0, 0), (255, 0, 0), (0, 0, 255)]):
+                    gif.seek(i)
+                    self.assertEqual(gif.convert("RGB").getpixel((0, 0)), color)
+                    delays.append(gif.info["duration"])
+                self.assertTrue(all(20 <= delay <= 655350 for delay in delays))
+                self.assertEqual(sum(delays), 655400)
+
     def test_scrubbing_timeline_and_video_jitter_stay_lazy(self):
         dialog = pro_features.ScreenRecorderDialog(QRect(20, 20, 100, 80))
         try:
@@ -429,8 +787,9 @@ class RecordingTests(unittest.TestCase):
             self.assertIs(dialog.trim_slider._frames, dialog.recorded_frames)
             frames, fps = dialog._trimmed_video_frames_and_fps()
             self.assertIsInstance(frames, FrameView)
-            self.assertAlmostEqual(fps, 20)
-            self.assertEqual([image.getpixel((0, 0))[0] for image in frames], [50, 50, 100, 150])
+            expected_seconds = .15 - .03 + .05
+            self.assertLessEqual(abs(len(frames) / fps - expected_seconds), .5 / fps)
+            self.assertEqual([image.getpixel((0, 0))[0] for image in frames], [50, 50, 50, 100, 150])
             dialog._show_frame_at(3)
             deadline=time.monotonic()+3
             while dialog.preview_lbl.pixmap() is None and time.monotonic()<deadline:QTest.qWait(10)
@@ -443,11 +802,36 @@ class RecordingTests(unittest.TestCase):
                 video = cv2.VideoCapture(path)
                 try:
                     self.assertTrue(video.isOpened(), codec)
-                    self.assertEqual(round(video.get(cv2.CAP_PROP_FRAME_COUNT)), 4)
+                    self.assertEqual(round(video.get(cv2.CAP_PROP_FRAME_COUNT)), 5)
+                    duration = video.get(cv2.CAP_PROP_FRAME_COUNT) / video.get(cv2.CAP_PROP_FPS)
+                    self.assertLessEqual(abs(duration - expected_seconds), .5 / fps)
                     self.assertEqual(round(video.get(cv2.CAP_PROP_FRAME_WIDTH)), 100)
                     self.assertEqual(round(video.get(cv2.CAP_PROP_FRAME_HEIGHT)), 80)
                 finally:
                     video.release()
+        finally:
+            dialog.done(0)
+
+    def test_mp4_long_capture_gap_uses_recorded_rate_and_retains_endpoints(self):
+        dialog = pro_features.ScreenRecorderDialog(QRect(20, 20, 12, 12))
+        reads = []
+
+        class SourceFrames(list):
+            def __getitem__(self, index):
+                reads.append(index)
+                return super().__getitem__(index)
+
+        try:
+            dialog.frame_times = [110.0, 110.04, 112.04, 112.08]
+            dialog.recorded_frames = FrameView(SourceFrames([0, 1, 2, 3]), range(4))
+            dialog._recorded_interval_ms = 42  # 录制完成后用户可能已切换帧率选项。
+            dialog.fps_combo.setCurrentIndex(dialog.fps_combo.findData(10))
+            dialog._on_trim_changed(0, 3)
+            frames, fps = dialog._trimmed_video_frames_and_fps()
+            self.assertEqual(fps, 24)
+            self.assertEqual(list(frames), [0] + [1] * 48 + [2] + [3] * 17)
+            self.assertEqual(reads, [0, 1, 2, 3])
+            self.assertEqual(list(frames[-3:]), [3, 3, 3])
         finally:
             dialog.done(0)
 
@@ -484,6 +868,95 @@ class RecordingTests(unittest.TestCase):
 class LayoutTests(unittest.TestCase):
     def tearDown(self):
         self.assertEqual(EVENT_ERRORS, [])
+
+    def test_recorder_actions_fit_small_high_dpi_work_area(self):
+        old = ui_theme._scale_cache
+        ui_theme._scale_cache = 2.0
+        ui_theme.apply_app_theme(APP)
+        area = QRect(-1366, 0, 1366, 728)
+        target = area.adjusted(20, 20, -20, -80)
+        try:
+            with patch('pro_features.get_monitor_rect_at', return_value=area):
+                dialog = pro_features.ScreenRecorderDialog(target)
+                dialog.setAttribute(Qt.WA_DontShowOnScreen)
+                dialog.show()
+                APP.processEvents()
+                try:
+                    self.assertTrue(area.contains(dialog.geometry()), str(dialog.geometry()))
+                    dialog.rec_btn.setText('■ 停止录制')
+                    for button in (dialog.rec_btn, dialog.top_close_btn):
+                        rect = QRect(button.mapToGlobal(QPoint()), button.size())
+                        self.assertTrue(area.contains(rect), str(rect))
+                    dialog._show_export_done(
+                        'C:/Temp/LumiPin_recorder_long_output_name.mp4', 'MP4 · H.264 · 30.0 FPS'
+                    )
+                    APP.processEvents()
+                    for button in (dialog.export_video_btn, dialog.export_gif_btn, dialog.reveal_export_btn):
+                        rect = QRect(button.mapToGlobal(QPoint()), button.size())
+                        self.assertTrue(button.isVisible() and area.contains(rect), str(rect))
+                    dialog._set_export_busy(True)
+                    APP.processEvents()
+                    rect = QRect(dialog.cancel_export_btn.mapToGlobal(QPoint()), dialog.cancel_export_btn.size())
+                    self.assertTrue(dialog.cancel_export_btn.isVisible() and area.contains(rect), str(rect))
+                    scroll = dialog.workspace_scroll
+                    self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+                    self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+                    scroll.ensureWidgetVisible(dialog.trim_slider, 0, 0)
+                    APP.processEvents()
+                    track = QRect(dialog.trim_slider.mapToGlobal(QPoint()), dialog.trim_slider.size())
+                    viewport = QRect(scroll.viewport().mapToGlobal(QPoint()), scroll.viewport().size())
+                    self.assertTrue(viewport.contains(track), str(track))
+                    self.assertEqual(QRect(dialog.cancel_export_btn.mapToGlobal(QPoint()),
+                                           dialog.cancel_export_btn.size()), rect)
+                finally:
+                    dialog.done(0)
+                    dialog._preview_decoder.wait(3)
+        finally:
+            ui_theme._scale_cache = old
+            ui_theme.apply_app_theme(APP)
+
+    def test_recorder_reflows_when_dragged_to_tiny_secondary_screen(self):
+        old = ui_theme._scale_cache
+        ui_theme._scale_cache = 2.0
+        ui_theme.apply_app_theme(APP)
+        large = QRect(0, 0, 2560, 1400)
+        small = QRect(-640, 0, 640, 480)
+        try:
+            with patch('pro_features.get_monitor_rect_at', return_value=large) as monitor:
+                dialog = pro_features.ScreenRecorderDialog(QRect(100, 100, 400, 200))
+                dialog.setAttribute(Qt.WA_DontShowOnScreen)
+                dialog.show()
+                APP.processEvents()
+                try:
+                    self.assertTrue(large.contains(dialog.geometry()))
+                    self.assertFalse(dialog.geometry().intersects(dialog.target_rect))
+                    QTest.mousePress(dialog, Qt.LeftButton, pos=QPoint(2, 2))
+                    dialog.move(-700, -20)
+                    monitor.return_value = small
+                    QTest.mouseRelease(dialog, Qt.LeftButton, pos=QPoint(2, 2))
+                    dialog._show_export_done('C:/Temp/clip.gif', 'GIF 动图')
+                    APP.processEvents()
+                    self.assertTrue(small.contains(dialog.geometry()), str(dialog.geometry()))
+                    buttons = (dialog.top_close_btn, dialog.rec_btn, dialog.reveal_export_btn,
+                               dialog.export_video_btn, dialog.export_gif_btn)
+                    boxes = [(button.text(), QRect(button.mapToGlobal(QPoint()), button.size())) for button in buttons]
+                    for i, (label, box) in enumerate(boxes):
+                        self.assertTrue(small.contains(box), (label, box))
+                        self.assertFalse(any(box.intersects(other) for _, other in boxes[i+1:]), boxes)
+                    scroll = dialog.workspace_scroll
+                    self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+                    scroll.ensureWidgetVisible(dialog.trim_slider, 0, 0)
+                    self.assertTrue(scroll.viewport().rect().contains(
+                        QRect(dialog.trim_slider.mapToGlobal(QPoint()) - scroll.viewport().mapToGlobal(QPoint()),
+                              dialog.trim_slider.size())
+                    ))
+                finally:
+                    dialog.done(0)
+                    dialog._preview_decoder.wait(3)
+        finally:
+            ui_theme._scale_cache = old
+            ui_theme.apply_app_theme(APP)
+
     def test_small_work_area_at_200_percent(self):
         old = ui_theme._scale_cache
         ui_theme._scale_cache = 2.0

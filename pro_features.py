@@ -24,19 +24,20 @@ import math
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 import time
 import weakref
 import urllib.parse
 import urllib.request
-from typing import Callable, Dict, List, Optional, Tuple, Union
+from bisect import bisect_right
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 import app_paths
-from recording_store import DiskFrameStore, FrameView, export_gif_stream
-from recording_encoded import EncodedFrameStore
+from recording_store import DiskFrameStore, export_gif_stream, resample_video_frames
+from recording_encoded import EncodedFrameStore, EncoderProcessError, write_video_stream
 from recording_session import RecordingSession, queue_frames_for
 from recording_preview import RecordingDecoder
 from recording_backend import prepare_recording_store
@@ -52,7 +53,7 @@ except Exception:
 from background_tasks import LatestTask, check_cancelled, TaskCancelled
 from recognition_service import recognize_image, translate_text_cached, record_recognition
 
-from PyQt5.QtCore import QBuffer, QEvent, QIODevice, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QBuffer, QEvent, QIODevice, QPoint, QPointF, QRect, QRectF, QSize, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
     QBrush,
     QColor,
@@ -71,20 +72,24 @@ from PyQt5.QtGui import (
 from PyQt5.QtPrintSupport import QPrinter
 from PyQt5.QtWidgets import (
     QApplication,
+    QBoxLayout,
     QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLayout,
     QLineEdit,
     QMessageBox,
     QSizePolicy,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QTableWidget,
@@ -118,6 +123,7 @@ from ui_theme import (
     paint_hud_card,
 )
 from vision_engine import OcrEngine, pil_to_qimage, qimage_to_pil
+from window_layout import FormScrollArea, fit_dialog_to_screen, set_dialog_anchor
 from win_utils import (
     WindowSystem,
     get_monitor_rect_at,
@@ -224,27 +230,28 @@ class RecognitionEngine:
     def detect_text_region_at_point(
         qimg: QImage, pt: QPointF, cached_blocks: Optional[List[Dict]] = None
     ) -> QRectF:
-        """
-        【图像贴图标注时右键选择文本范围】：
-        1. 若已有 OCR 词块/行坐标缓存且命中，优先返回精确文本行范围；
-        2. 同时提供基于局部梯度连通性的毫秒级视觉文本行自动框选算法（无需等待外部进程，零延迟响应右键点击）。
-        """
+        """优先命中已有文字块，否则从点击位置附近的像素边缘估计文本行。"""
+        if qimg.isNull():
+            return QRectF()
+        bounds = QRectF(qimg.rect())
         ix, iy = int(pt.x()), int(pt.y())
         if cached_blocks:
             for blk in cached_blocks:
                 rc: QRect = blk.get("rect", QRect())
                 if rc.adjusted(-6, -4, 6, 4).contains(ix, iy):
-                    return QRectF(rc.adjusted(-3, -2, 3, 2))
+                    return QRectF(rc.adjusted(-3, -2, 3, 2)).intersected(bounds)
 
-        # 毫秒级视觉边缘连通域文本行检测（纯 NumPy 实现，耗时 < 3ms）
-        if qimg.isNull():
-            return QRectF(pt.x() - 40, pt.y() - 12, 80, 24)
-
-        pil_gray = qimage_to_pil(qimg).convert("L")
-        arr = np.array(pil_gray, dtype=np.int16)
-        h, w = arr.shape
+        w, image_height = qimg.width(), qimg.height()
         ix = max(0, min(w - 1, ix))
-        iy = max(0, min(h - 1, iy))
+        iy = max(0, min(image_height - 1, iy))
+        radius = 48
+        # 只读搜索高度内的像素，多取上方一行给纵向梯度。全宽保留长文本行的边界。
+        first_row = max(0, iy - radius - 1)
+        end_row = min(image_height, iy + radius + 1)
+        band_image = qimg.copy(0, first_row, w, end_row - first_row)
+        arr = np.array(qimage_to_pil(band_image).convert("L"), dtype=np.int16)
+        h = arr.shape[0]
+        iy -= first_row
 
         # 计算水平方向与垂直方向局部对比度（检测文字笔画密集区）
         gx = np.abs(np.diff(arr, axis=1, prepend=arr[:, :1]))
@@ -257,10 +264,10 @@ class RecognitionEngine:
         row_density = np.mean(edge[:, win_x1:win_x2], axis=1)
 
         top = iy
-        while top > 0 and row_density[top] > 0.03 and (iy - top) < 48:
+        while top > 0 and row_density[top] > 0.03 and (iy - top) < radius:
             top -= 1
         bottom = iy
-        while bottom < h - 1 and row_density[bottom] > 0.03 and (bottom - iy) < 48:
+        while bottom < h - 1 and row_density[bottom] > 0.03 and (bottom - iy) < radius:
             bottom += 1
 
         if bottom - top < 8:
@@ -300,7 +307,8 @@ class RecognitionEngine:
             left = max(0, ix - 45)
             right = min(w - 1, ix + 45)
 
-        return QRectF(max(0, left - 4), max(0, top - 3), min(w - left + 8, right - left + 8), bottom - top + 6)
+        box = QRectF(max(0, left - 4), max(0, first_row + top - 3), right - left + 8, bottom - top + 6)
+        return box.intersected(bounds)
 
     @staticmethod
     def detect_word_rect_at(qimg: QImage, pt: QPoint, cached_blocks: Optional[List[Dict]] = None) -> QRect:
@@ -1865,6 +1873,7 @@ def _base_pro_dialog_qss() -> str:
             background-color: {card_c};
             color: {txt_main};
             selection-background-color: {sel_bg};
+            selection-color: {txt_main};
         }}
         QPlainTextEdit#borderlessEdit, QTableWidget#borderlessTable {{
             border: none;
@@ -1962,7 +1971,9 @@ class HudTitleLabel(QLabel):
         painter.setRenderHint(QPainter.TextAntialiasing, True)
         painter.setFont(self.font())
         painter.setPen(self.palette().color(self.foregroundRole()))
-        draw_aligned_text(painter, QRectF(self.contentsRect()), self.text(), self.alignment())
+        rect = self.contentsRect()
+        text = painter.fontMetrics().elidedText(self.text(), Qt.ElideRight, rect.width())
+        draw_aligned_text(painter, QRectF(rect), text, self.alignment())
         painter.end()
 
 
@@ -2088,71 +2099,48 @@ class AiEngineConfigDialog(ProHudDialog):
         super().__init__(parent)
         self.cfg = config or ConfigManager()
         self.setWindowTitle("AI 翻译引擎设置")
-        pad = self._shadow_pad
-        self.resize(S(490) + pad * 2, S(360) + pad * 2)
+        pad = self._shadow_pad + S(12)
+        self.resize(S(480), S(390))
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(pad + S(18), pad + S(16), pad + S(18), pad + S(16))
-        layout.setSpacing(S(12))
+        layout.setSizeConstraint(QLayout.SetNoConstraint)
+        layout.setContentsMargins(pad, pad, pad, pad)
+        layout.setSpacing(S(8))
+        layout.addLayout(self.build_hud_header("settings", "#0A84FF", "翻译引擎设置"))
 
-        layout.addLayout(
-            self.build_hud_header(
-                "settings",
-                "#0A84FF",
-                "AI 翻译通道与大模型配置",
-                "内置免配置神经网络秒级翻译，或自定义接入 OpenAI / DeepSeek / 豆包接口",
-            )
-        )
-
-        form_card = VectorCardFrame(self, radius=10.0)
-        form_lay = QVBoxLayout(form_card)
-        form_lay.setContentsMargins(S(14), S(14), S(14), S(14))
-        form_lay.setSpacing(S(10))
-
-        row_mode = QHBoxLayout()
-        lbl_mode = QLabel("优先引擎:", form_card)
-        lbl_mode.setFixedWidth(S(68))
-        row_mode.addWidget(lbl_mode)
-        self.provider_combo = RecorderVectorComboBox(form_card)
-        self.provider_combo.addItem("智能自动 (配置了 Key 则用大模型，否则用内置高速翻译)", "auto")
-        self.provider_combo.addItem("仅使用内置免配置神经网络翻译 (极速 <150ms)", "neural")
-        self.provider_combo.addItem("优先使用自定义 AI 大模型接口 (OpenAI 兼容)", "llm")
+        self.form_scroll = FormScrollArea(self)
+        layout.addWidget(self.form_scroll, 1)
+        body = self.form_scroll.widget()
+        form = body.layout()
+        self.provider_combo = RecorderVectorComboBox(body)
+        self.provider_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.provider_combo.addItem("自动选择", "auto")
+        self.provider_combo.addItem("仅使用免配置翻译", "neural")
+        self.provider_combo.addItem("优先使用自定义模型", "llm")
         cur_p = str(self.cfg.get("AI.Provider", "auto") or "auto")
         idx_p = self.provider_combo.findData(cur_p)
         if idx_p >= 0:
             self.provider_combo.setCurrentIndex(idx_p)
-        row_mode.addWidget(self.provider_combo, 1)
-        form_lay.addLayout(row_mode)
 
-        row_url = QHBoxLayout()
-        lbl_url = QLabel("API 地址:", form_card)
-        lbl_url.setFixedWidth(S(68))
-        row_url.addWidget(lbl_url)
-        self.url_edit = QLineEdit(str(self.cfg.get("AI.BaseUrl", "https://api.deepseek.com/v1") or ""), form_card)
+        self.url_edit = QLineEdit(str(self.cfg.get("AI.BaseUrl", "https://api.deepseek.com/v1") or ""), body)
         self.url_edit.setPlaceholderText("例如 https://api.deepseek.com/v1 或豆包/千问兼容地址")
-        row_url.addWidget(self.url_edit, 1)
-        form_lay.addLayout(row_url)
-
-        row_model = QHBoxLayout()
-        lbl_model = QLabel("模型名称:", form_card)
-        lbl_model.setFixedWidth(S(68))
-        row_model.addWidget(lbl_model)
-        self.model_edit = QLineEdit(str(self.cfg.get("AI.Model", "deepseek-chat") or ""), form_card)
+        self.model_edit = QLineEdit(str(self.cfg.get("AI.Model", "deepseek-chat") or ""), body)
         self.model_edit.setPlaceholderText("例如 deepseek-chat / gpt-4o-mini / qwen-plus")
-        row_model.addWidget(self.model_edit, 1)
-        form_lay.addLayout(row_model)
-
-        row_key = QHBoxLayout()
-        lbl_key = QLabel("API Key :", form_card)
-        lbl_key.setFixedWidth(S(68))
-        row_key.addWidget(lbl_key)
-        self.key_edit = QLineEdit(str(self.cfg.get("AI.ApiKey", "") or ""), form_card)
+        self.key_edit = QLineEdit(str(self.cfg.get("AI.ApiKey", "") or ""), body)
         self.key_edit.setEchoMode(QLineEdit.PasswordEchoOnEdit)
-        self.key_edit.setPlaceholderText("选填：留空则默认使用内置免配置 AI 神经网络翻译")
-        row_key.addWidget(self.key_edit, 1)
-        form_lay.addLayout(row_key)
-
-        layout.addWidget(form_card, 1)
+        self.key_edit.setPlaceholderText("按需填写自定义模型使用的密钥")
+        for title, field in (("优先引擎", self.provider_combo), ("API 地址", self.url_edit),
+                             ("模型名称", self.model_edit), ("API Key", self.key_edit)):
+            label = QLabel(title, body)
+            label.setBuddy(field)
+            field.setAccessibleName(title)
+            form.addWidget(label)
+            form.addWidget(field)
+        self.status = QLabel(body)
+        self.status.setWordWrap(True)
+        self.status.hide()
+        form.addWidget(self.status)
+        form.addStretch()
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(S(8))
@@ -2165,11 +2153,27 @@ class AiEngineConfigDialog(ProHudDialog):
         btn_row.addWidget(save_btn)
         layout.addLayout(btn_row)
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        fit_dialog_to_screen(self, QSize(S(480), max(S(390), self.layout().sizeHint().height())))
+
     def _save(self) -> None:
-        self.cfg.set("AI.Provider", self.provider_combo.currentData() or "auto")
-        self.cfg.set("AI.BaseUrl", self.url_edit.text().strip() or "https://api.deepseek.com/v1")
-        self.cfg.set("AI.Model", self.model_edit.text().strip() or "deepseek-chat")
-        self.cfg.set("AI.ApiKey", self.key_edit.text().strip())
+        previous = self.cfg.get("AI")
+        settings = dict(previous) if isinstance(previous, dict) else {}
+        settings.update(
+            Provider=self.provider_combo.currentData() or "auto",
+            BaseUrl=self.url_edit.text().strip() or "https://api.deepseek.com/v1",
+            Model=self.model_edit.text().strip() or "deepseek-chat",
+            ApiKey=self.key_edit.text().strip(),
+        )
+        self.cfg.set("AI", settings, auto_save=False)
+        if not self.cfg.save():
+            self.cfg.set("AI", previous, auto_save=False)
+            self.status.setText("设置保存失败。请检查配置目录权限或磁盘空间，然后重试。")
+            self.status.show()
+            self.form_scroll.widget().layout().activate()
+            self.form_scroll.reveal(self.status)
+            return
         self.accept()
 
 
@@ -2181,6 +2185,7 @@ class TranslateDialog(ProHudDialog):
 
     pinTranslatedRequested = pyqtSignal(QImage)
     historyUpdated = pyqtSignal(str)
+    _ocr_ready = pyqtSignal(object, object)
 
     def __init__(
         self,
@@ -2191,14 +2196,17 @@ class TranslateDialog(ProHudDialog):
         on_pin_image: Optional[Callable[[QImage], None]] = None,
         config=None,
         history_path="",
+        *,
+        recognized_source=None,
     ):
         super().__init__(parent)
         self.src_qimg = src_qimg.copy() if not src_qimg.isNull() else QImage()
         clean_init = "" if OcrEngine.is_error_or_empty_text(initial_text) else initial_text.strip()
         self.initial_text = clean_init
+        self._source_edited = False
         self.on_pin_callback = on_pin_image or on_pin_callback
-        self.ocr_blocks: List[Dict] = []
-        self.translated_qimg: QImage = self.src_qimg.copy()
+        self._recognized_source = recognized_source or ("", [])
+        self.translated_qimg = QImage()
         self.config = config
         self.history_path = history_path
         self._valid_translation = False
@@ -2206,6 +2214,7 @@ class TranslateDialog(ProHudDialog):
         self.task.succeeded.connect(self._translation_ready)
         self.task.failed.connect(self._translation_failed)
         self.task.busyChanged.connect(self._translation_busy)
+        self._ocr_ready.connect(self._show_recognized_source)
 
         self.setWindowTitle("LumiPin (流光贴) · 图像与文本智能翻译 (Ctrl+Q)")
         pad = self._shadow_pad
@@ -2220,7 +2229,10 @@ class TranslateDialog(ProHudDialog):
         self.mode_combo.setFixedWidth(S(115))
         self.mode_combo.setToolTip("翻译模式")
         self.mode_combo.addItem("文字翻译", "img2text")
-        self.mode_combo.addItem("图片翻译", "img2img")
+        if self.src_qimg.isNull():
+            self.mode_combo.hide()
+        else:
+            self.mode_combo.addItem("图片翻译", "img2img")
         self.mode_combo.currentIndexChanged.connect(self._run_translation)
 
         self.lang_combo = RecorderVectorComboBox(self)
@@ -2267,7 +2279,7 @@ class TranslateDialog(ProHudDialog):
         right_col = QVBoxLayout()
         right_col.setSpacing(S(6))
 
-        src_card = VectorCardFrame(self, radius=10.0)
+        src_card = self.source_card = VectorCardFrame(self, radius=10.0)
         src_lay = QVBoxLayout(src_card)
         src_lay.setContentsMargins(S(10), S(4), S(10), S(4))
         src_lay.setSpacing(S(4))
@@ -2306,6 +2318,7 @@ class TranslateDialog(ProHudDialog):
         self.dst_edit = ContentResultEdit(dst_card)
         self.dst_edit.setObjectName("borderlessEdit")
         self.dst_edit.setMinimumHeight(S(48))
+        self.dst_edit.setReadOnly(True)
         self.dst_edit.setStyleSheet(f"font-family: '{Theme.FONT_UI}'; font-size: {S(16)}px;")
         self.dst_edit.setPlaceholderText("正在生成译文...")
         dst_lay.addWidget(self.dst_edit, 1)
@@ -2324,6 +2337,10 @@ class TranslateDialog(ProHudDialog):
         self.status_lbl.setObjectName("dlgSubTitle")
         self.status_lbl.setWordWrap(True)
         root.addWidget(self.status_lbl)
+        self.copy_source_btn = RecorderVectorButton("复制原文", self, icon_name="copy")
+        self.copy_source_btn.clicked.connect(self._copy_source)
+        self.copy_source_btn.hide()
+        bot_row.addWidget(self.copy_source_btn)
         bot_row.addStretch(1)
 
         pin_img_btn = self.pin_img_btn = RecorderVectorButton("贴出译文图", self, icon_name="pin")
@@ -2348,8 +2365,13 @@ class TranslateDialog(ProHudDialog):
         self._content_timer.setInterval(60)
         self._content_timer.timeout.connect(self._resize_content)
         self.dst_edit.textChanged.connect(self._content_timer.start)
+        self.dst_edit.textChanged.connect(self._sync_result_controls)
+        self.src_edit.textChanged.connect(self._source_changed)
         self.source_toggle.toggled.connect(lambda checked: self._content_timer.start())
-        QTimer.singleShot(30, self._init_ocr_and_translate)
+        self._auto_start_timer = QTimer(self)
+        self._auto_start_timer.setSingleShot(True)
+        self._auto_start_timer.timeout.connect(self._init_ocr_and_translate)
+        self._auto_start_timer.start(30)
 
     def _resize_content(self):
         from window_layout import fit_text_result
@@ -2374,34 +2396,88 @@ class TranslateDialog(ProHudDialog):
         self.src_edit.setReadOnly(busy)
         self.cancel_btn.setVisible(busy)
         self._content_timer.start()
-        self.copy_btn.setEnabled(not busy and self._valid_translation)
-        self.pin_img_btn.setVisible(not busy and self._valid_translation and
-                                    self.mode_combo.currentData() == "img2img")
+        self._sync_result_controls()
+
+    def _sync_result_controls(self):
+        available = not self.task.busy and self._valid_translation
+        image_mode = self.mode_combo.currentData() == "img2img"
+        self.dst_edit.setReadOnly(not available or image_mode)
+        self.copy_btn.setEnabled(available and bool(self.dst_edit.toPlainText().strip()))
+        self.pin_img_btn.setVisible(self._can_pin_translated_image())
+
+    def _can_pin_translated_image(self):
+        return (self._valid_translation and not self.task.busy and self.mode_combo.currentData() == "img2img"
+                and not self.translated_qimg.isNull()
+                and (self.on_pin_callback is not None or self.receivers(self.pinTranslatedRequested) > 0))
+
+    def _clear_translation(self):
+        self._valid_translation = False
+        self.translated_qimg = QImage()
+        self.dst_edit.clear()
+        self.dst_hdr.setText("译文")
+        self.copy_source_btn.hide()
+        self._sync_result_controls()
+
+    def _source_changed(self):
+        self._source_edited = True
+        if self.mode_combo.currentData() == "img2img":
+            return
+        self._clear_translation()
+        self.task.cancel()
+        self.dst_edit.setPlaceholderText("等待重新翻译")
+        self.status_lbl.setText("原文已修改，请重新翻译")
 
     def _cancel_translation(self):
         self.task.cancel()
+        self.dst_edit.setPlaceholderText("翻译已取消")
         self.status_lbl.setText("已取消；可以修改原文或语言后重新翻译")
+        self._show_source_fallback()
 
     def _translation_failed(self, message):
-        self._valid_translation = False
-        self.copy_btn.setEnabled(False)
-        self.pin_img_btn.hide()
+        self._clear_translation()
         self.status_lbl.setText(message)
         self.dst_edit.setPlaceholderText("翻译未完成，请重试")
-        if not self.src_edit.toPlainText().strip():
+        self._show_source_fallback()
+
+    def _show_source_fallback(self):
+        if self.mode_combo.currentData() != "img2img":
             self.source_toggle.setChecked(True)
+        self.copy_source_btn.setVisible(bool(self._source_to_copy()))
+
+    def _source_to_copy(self):
+        if self.mode_combo.currentData() == "img2img":
+            return self._recognized_source[0].strip()
+        return self.src_edit.toPlainText().strip()
+
+    def _copy_source(self):
+        source = self._source_to_copy()
+        if not self.task.busy and not self.copy_source_btn.isHidden() and source:
+            QApplication.clipboard().setText(source)
+            self.status_lbl.setText("已复制原文，可重新翻译")
+
+    def _show_recognized_source(self, cancel, recognized_source):
+        # 信号在 GUI 事件循环交付，届时任务可能已经取消或被新请求替换。
+        if not cancel.is_set() and self.task.busy:
+            self._keep_recognized_source(recognized_source)
+            self.status_lbl.setText("已识别文字，正在翻译…")
+
+    def _keep_recognized_source(self, recognized_source):
+        self._recognized_source = recognized_source
+        recognized, _ = recognized_source
+        if recognized and not self._source_edited and not self.src_edit.toPlainText().strip():
+            with QSignalBlocker(self.src_edit):
+                self.src_edit.setPlainText(recognized)
 
     def _translation_ready(self, result):
-        text, blocks, translated, image, path, target = result
-        self.initial_text = text
-        self.ocr_blocks = blocks
-        self.src_edit.setPlainText(text)
+        recognized_source, translated, image, path, target = result
+        self._keep_recognized_source(recognized_source)
+        self.initial_text = self.src_edit.toPlainText()
         self.translated_qimg = image
-        self.dst_edit.setPlainText(translated)
         self._valid_translation = bool(translated)
-        self.copy_btn.setEnabled(self._valid_translation)
-        self.pin_img_btn.setVisible(self._valid_translation and self.mode_combo.currentData() == "img2img")
-        self._update_image_preview(image)
+        self.dst_edit.setPlainText(translated)
+        self._sync_result_controls()
+        if self.mode_combo.currentData() == "img2img":
+            self._update_image_preview(image)
         self.dst_hdr.setText("译文 · " + dict(RecognitionEngine.TRANSLATE_LANGUAGES).get(target, target))
         self.status_lbl.setText("离线词典结果，仅供参考" if translated.startswith("【离线词典") else "翻译完成")
         if self.config and not path and not self.src_qimg.isNull():
@@ -2412,49 +2488,63 @@ class TranslateDialog(ProHudDialog):
             self.historyUpdated.emit(path)
 
     def _run_translation(self) -> None:
+        self._auto_start_timer.stop()
         target = self.lang_combo.currentData() or "auto"
-        mode = self.mode_combo.currentData() or "img2text"
-        self.img_preview_lbl.setVisible(mode == "img2img")
-        raw = self.src_edit.toPlainText().strip()
-        source = "" if OcrEngine.is_error_or_empty_text(raw) else raw
+        image_mode = self.mode_combo.currentData() == "img2img"
+        self.img_preview_lbl.setVisible(image_mode)
+        self.source_card.setVisible(not image_mode)
+        source = "" if image_mode else self.src_edit.toPlainText().strip()
+        if not image_mode and not source and (self._source_edited or self.src_qimg.isNull()):
+            # 清空原文是明确编辑，切换语言或切回文字模式时不再使用旧的识别内容。
+            self.task.cancel()
+            self._clear_translation()
+            self.dst_edit.setPlaceholderText("输入原文后可翻译")
+            self.status_lbl.setText("请输入或粘贴要翻译的原文")
+            self._show_source_fallback()
+            return
         image = self.src_qimg.copy()
-        blocks = list(self.ocr_blocks)
+        recognized_source = self._recognized_source
         config, path = self.config, self.history_path
         history = config.history_store if config else None
         max_count = config.get("Pin.MaxHistoryCount", 25) if config else 25
         settings = dict(config.get("AI", {})) if config else None
-        self._valid_translation = False
-        self.dst_edit.clear()
+        self._clear_translation()
+        if image_mode:
+            self._update_image_preview(image)
         self.dst_edit.setPlaceholderText("正在生成译文…")
-        self.status_lbl.setText("正在识别并翻译…" if not source else "正在翻译…")
+        self.status_lbl.setText("正在识别并翻译…" if not (source or recognized_source[0]) else "正在翻译…")
 
         def work(cancel):
-            text, layout = source, blocks
-            if (not text or (mode == "img2img" and not layout)) and not image.isNull():
+            recognized, layout = recognized_source
+            if not image.isNull() and ((image_mode and not layout) or not (source or recognized)):
                 recognized, layout = recognize_image(image, cancel=cancel)
-                text = text or recognized
+                check_cancelled(cancel)
+                if recognized:
+                    self._ocr_ready.emit(cancel, (recognized, layout))
             check_cancelled(cancel)
+            text = source or recognized
+            if image_mode and not layout:
+                raise ValueError("未识别到文字位置，可切换为文字翻译后输入原文。")
             if not text:
                 raise ValueError("未识别到文字，可展开原文输入或粘贴内容。")
             _, resolved_target = RecognitionEngine.resolve_target_lang(text, target)
-            if mode == "img2img":
-                if not layout:
-                    raise ValueError("未识别到文字位置，请切换为文字翻译。")
+            if image_mode:
                 translations = {}
                 for block in layout:
                     block_text = block.get("text", "").strip()
                     if block_text and block_text not in translations:
-                        translations[block_text] = translate_text_cached(block_text, target, cancel, settings)
+                        translations[block_text] = translate_text_cached(block_text, resolved_target, cancel, settings)
                 rendered, translated = RecognitionEngine.render_image_to_image_translation(
-                    image, layout, target, translations=translations, cancel=cancel)
+                    image, layout, resolved_target, translations=translations, cancel=cancel)
             else:
                 translated = translate_text_cached(text, target, cancel, settings)
                 rendered = image
             saved = record_recognition(history, image, text, path, translated, max_count, cancel)
-            return text, layout, translated, rendered, saved, resolved_target
+            return (recognized, layout), translated, rendered, saved, resolved_target
         self.task.start(work)
 
     def done(self, result):
+        self._auto_start_timer.stop()
         self.task.close()
         self._content_timer.stop()
         super().done(result)
@@ -2470,16 +2560,22 @@ class TranslateDialog(ProHudDialog):
         self.img_preview_lbl.setPixmap(pix)
 
     def _pin_translated_image(self) -> None:
-        if self._valid_translation and self.mode_combo.currentData() == "img2img" and not self.translated_qimg.isNull():
-            self.pinTranslatedRequested.emit(self.translated_qimg)
+        if not self._can_pin_translated_image():
+            return
+        try:
             if self.on_pin_callback:
                 self.on_pin_callback(self.translated_qimg)
-            self.accept()
+        except (OSError, RuntimeError):
+            self.status_lbl.setText("译文图未能贴出，可重试或复制译文。")
+            return
+        self.pinTranslatedRequested.emit(self.translated_qimg)
+        self.accept()
 
     def _copy_and_close(self) -> None:
-        if not self._valid_translation or self.task.busy:
+        text = self.dst_edit.toPlainText().strip()
+        if not self._valid_translation or self.task.busy or not text:
             return
-        QApplication.clipboard().setText(self.dst_edit.toPlainText().strip())
+        QApplication.clipboard().setText(text)
         self.accept()
 
 
@@ -3098,24 +3194,29 @@ class TrimRangeSlider(QWidget):
         self._strip_cache: Optional[QPixmap] = None
         self._strip_key: Optional[Tuple[int, int, int]] = None
         self._handle_w = S(12)
-        self._track_h = S(46)
-        self.setFixedHeight(self._track_h + S(10))
+        self.set_compact_height(False)
         self.setMinimumWidth(S(240))
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setEnabled(False)
 
+    def set_compact_height(self, compact: bool) -> None:
+        self._track_h = S(30 if compact else 46)
+        self.setFixedHeight(self._track_h + S(10))
+
     # ---------------- 数据接口 ----------------
-    def set_frames(self, frames: List[Image.Image]) -> None:
-        """载入录制帧并默认保留全部；传入空列表则回到未录制的占位状态"""
+    def set_frames(self, frames: List[Image.Image], trim_range: Optional[Tuple[int, int]] = None) -> None:
+        """载入录制帧，默认保留全部，也可恢复已有剪辑区间。"""
         # 保留惰性帧序列；转成 list 会把整段磁盘缓存重新加载到内存。
         self._decoder.cancel('strip')
         self._strip_generation += 1
         self._frames = frames
         self._count = len(self._frames)
-        self._start = 0
-        self._end = max(0, self._count - 1)
-        self._playhead = 0
+        last = max(0, self._count - 1)
+        start, end = trim_range if trim_range is not None else (0, last)
+        self._start = max(0, min(start, last))
+        self._end = max(self._start, min(end, last))
+        self._playhead = self._start
         self._active = self.HIT_START
         self._drag = self.HIT_NONE
         self._strip_cache = None
@@ -3416,7 +3517,7 @@ class TrimRangeSlider(QWidget):
             p.fillPath(rim_path, QColor(255, 255, 255, 26) if dark else QColor(0, 0, 0, 22))
             p.setPen(QColor(Theme.DARK_MUTED if dark else Theme.TEXT_MUTED))
             p.setFont(make_font(11))
-            p.drawText(tr, Qt.AlignCenter, "录制完成后，在这条轨道上拖动两端手柄确认首帧和尾帧")
+            p.drawText(tr, Qt.AlignCenter, "录制后可剪辑")
             p.end()
             return
 
@@ -3611,6 +3712,7 @@ def _find_ffmpeg() -> Optional[str]:
 
 def export_frames_to_video(frames, file_path: str, fps: float, cancel=None, progress=None) -> str:
     """逐帧编码；取消时终止编码器，调用方负责原子发布目标文件。"""
+    check_cancelled(cancel)
     if not frames:
         raise ValueError("没有可导出的帧")
     w, h = frames[0].size
@@ -3622,44 +3724,22 @@ def export_frames_to_video(frames, file_path: str, fps: float, cancel=None, prog
 
     ffmpeg = _find_ffmpeg()
     if ffmpeg:
-        proc = None
+        cmd = [ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+               "-s", f"{w}x{h}", "-framerate", f"{fps:.4f}", "-i", "-",
+               "-vf", f"pad={w + w % 2}:{h + h % 2}:0:0:color=black",
+               "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
+               "-movflags", "+faststart", file_path]
         try:
-            with tempfile.TemporaryFile() as errors:
-                cmd = [ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-                       "-s", f"{w}x{h}", "-framerate", f"{fps:.4f}", "-i", "-",
-                       "-vf", f"pad={w + w % 2}:{h + h % 2}:0:0:color=black",
-                       "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
-                       "-movflags", "+faststart", file_path]
-                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors,
-                    creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0)
-                for i, frame in enumerate(frames):
-                    check_cancelled(cancel)
-                    proc.stdin.write(rgb(frame).tobytes())
-                    if progress:
-                        progress(i + 1, len(frames))
-                proc.stdin.close()
-                deadline = time.monotonic() + 60
-                while proc.poll() is None:
-                    check_cancelled(cancel)
-                    if time.monotonic() > deadline:
-                        raise RuntimeError("视频编码器结束等待超时")
-                    try:
-                        proc.wait(timeout=.1)
-                    except subprocess.TimeoutExpired:
-                        pass
-                if proc.returncode == 0 and os.path.exists(file_path) and os.path.getsize(file_path):
-                    return "H.264"
+            write_video_stream(cmd, (rgb(frame).tobytes() for frame in frames), len(frames), cancel, progress)
+            if os.path.exists(file_path) and os.path.getsize(file_path):
+                return "H.264"
         except TaskCancelled:
             raise
+        except EncoderProcessError as exc:
+            if exc.timed_out:
+                raise
         except Exception:
             pass
-        finally:
-            if proc is not None:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=3)
-                if proc.stdin and not proc.stdin.closed:
-                    proc.stdin.close()
     check_cancelled(cancel)
     import cv2
     writer = cv2.VideoWriter(file_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
@@ -3903,6 +3983,18 @@ def _dark_recorder_qss() -> str:
     )
 
 
+@dataclass(frozen=True)
+class _PreviousRecording:
+    frames: Union[DiskFrameStore, EncodedFrameStore]
+    release: weakref.finalize
+    timestamps: List[float]
+    started_at: float
+    interval_ms: Optional[int]
+    trim_range: Tuple[int, int]
+    playhead: int
+    exported_clips: Dict[str, Tuple[int, int]]
+
+
 class ScreenRecorderDialog(QDialog):
     """
     【屏幕录制时记录鼠标/键盘操作 + 摄像头画中画 + 屏幕录制后剪辑】：
@@ -3913,7 +4005,7 @@ class ScreenRecorderDialog(QDialog):
     """
 
     exportProgress = pyqtSignal(int, int)
-    exportStopped = pyqtSignal()
+    exportStopped = pyqtSignal(object, str)
     recordPreview = pyqtSignal(object)
     recordFinished = pyqtSignal(object)
 
@@ -3929,12 +4021,11 @@ class ScreenRecorderDialog(QDialog):
         self.target_rect = QRect(target_global_rect)
         self.on_pin_callback = on_pin_callback
         self._export_running = False
+        self._last_export_path = ""
+        self._exported_clips: Dict[str, Tuple[int, int]] = {}
         self._export_task = LatestTask(self, "LumiExport")
-        self._export_task.succeeded.connect(lambda result: self._show_export_done(*result))
-        self._export_task.failed.connect(lambda message: self.clip_hint_lbl.setText("导出失败：" + message))
-        self._export_task.busyChanged.connect(self._export_busy)
         self.exportProgress.connect(self._export_progress)
-        self.exportStopped.connect(self._export_stopped)
+        self.exportStopped.connect(self._export_stopped, Qt.QueuedConnection)
         self._raw_recording = os.environ.get('LUMIPIN_RAW_RECORDING') == '1'
         self.recorded_frames = DiskFrameStore() if self._raw_recording else EncodedFrameStore()
         self._record_session = None
@@ -3948,13 +4039,17 @@ class ScreenRecorderDialog(QDialog):
         self._preview_key = None
         self._preview_generation = 0
         self._frame_finalizer = weakref.finalize(self, self._preview_decoder.retire, self.recorded_frames)
+        self._previous_recording: Optional[_PreviousRecording] = None
         self.is_recording = False
         self.is_playing = False
+        self._playback_started_at = 0.0
+        self._playback_origin = 0.0
         self.trim_start_idx = 0
         self.trim_end_idx = 0
         self.playhead_idx = 0
         self.target_fps = 30  # 默认 30 FPS 流畅录制
         self.frame_interval_ms = int(round(1000.0 / self.target_fps))
+        self._recorded_interval_ms: Optional[int] = None
         self.frame_times: List[float] = []  # 每帧实际采样时间，用于预览回放与导出时还原真实播放速度
         self._rec_started_at = 0.0
         self._last_preview_t = 0.0
@@ -3968,13 +4063,11 @@ class ScreenRecorderDialog(QDialog):
         self.setWindowTitle("LumiPin (流光贴) · 屏幕录制与剪辑工作台")
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.resize(S(700) + self._shadow_pad * 2, S(570) + self._shadow_pad * 2)
+        self._preferred_size = QSize(S(780) + self._shadow_pad * 2, S(570) + self._shadow_pad * 2)
         self.setStyleSheet(_dark_recorder_qss())
 
-        pad = self._shadow_pad
         root = QVBoxLayout(self)
-        root.setContentsMargins(pad + S(18), pad + S(14), pad + S(18), pad + S(16))
-        root.setSpacing(S(10))
+        root.setSizeConstraint(QLayout.SetNoConstraint)
 
         # 顶部纯矢量标题栏（支持按住拖拽移动悬浮工作台）+ 录制帧率档位选择 + 右上角矢量关闭按钮
         top_row = QHBoxLayout()
@@ -3986,61 +4079,84 @@ class ScreenRecorderDialog(QDialog):
         top_row.addWidget(rec_dot_lbl)
 
         title_lbl = QLabel(
-            f"屏幕区域录制 ({self.target_rect.width()} × {self.target_rect.height()} px)", self
+            f"屏幕录制 · {self.target_rect.width()} × {self.target_rect.height()}", self
         )
         title_lbl.setObjectName("dlgTitle")
-        top_row.addWidget(title_lbl)
-        top_row.addStretch(1)
-        top_row.addWidget(QLabel("录制帧率:", self))
+        title_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        title_lbl.setWordWrap(True)
+        top_row.addWidget(title_lbl, 1)
+        top_row.addWidget(QLabel("帧率", self))
         self.fps_combo = RecorderVectorComboBox(self)
-        self.fps_combo.addItem("30 FPS (默认流畅)", 30)
-        self.fps_combo.addItem("24 FPS (均衡)", 24)
-        self.fps_combo.addItem("15 FPS (轻量)", 15)
-        self.fps_combo.addItem("10 FPS (GIF 省体积)", 10)
+        for fps in (30, 24, 15, 10):
+            self.fps_combo.addItem(f"{fps} FPS", fps)
         self.fps_combo.setCurrentIndex(0)
+        self.fps_combo.setAccessibleName("录制帧率")
         self.fps_combo.setToolTip("选择每秒抓取的画面帧数：默认 30 FPS 适合导出流畅视频，10 / 15 FPS 适合生成小体积 GIF")
         self.fps_combo.currentIndexChanged.connect(self._on_fps_changed)
         top_row.addWidget(self.fps_combo)
 
         self.top_close_btn = RecorderVectorButton("", self, icon_name="close", radius=7.0)
         self.top_close_btn.setFixedSize(S(28), S(28))
+        self.top_close_btn.setAccessibleName("关闭录屏工作台")
         self.top_close_btn.setToolTip("关闭录屏工作台 (Esc)")
         self.top_close_btn.clicked.connect(self.reject)
         top_row.addWidget(self.top_close_btn)
         root.addLayout(top_row)
 
-        # 录制选项：1.记录鼠标 2.记录键盘 3.鼠标动画速率 4.摄像头画中画
-        opt_row = QHBoxLayout()
-        opt_row.setSpacing(S(12))
-        self.chk_mouse = MacToggleSwitch("记录鼠标与点击高亮", self, compact=True)
+        self.workspace_scroll = QScrollArea(self)
+        self.workspace_scroll.setFrameShape(QFrame.NoFrame)
+        self.workspace_scroll.setWidgetResizable(True)
+        self.workspace_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.workspace_scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        workspace = QWidget(self.workspace_scroll)
+        body = QVBoxLayout(workspace)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(S(10))
+        self.workspace_scroll.setWidget(workspace)
+        root.addWidget(self.workspace_scroll, 1)
+
+        # 空间不足时允许选项换行，预览和剪辑在中间滚动。
+        self._options_layout = QBoxLayout(QBoxLayout.LeftToRight)
+        self._options_layout.setSpacing(S(8))
+        self._input_options = QBoxLayout(QBoxLayout.LeftToRight)
+        self._input_options.setSpacing(S(12))
+        self.chk_mouse = MacToggleSwitch("记录鼠标点击", workspace, compact=True)
         self.chk_mouse.setChecked(True)
-        opt_row.addWidget(self.chk_mouse)
+        self.chk_mouse.setToolTip("显示鼠标位置和点击高亮")
+        self._input_options.addWidget(self.chk_mouse, 0, Qt.AlignLeft)
 
-        self.chk_key = MacToggleSwitch("记录键盘按键操作", self, compact=True)
+        self.chk_key = MacToggleSwitch("显示键盘操作", workspace, compact=True)
         self.chk_key.setChecked(True)
-        opt_row.addWidget(self.chk_key)
+        self._input_options.addWidget(self.chk_key, 0, Qt.AlignLeft)
+        self._options_layout.addLayout(self._input_options)
 
-        opt_row.addWidget(QLabel("鼠标速率:", self))
-        self.mouse_speed_combo = RecorderVectorComboBox(self)
+        self._effect_options = QBoxLayout(QBoxLayout.LeftToRight)
+        self._effect_options.setSpacing(S(12))
+        speed_row = QHBoxLayout()
+        speed_row.setSpacing(S(12))
+        speed_row.addWidget(QLabel("鼠标速率", workspace))
+        self.mouse_speed_combo = RecorderVectorComboBox(workspace)
+        self.mouse_speed_combo.setAccessibleName("鼠标动画速率")
         self.mouse_speed_combo.addItem("标准 (1.0x)", 1.0)
         self.mouse_speed_combo.addItem("柔和慢放 (0.7x)", 0.7)
         self.mouse_speed_combo.addItem("灵动快放 (1.5x)", 1.5)
-        opt_row.addWidget(self.mouse_speed_combo)
+        speed_row.addWidget(self.mouse_speed_combo)
+        self._effect_options.addLayout(speed_row)
 
-        self.chk_camera = MacToggleSwitch("摄像头画中画 (PiP)", self, compact=True)
+        self.chk_camera = MacToggleSwitch("摄像头画中画", workspace, compact=True)
         self.chk_camera.setChecked(False)
-        opt_row.addWidget(self.chk_camera)
-        opt_row.addStretch(1)
-        root.addLayout(opt_row)
+        self._effect_options.addWidget(self.chk_camera, 0, Qt.AlignLeft)
+        self._options_layout.addLayout(self._effect_options, 1)
+        body.addLayout(self._options_layout)
 
         # 画面实时预览与回放区（纯矢量圆角画布，停止录制后点击画面也可直接播放 / 暂停）
-        self.preview_lbl = RecorderPreviewCanvas("点击下方「开始录制」捕获目标选区动态画面", self)
-        self.preview_lbl.setMinimumHeight(S(220))
+        self.preview_lbl = RecorderPreviewCanvas("点击下方「开始录制」捕获目标选区动态画面", workspace)
+        self.preview_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self.preview_lbl.installEventFilter(self)
-        root.addWidget(self.preview_lbl, 1)
+        body.addWidget(self.preview_lbl, 1)
 
         # 录制后剪辑与播放预览区：左侧纯矢量播放按钮 + 右侧带缩略图与进度游标的首尾帧轨道
-        self.clip_box = VectorCardFrame(self, bg_hex="#242426", border_hex="#38383A", radius=10.0)
+        self.clip_box = VectorCardFrame(workspace, bg_hex="#242426", border_hex="#38383A", radius=10.0)
         self.clip_box.setObjectName("clipBox")
         clip_layout = QVBoxLayout(self.clip_box)
         clip_layout.setContentsMargins(S(14), S(10), S(14), S(10))
@@ -4052,19 +4168,21 @@ class ScreenRecorderDialog(QDialog):
         self.clip_info_lbl.setStyleSheet(
             f"font-weight: bold; color: {'#F5F5F7' if dark else '#1D1D1F'}; border: none;"
         )
-        self.clip_info_lbl.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
-        head_row.addWidget(self.clip_info_lbl)
-        head_row.addStretch(1)
+        self.clip_info_lbl.setTextFormat(Qt.PlainText)
+        self.clip_info_lbl.setWordWrap(True)
+        head_row.addWidget(self.clip_info_lbl, 1)
         self.clip_hint_lbl = QLabel(self.CLIP_HINT_TEXT, self.clip_box)
+        self.clip_hint_lbl.setTextFormat(Qt.PlainText)
+        self.clip_hint_lbl.setWordWrap(True)
         self.clip_hint_lbl.setStyleSheet(
             f"color: {Theme.DARK_MUTED if dark else Theme.TEXT_SECONDARY}; font-size: {FS(11)}px; border: none;"
         )
-        head_row.addWidget(self.clip_hint_lbl)
         self.chk_loop = MacToggleSwitch("循环预览", self.clip_box, compact=True)
         self.chk_loop.setChecked(True)
         self.chk_loop.setToolTip("开启后在首帧与尾帧之间循环播放预览")
         head_row.addWidget(self.chk_loop)
         clip_layout.addLayout(head_row)
+        clip_layout.addWidget(self.clip_hint_lbl)
 
         track_row = QHBoxLayout()
         track_row.setSpacing(S(8))
@@ -4076,6 +4194,7 @@ class ScreenRecorderDialog(QDialog):
         track_row.addWidget(self.play_btn)
 
         self.trim_slider = TrimRangeSlider(self.clip_box, decoder=self._preview_decoder)
+        self.trim_slider.setMinimumWidth(S(120))
         self.trim_slider.rangeChanged.connect(self._on_trim_changed)
         self.trim_slider.previewRequested.connect(self._on_trim_preview)
         track_row.addWidget(self.trim_slider, 1)
@@ -4095,37 +4214,33 @@ class ScreenRecorderDialog(QDialog):
         stat_row.addWidget(self.kept_info_lbl, 2)
         stat_row.addWidget(self.end_info_lbl, 1)
         clip_layout.addLayout(stat_row)
-        root.addWidget(self.clip_box)
+        body.addWidget(self.clip_box)
 
         # 底部纯矢量控制按钮
-        bot_row = QHBoxLayout()
-        bot_row.setSpacing(S(8))
+        self._actions_layout = QGridLayout()
+        self._actions_layout.setSpacing(S(8))
+        self._actions_layout.setColumnStretch(5, 1)
+        self._compact_actions = None
         self.rec_btn = RecorderVectorButton("● 开始录制", self, primary=True)
         self.rec_btn.setObjectName("primaryBtn")
         self.rec_btn.clicked.connect(self._toggle_recording)
-        bot_row.addWidget(self.rec_btn)
-
-        self.export_video_btn = RecorderVectorButton("导出 MP4 视频...", self, icon_name="video")
+        self.export_video_btn = RecorderVectorButton("导出 MP4", self, icon_name="video")
         self.export_video_btn.setEnabled(False)
         self.export_video_btn.setToolTip("把首帧到尾帧之间的片段导出为 MP4 视频（H.264）")
         self.export_video_btn.clicked.connect(self._export_trimmed_video)
-        bot_row.addWidget(self.export_video_btn)
-
-        self.export_gif_btn = RecorderVectorButton("导出 GIF 动图...", self, icon_name="gif")
+        self.export_gif_btn = RecorderVectorButton("导出 GIF", self, icon_name="gif")
         self.export_gif_btn.setEnabled(False)
         self.export_gif_btn.setToolTip("把首帧到尾帧之间的片段导出为循环播放的 GIF 动图")
         self.export_gif_btn.clicked.connect(self._export_trimmed_gif)
-        bot_row.addWidget(self.export_gif_btn)
         self.cancel_export_btn = RecorderVectorButton("取消导出", self)
         self.cancel_export_btn.clicked.connect(self._cancel_export)
         self.cancel_export_btn.hide()
-        bot_row.addWidget(self.cancel_export_btn)
-
-        bot_row.addStretch(1)
-        close_btn = RecorderVectorButton("关闭", self)
-        close_btn.clicked.connect(self.reject)
-        bot_row.addWidget(close_btn)
-        root.addLayout(bot_row)
+        self.reveal_export_btn = RecorderVectorButton("定位文件", self, icon_name="redo")
+        self.reveal_export_btn.clicked.connect(self._reveal_export)
+        self.reveal_export_btn.hide()
+        self.bottom_close_btn = RecorderVectorButton("关闭", self)
+        self.bottom_close_btn.clicked.connect(self.reject)
+        root.addLayout(self._actions_layout)
 
         self._record_options = [None]
         for option in (self.chk_mouse, self.chk_key, self.chk_camera):
@@ -4144,7 +4259,9 @@ class ScreenRecorderDialog(QDialog):
 
         # 录制区域指示框：画在选区外侧、鼠标穿透、不会被录进画面
         self.region_overlay = RecordRegionOverlay(self.target_rect)
-        self._place_outside_target()
+        center = self.target_rect.center()
+        set_dialog_anchor(self, self.target_rect)
+        self._fit_work_area(get_monitor_rect_at(center.x(), center.y(), work_area=True))
 
     def paintEvent(self, event) -> None:
         """绘制纯矢量深浅双主题自适应悬浮工作台圆角壳体、连续径向阴影与标题栏状态指示标"""
@@ -4192,6 +4309,8 @@ class ScreenRecorderDialog(QDialog):
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.LeftButton and self._drag_offset is not None:
             self._drag_offset = None
+            pos = event.globalPos()
+            self._fit_work_area(get_monitor_rect_at(pos.x(), pos.y(), work_area=True))
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -4201,31 +4320,38 @@ class ScreenRecorderDialog(QDialog):
         self.target_fps = max(5, min(60, fps))
         self.frame_interval_ms = max(15, int(round(1000.0 / self.target_fps)))
 
-    def _place_outside_target(self) -> None:
-        """把录制面板摆在录制区域外侧（右 → 左 → 下 → 上），尽量不挡住要录的内容"""
-        mon = get_monitor_rect_at(self.target_rect.center().x(), self.target_rect.center().y(), work_area=True)
-        w, h = self.width(), self.height()
-        gap = S(16)
-        t = self.target_rect
+    def _fit_work_area(self, available: QRect) -> None:
+        # 保留正常字号。空间窄时把控制区换行，空间矮时优先缩小预览。
+        compact = available.width() < self._preferred_size.width() + 16
+        short = available.height() < S(300)
+        layout = self.layout()
+        pad = self._shadow_pad
+        side = pad + S(12 if short else 18)
+        layout.setContentsMargins(side, pad + S(8 if short else 14), side, pad + S(8 if short else 16))
+        layout.setSpacing(S(6 if short else 10))
+        self._options_layout.setDirection(QBoxLayout.TopToBottom if compact else QBoxLayout.LeftToRight)
+        self._input_options.setDirection(QBoxLayout.TopToBottom if available.width() < S(380) else QBoxLayout.LeftToRight)
+        self._effect_options.setDirection(QBoxLayout.TopToBottom if available.width() < S(510) else QBoxLayout.LeftToRight)
+        self._arrange_actions(available.width() < S(650) + 16)
+        self.bottom_close_btn.setVisible(not compact)
+        self.preview_lbl.setMinimumHeight(S(96 if available.height() < self._preferred_size.height() + 16 else 220))
+        self.trim_slider.set_compact_height(short)
+        self.play_btn.setFixedHeight(S(40 if short else 46))
+        fit_dialog_to_screen(self, self._preferred_size, available)
 
-        def clamp_y(y: int) -> int:
-            return max(mon.top(), min(y, mon.bottom() - h))
-
-        def clamp_x(x: int) -> int:
-            return max(mon.left(), min(x, mon.right() - w))
-
-        candidates = [
-            (t.right() + gap, clamp_y(t.top())),
-            (t.left() - gap - w, clamp_y(t.top())),
-            (clamp_x(t.left()), t.bottom() + gap + S(30)),
-            (clamp_x(t.left()), t.top() - gap - S(30) - h),
-        ]
-        for x, y in candidates:
-            if QRect(x, y, w, h).adjusted(1, 1, -1, -1).intersects(mon) and mon.contains(QRect(x, y, w, h)):
-                self.move(x, y)
-                return
-        # 区域太大放不下时，放到屏幕右下角（面板本身不会被录进画面）
-        self.move(mon.right() - w - S(24), mon.bottom() - h - S(24))
+    def _arrange_actions(self, compact: bool) -> None:
+        if self._compact_actions == compact:
+            return
+        self._compact_actions = compact
+        buttons = (self.rec_btn, self.export_video_btn, self.export_gif_btn,
+                   self.cancel_export_btn, self.reveal_export_btn, self.bottom_close_btn)
+        # 取消和定位对应不同状态，共用一个位置。
+        cells = ((0, 0), (1, 0), (1, 1), (0, 1), (0, 1), (0, 4)) if compact else (
+            (0, 0), (0, 1), (0, 2), (0, 3), (0, 3), (0, 4)
+        )
+        for button, (row, column) in zip(buttons, cells):
+            self._actions_layout.removeWidget(button)
+            self._actions_layout.addWidget(button, row, column, Qt.AlignLeft)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -4280,10 +4406,12 @@ class ScreenRecorderDialog(QDialog):
         if self.playhead_idx < self.trim_start_idx or self.playhead_idx >= self.trim_end_idx:
             self.playhead_idx = self.trim_start_idx
         self.is_playing = True
+        self._playback_started_at = time.perf_counter()
+        self._playback_origin = self._frame_sec(self.playhead_idx)
         self.play_btn.setText("⏸ 暂停")
         self.preview_lbl.set_playback_state(True, True)
         self._render_playhead_frame()
-        self.play_timer.start(self._frame_duration_ms(self.playhead_idx))
+        self._playback_tick()
 
     def _stop_playback(self) -> None:
         if not self.is_playing and not self.play_timer.isActive():
@@ -4295,13 +4423,15 @@ class ScreenRecorderDialog(QDialog):
         if 0 <= self.playhead_idx < len(self.recorded_frames):
             self._show_frame_at(self.playhead_idx, fast=False)
 
-    def _frame_duration_ms(self, idx: int) -> int:
-        """获取第 idx 帧到下一帧的真实时间间隔（毫秒），保证窗口内回放速度与实际录制一致"""
+    def _clip_frame_duration_ms(self, idx: int) -> float:
+        """剪辑区间内按实际时间停留，尾帧使用同一段录屏的平均帧间隔。"""
         n = len(self.frame_times)
-        if n == len(self.recorded_frames) and 0 <= idx < n - 1:
-            dt_ms = int(round((self.frame_times[idx + 1] - self.frame_times[idx]) * 1000.0))
-            return max(15, min(1000, dt_ms))
-        return max(15, int(round(self._effective_interval_ms())))
+        if n == len(self.recorded_frames) and 0 <= idx < min(self.trim_end_idx, n - 1):
+            return (self.frame_times[idx + 1] - self.frame_times[idx]) * 1000.0
+        return self._effective_interval_ms()
+
+    def _frame_duration_ms(self, idx: int) -> int:
+        return max(15, min(2**31 - 1, round(self._clip_frame_duration_ms(idx))))
 
     def _render_playhead_frame(self) -> None:
         if not (0 <= self.playhead_idx < len(self.recorded_frames)):
@@ -4314,18 +4444,34 @@ class ScreenRecorderDialog(QDialog):
         if not self.is_playing or self.is_recording or not self.recorded_frames:
             self._stop_playback()
             return
-        t0 = time.perf_counter()
-        nxt = self.playhead_idx + 1
-        if nxt > self.trim_end_idx:
-            if self.chk_loop.isChecked() and self.trim_end_idx > self.trim_start_idx:
-                nxt = self.trim_start_idx
-            else:
+        now = time.perf_counter()
+        first, last = self.trim_start_idx, self.trim_end_idx
+        clip_start = self._frame_sec(first)
+        clip_end = self._frame_sec(last) + self._frame_duration_ms(last) / 1000.0
+        position = self._playback_origin + now - self._playback_started_at
+        if position >= clip_end:
+            if not self.chk_loop.isChecked() or first == last:
+                if self.playhead_idx != last:
+                    self.playhead_idx = last
+                    self._render_playhead_frame()
                 self._stop_playback()
                 return
-        self.playhead_idx = nxt
-        self._render_playhead_frame()
-        cost_ms = int((time.perf_counter() - t0) * 1000.0)
-        wait_ms = max(5, self._frame_duration_ms(self.playhead_idx) - cost_ms)
+            position = clip_start + (position - clip_start) % (clip_end - clip_start)
+            self._playback_origin = position
+            self._playback_started_at = now
+
+        # 根据时间位置选帧。一次事件循环迟到时直接追上，后续帧不累加这次延迟。
+        if len(self.frame_times) == len(self.recorded_frames):
+            current = bisect_right(self.frame_times, self.frame_times[0] + position, first, last + 1) - 1
+        else:
+            current = int(position * 1000.0 / self._effective_interval_ms())
+        current = max(first, min(last, current))
+        if current != self.playhead_idx:
+            self.playhead_idx = current
+            self._render_playhead_frame()
+        next_position = self._frame_sec(current + 1) if current < last else clip_end
+        remaining_ms = math.ceil((next_position - position - (time.perf_counter() - now)) * 1000.0)
+        wait_ms = max(1, min(2**31 - 1, remaining_ms))
         self.play_timer.start(wait_ms)
 
     def _toggle_recording(self) -> None:
@@ -4334,13 +4480,28 @@ class ScreenRecorderDialog(QDialog):
         self._stop_playback()
         if not self.is_recording:
             self._on_fps_changed()
+            try:
+                next_frames = DiskFrameStore() if self._raw_recording else EncodedFrameStore()
+            except OSError as exc:
+                self.clip_info_lbl.setText("无法开始录制")
+                self.clip_info_lbl.setToolTip(str(exc))
+                return
             self._preview_decoder.cancel()
             self._preview_generation += 1
             self._preview_key = None
-            self._frame_finalizer()
-            self.recorded_frames = DiskFrameStore() if self._raw_recording else EncodedFrameStore()
+            if self.recorded_frames:
+                # 先保留上一段的缓存。新录制有可用帧时再释放，无需复制任何画面。
+                self._previous_recording = _PreviousRecording(
+                    self.recorded_frames, self._frame_finalizer, self.frame_times, self._rec_started_at,
+                    self._recorded_interval_ms, self.trim_slider.trim_range(), self.playhead_idx, self._exported_clips
+                )
+            else:
+                self._frame_finalizer()
+            self._exported_clips = {}
+            self.recorded_frames = next_frames
             self._frame_finalizer = weakref.finalize(self, self._preview_decoder.retire, self.recorded_frames)
-            self.frame_times.clear()
+            self.frame_times = []
+            self._recorded_interval_ms = self.frame_interval_ms
             self._preview_cache.clear()
             self.preview_lbl.setPixmap(None)
             self.preview_lbl.setText('正在等待录制画面…')
@@ -4353,7 +4514,7 @@ class ScreenRecorderDialog(QDialog):
             self.is_recording = True
             self.fps_combo.setEnabled(False)
             self.rec_btn.set_danger_mode(True)
-            self.rec_btn.setText("■ 停止录制并进入剪辑")
+            self.rec_btn.setText("■ 停止录制")
             self._set_export_enabled(False)
             self.clip_info_lbl.setToolTip("")
             self._reset_clip_hint()
@@ -4381,15 +4542,17 @@ class ScreenRecorderDialog(QDialog):
                     prepare=lambda store, cancel: prepare_recording_store(store, capture_size, cancel))
                 self._record_session = session
                 session.start()
-        elif self._record_session is not None and not self._record_session.done:
+        elif self._record_session is not None:
             self._record_stopping = True
             self.rec_btn.setEnabled(False)
             self.rec_btn.setText('正在完成录制…')
-            self._record_session.stop()
+            if not self._record_session.done:
+                self._record_session.stop()
+            # 即使线程已结束，也等完成信号一次性交付帧和时间戳。
         else:
             self._finish_recording_ui()
 
-    def _finish_recording_ui(self):
+    def _finish_recording_ui(self) -> bool:
         self._record_stopping = False
         self.rec_btn.setEnabled(True)
         self.is_recording = False
@@ -4397,6 +4560,18 @@ class ScreenRecorderDialog(QDialog):
         self.fps_combo.setEnabled(True)
         self.rec_btn.set_danger_mode(False)
         self.rec_btn.setText("● 重新录制")
+        previous, self._previous_recording = self._previous_recording, None
+        restored = previous if not self.recorded_frames else None
+        if restored is not None:
+            self._frame_finalizer()
+            self.recorded_frames = restored.frames
+            self._frame_finalizer = restored.release
+            self.frame_times = restored.timestamps
+            self._rec_started_at = restored.started_at
+            self._recorded_interval_ms = restored.interval_ms
+            self._exported_clips = restored.exported_clips
+        elif previous is not None:
+            previous.release()
         total = len(self.recorded_frames)
         if self.frame_times:
             elapsed = max(0.0, self.frame_times[-1] - self._rec_started_at)
@@ -4406,13 +4581,14 @@ class ScreenRecorderDialog(QDialog):
         self.chk_loop.show()
         self.update()
         if total > 0:
-            self.clip_info_lbl.setText("录制后剪辑与预览")
-            self.playhead_idx = 0
-            # 默认保留全部帧，set_frames 内部会回调 _on_trim_changed 刷新信息
-            self.trim_slider.set_frames(self.recorded_frames)
+            self.clip_info_lbl.setText("本次未录到可用画面，已恢复上一段" if restored is not None else "录制后剪辑与预览")
+            self.playhead_idx = restored.playhead if restored is not None else 0
+            trim_range = restored.trim_range if restored is not None else None
+            self.trim_slider.set_frames(self.recorded_frames, trim_range)
             self.trim_slider.setFocus(Qt.OtherFocusReason)
+            self.workspace_scroll.ensureWidgetVisible(self.trim_slider, 0, S(12))
             self._set_export_enabled(True)
-            self._show_frame_at(0, fast=False)
+            self._show_frame_at(self.playhead_idx, fast=False)
         else:
             self.preview_lbl.setPixmap(None)
             self.preview_lbl.setText('未录到画面，请重新录制')
@@ -4420,6 +4596,7 @@ class ScreenRecorderDialog(QDialog):
             self.clip_info_lbl.setText('未录到画面，可以重新录制')
             self.clip_hint_lbl.setText('请检查录制区域后重试')
             self._set_export_enabled(False)
+        return restored is not None
 
     def _sync_record_options(self, *args):
         self._record_options[0] = (self.chk_mouse.isChecked(), self.chk_key.isChecked(),
@@ -4470,17 +4647,19 @@ class ScreenRecorderDialog(QDialog):
             return
         self.frame_times = list(session.frame_times)
         self._rec_started_at = session.started_at
-        self._finish_recording_ui()
         kept = len(self.recorded_frames)
+        details = self._record_stats_lines(session)
+        restored = self._finish_recording_ui()
         notes = [session.error] if session.error else []
         if session.dropped and not session.error:
             # 队列满时淘汰的是待编码的旧帧，按实际采集到的帧数估算比例。
             # 出错时只显示错误本身，跳过的帧数仍在悬停说明的队列统计里。
             ratio = session.dropped * 100.0 / max(1, kept + session.dropped)
             notes.append(f'编码繁忙时跳过了 {session.dropped} 帧（约 {ratio:.1f}%）')
-        if notes:
+        if restored:
+            details = notes + details
+        elif notes:
             self.clip_info_lbl.setText(' · '.join(notes) + f' · 已保留 {kept} 帧')
-        details = self._record_stats_lines(session)
         self.clip_info_lbl.setToolTip('\n'.join(details))
         import logging
         logging.getLogger(__name__).info('录制结束：保留 %d 帧；%s', kept, '；'.join(details))
@@ -4538,9 +4717,11 @@ class ScreenRecorderDialog(QDialog):
         try:
             self.recorded_frames.append(pil_frame)
         except OSError as error:
-            # 保留已经写好的帧，停止采样后仍可预览和导出。
-            self._toggle_recording()
-            self.clip_info_lbl.setText(str(error))
+            # 若这次已有可用帧，保留本段。首帧写失败时恢复上一段。
+            if self._finish_recording_ui():
+                self.clip_info_lbl.setToolTip(str(error))
+            else:
+                self.clip_info_lbl.setText(str(error))
             return
         self.frame_times.append(now)
         elapsed = max(0.0, now - self._rec_started_at)
@@ -4561,10 +4742,9 @@ class ScreenRecorderDialog(QDialog):
 
     def _frame_sec(self, idx: int) -> float:
         total = len(self.recorded_frames)
-        sec = self._effective_interval_ms() / 1000.0
         if len(self.frame_times) == total and total >= 2 and 0 <= idx < total:
             return max(0.0, self.frame_times[idx] - self.frame_times[0])
-        return max(0, idx) * sec
+        return max(0, idx) * self._effective_interval_ms() / 1000.0
 
     def _update_trim_stat_labels(self) -> None:
         total = len(self.recorded_frames)
@@ -4666,61 +4846,42 @@ class ScreenRecorderDialog(QDialog):
 
     def _effective_interval_ms(self) -> float:
         """按实际采样时间戳估算平均帧间隔（定时器在高负载时会变慢），保证导出后的播放速度与真实一致"""
+        interval_ms = float(self._recorded_interval_ms or self.frame_interval_ms)
         n = len(self.frame_times)
         if n >= 2:
             avg = (self.frame_times[-1] - self.frame_times[0]) * 1000.0 / (n - 1)
-            return max(float(self.frame_interval_ms) * 0.8, min(1000.0, avg))
-        return float(self.frame_interval_ms)
+            return max(interval_ms * 0.8, min(1000.0, avg))
+        return interval_ms
 
-    def _trimmed_frames(self) -> List[Image.Image]:
+    def _trimmed_frames(self) -> Sequence[Image.Image]:
         if not self.recorded_frames:
             return []
         return self.recorded_frames[self.trim_start_idx : self.trim_end_idx + 1]
 
-    def _trimmed_video_frames_and_fps(self) -> Tuple[List[Image.Image], float]:
-        """
-        生成用于 MP4 导出的帧序列与帧率：
-        - 若某几帧之间因为系统瞬时繁忙出现了明显大于平均帧距的空档（>1.75x），按真实停留时长补帧，避免画面快进跳帧；
-        - 采样均匀时保持原始帧序列不变。
-        """
+    def _trimmed_video_frames_and_fps(self) -> Tuple[Sequence[Image.Image], float]:
+        """按录制帧率与真实采样时间生成惰性的 MP4 帧序列。"""
         sub_frames = self._trimmed_frames()
         if not sub_frames:
             return [], float(self.target_fps)
-        avg_ms = self._effective_interval_ms()
-        fps = 1000.0 / avg_ms
+        interval = self._recorded_interval_ms or self.frame_interval_ms
+        fps = float(max(1, min(60, round(1000.0 / interval))))
         s, e = self.trim_start_idx, self.trim_end_idx
         if len(self.frame_times) == len(self.recorded_frames) and e > s:
-            sub_times = self.frame_times[s : e + 1]
-            avg_s = avg_ms / 1000.0
-            out = []
-            for i in range(len(sub_frames)):
-                if i < len(sub_frames) - 1:
-                    dt = max(0.0, sub_times[i + 1] - sub_times[i])
-                    rep = int(round(dt / avg_s)) if dt > avg_s * 1.75 else 1
-                    rep = max(1, min(12, rep))
-                else:
-                    rep = 1
-                out.extend([i] * rep)
-            return FrameView(sub_frames, out), fps
+            last_frame_seconds = self._effective_interval_ms() / 1000.0
+            return resample_video_frames(sub_frames, self.frame_times[s:e + 1], fps, last_frame_seconds), fps
         return sub_frames, fps
 
-    def _trimmed_gif_durations_ms(self, count: int) -> Union[int, List[int]]:
-        """计算 GIF 每帧真实停留毫秒数，避免偶发采样抖动导致节奏不均"""
-        avg_ms = int(round(self._effective_interval_ms()))
+    def _trimmed_gif_durations_ms(self, count: int) -> Union[float, List[float]]:
+        """保留高精度帧间隔，在写入 GIF 时统一量化到文件格式支持的精度。"""
         s, e = self.trim_start_idx, self.trim_end_idx
         if len(self.frame_times) == len(self.recorded_frames) and (e - s + 1) == count and count >= 2:
-            sub_times = self.frame_times[s : e + 1]
-            durs: List[int] = []
-            for i in range(count - 1):
-                d = int(round((sub_times[i + 1] - sub_times[i]) * 1000.0))
-                durs.append(max(20, min(2000, d)))
-            durs.append(max(20, min(2000, avg_ms)))
-            return durs
-        return max(20, avg_ms)
+            return [self._clip_frame_duration_ms(i) for i in range(s, e + 1)]
+        return self._effective_interval_ms()
 
     def _ask_export_path(self, title: str, ext: str, filter_text: str) -> str:
         default_name = f"LumiPin_Record_{time.strftime('%Y%m%d_%H%M%S')}.{ext}"
-        file_path, _ = QFileDialog.getSaveFileName(self, title, default_name, filter_text)
+        suggested = os.path.join(os.path.dirname(self._last_export_path), default_name)
+        file_path, _ = QFileDialog.getSaveFileName(self, title, suggested, filter_text)
         if file_path and not file_path.lower().endswith(f".{ext}"):
             file_path += f".{ext}"
         return file_path
@@ -4732,26 +4893,54 @@ class ScreenRecorderDialog(QDialog):
         self.clip_hint_lbl.setStyleSheet(f"color: {muted}; font-size: {FS(11)}px; border: none;")
 
     def _show_export_done(self, file_path: str, desc: str) -> None:
+        self._last_export_path = file_path
+        self.reveal_export_btn.setToolTip(file_path)
+        self.reveal_export_btn.show()
         # 导出结果放在右侧提示位，左侧标题保持完整；悬停可查看完整路径
         name = os.path.basename(file_path)
         if len(name) > 28:
             name = name[:12] + "…" + name[-12:]
         self.clip_hint_lbl.setText(f"✓ 已导出 {name}（{desc}）")
         self.clip_hint_lbl.setToolTip(file_path)
-        self.clip_hint_lbl.setStyleSheet(f"color: #30D158; font-size: {FS(11)}px; font-weight: 600; border: none;")
+        success_color = "#30D158" if is_dark_mode() else "#167437"
+        self.clip_hint_lbl.setStyleSheet(f"color: {success_color}; font-size: {FS(11)}px; font-weight: 600; border: none;")
         self.clip_hint_lbl.show()
+        self.workspace_scroll.ensureWidgetVisible(self.clip_hint_lbl, 0, S(8))
 
-    def _export_busy(self, busy):
-        enabled = not self._export_running
-        self.rec_btn.setEnabled(enabled)
-        self.trim_slider.setEnabled(enabled)
-        self._set_export_enabled(enabled and bool(self.recorded_frames))
-        self.cancel_export_btn.setVisible(self._export_running)
+    def _reveal_export(self):
+        from search_core.interop import ShellInterop
+        if self._last_export_path and not ShellInterop.open_folder_and_select_item(self._last_export_path):
+            self._reset_clip_hint()
+            self.clip_hint_lbl.setText("无法定位已导出的文件")
+            self.clip_hint_lbl.setToolTip(self._last_export_path)
 
-    def _export_stopped(self):
-        self._export_running = False
-        self._export_busy(False)
-        if self._export_task._cancel.is_set():
+    def _set_export_busy(self, busy):
+        self._export_running = busy
+        self.rec_btn.setEnabled(not busy)
+        self.trim_slider.setEnabled(not busy)
+        self._set_export_enabled(not busy and bool(self.recorded_frames))
+        self.cancel_export_btn.setVisible(busy)
+        self.reveal_export_btn.setVisible(not busy and bool(self._last_export_path))
+
+    def _export_stopped(self, result, error):
+        if self._record_closing:
+            return
+        self._set_export_busy(False)
+        if result is not None:
+            path, description, trim_range = result
+            key = os.path.normcase(path)
+            if trim_range is not None:
+                self._exported_clips[key] = trim_range
+            else:
+                self._exported_clips.pop(key, None)
+            self._show_export_done(path, description)
+        elif error:
+            reason = error.strip().splitlines()[0] if error.strip() else "无法写入文件"
+            if len(reason) > 28:
+                reason = reason[:27] + "…"
+            self.clip_hint_lbl.setText("导出失败：" + reason)
+            self.clip_hint_lbl.setToolTip(error + "\n录制片段仍保留，可重新导出")
+        else:
             self.clip_hint_lbl.setText("已取消导出，录制片段仍保留")
 
     def _cancel_export(self):
@@ -4760,17 +4949,21 @@ class ScreenRecorderDialog(QDialog):
         self.cancel_export_btn.setEnabled(False)
 
     def _export_progress(self, done, total):
-        if self._export_running and not self._export_task._cancel.is_set():
+        if self._export_running and self.cancel_export_btn.isEnabled():
             self.clip_hint_lbl.setText(f"正在导出 {done}/{total} 帧")
 
-    def _start_export(self, frames, file_path, fps=None, durations=None):
+    def _start_export(self, frames, file_path, fps=None, durations=None, *, trim_range=None):
         if self._export_running:
             return
+        file_path = os.path.abspath(file_path)
         store = self.recorded_frames
-        self._export_running = True
+        self._set_export_busy(True)
         self.cancel_export_btn.setEnabled(True)
+        self._reset_clip_hint()
         self.clip_hint_lbl.setText("正在准备导出…")
+        self.workspace_scroll.ensureWidgetVisible(self.clip_hint_lbl, 0, S(8))
         last = [-1]
+        result, error = None, ""
         def progress(done, total):
             percent = done * 100 // max(1, total)
             if percent != last[0]:
@@ -4780,7 +4973,7 @@ class ScreenRecorderDialog(QDialog):
                 except RuntimeError:
                     pass
         def encode(cancel):
-            folder = os.path.dirname(os.path.abspath(file_path))
+            folder = os.path.dirname(file_path)
             fd, temporary = tempfile.mkstemp(prefix=".LumiPin-export-", suffix=os.path.splitext(file_path)[1], dir=folder)
             os.close(fd)
             try:
@@ -4792,21 +4985,29 @@ class ScreenRecorderDialog(QDialog):
                     description = f"MP4 · {codec} · {fps:.1f} FPS"
                 check_cancelled(cancel)
                 os.replace(temporary, file_path)
-                return file_path, description
+                return file_path, description, trim_range
             finally:
                 if os.path.exists(temporary):
                     os.unlink(temporary)
         def work(cancel):
-            release = store.retain_reader()
+            nonlocal result, error
             try:
-                check_cancelled(cancel)
-                return encode(cancel)
-            finally:
-                release()
+                release = store.retain_reader()
+                try:
+                    check_cancelled(cancel)
+                    result = encode(cancel)
+                finally:
+                    release()
+            except TaskCancelled:
+                pass
+            except Exception as exc:
+                if not cancel.is_set():
+                    error = str(exc) or type(exc).__name__
         self._export_task.start(work)
-        def finished(future):
+        def finished(_future):
             try:
-                self.exportStopped.emit()
+                # 文件一旦原子替换成功，迟到的取消只能丢弃普通任务回调，不能改变导出结果。
+                self.exportStopped.emit(result, error)
             except RuntimeError:
                 pass
         self._export_task.future.add_done_callback(finished)
@@ -4818,9 +5019,10 @@ class ScreenRecorderDialog(QDialog):
         frames, fps = self._trimmed_video_frames_and_fps()
         if not frames:
             return
+        trim_range = self.trim_slider.trim_range()
         path = self._ask_export_path("导出剪辑后的 MP4 视频", "mp4", "MP4 视频 (*.mp4)")
         if path:
-            self._start_export(frames, path, fps=fps)
+            self._start_export(frames, path, fps=fps, trim_range=trim_range)
 
     def _export_trimmed_gif(self) -> None:
         if self._export_running:
@@ -4829,12 +5031,59 @@ class ScreenRecorderDialog(QDialog):
         frames = self._trimmed_frames()
         if not frames:
             return
+        trim_range = self.trim_slider.trim_range()
+        durations = self._trimmed_gif_durations_ms(len(frames))
         path = self._ask_export_path("导出剪辑后的 GIF 动图", "gif", "GIF 动图 (*.gif)")
         if path:
-            self._start_export(frames, path, durations=self._trimmed_gif_durations_ms(len(frames)))
+            self._start_export(frames, path, durations=durations, trim_range=trim_range)
+
+    @classmethod
+    def open_workspaces(cls):
+        app = QApplication.instance()
+        if app is None:
+            return ()
+        return tuple(window for window in app.topLevelWidgets()
+                     if isinstance(window, cls) and not window._record_closing)
+
+    def _has_unexported_clip(self) -> bool:
+        return bool(self.recorded_frames) and self.trim_slider.trim_range() not in self._exported_clips.values()
+
+    def quit_block_reason(self) -> str:
+        if self._record_stopping:
+            return "正在完成录制，请等待剪辑预览出现。"
+        if self.is_recording:
+            return "正在录制，请先停止录制并处理剪辑。"
+        if self._export_running:
+            return "录屏正在导出，请等待导出完成。"
+        if self._has_unexported_clip():
+            return "当前剪辑尚未导出，请先导出，或在录屏工作台确认放弃。"
+        return ""
+
+    def _confirm_discard(self) -> bool:
+        prompt = QMessageBox(QMessageBox.Warning, "当前剪辑尚未导出",
+                             "关闭窗口会放弃当前录制。可以返回后导出 MP4 或 GIF。",
+                             QMessageBox.Discard | QMessageBox.Cancel, self)
+        prompt.button(QMessageBox.Discard).setText("放弃并关闭")
+        prompt.button(QMessageBox.Cancel).setText("返回录屏")
+        prompt.setDefaultButton(QMessageBox.Cancel)
+        prompt.setEscapeButton(QMessageBox.Cancel)
+        return prompt.exec_() == QMessageBox.Discard
+
+    def reject(self) -> None:
+        if self._record_closing or self._record_stopping:
+            return
+        if self.is_recording:
+            self._toggle_recording()
+            return
+        if self._export_running:
+            self.clip_hint_lbl.setText("正在导出，完成后可关闭窗口")
+            return
+        if self._has_unexported_clip() and not self._confirm_discard():
+            return
+        super().reject()
 
     def done(self, result: int) -> None:
-        """无论点「关闭」、按 Esc 还是右上角 ×，都先停止采样与预览播放，并收起录制区域指示框"""
+        """关闭录屏窗口并释放本会话持有的采集、预览和导出资源。"""
         self._record_closing = True
         self._stop_playback()
         self.rec_timer.stop()
@@ -4844,6 +5093,9 @@ class ScreenRecorderDialog(QDialog):
         self._export_task.close()
         self.trim_slider.set_frames([])
         self._preview_decoder.cancel()
+        previous, self._previous_recording = self._previous_recording, None
+        if previous is not None:
+            previous.release()
         session = self._record_session
         # cancel() 返回 False 表示会话恰好已收尾、不会再关闭缓存，交给下面的分支释放。
         if session is not None and not session.done and session.cancel():

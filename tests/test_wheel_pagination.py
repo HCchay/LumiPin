@@ -1,7 +1,9 @@
 """轮盘页码在悬停、翻页和执行反馈期间可见，单页不增加提示。"""
 import unittest
+from unittest.mock import patch
 import main
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtTest import QSignalSpy, QTest
 from PyQt5.QtWidgets import QApplication
 from action_registry import ACTIONS
 from action_wheel import ActionWheel
@@ -13,10 +15,13 @@ class RecordingWheel(ActionWheel):
     def __init__(self):
         super().__init__()
         self.painted_texts = []
+        self.text_layouts = {}
 
     def _draw_text(self, painter, rect, flags, text, elide=False):
         # 只记录字符串，不让测试替身持有生命周期受 paintEvent 限制的 QPainter。
         self.painted_texts.append(text)
+        metrics = painter.fontMetrics()
+        self.text_layouts[text] = (rect.width(), rect.height(), metrics.horizontalAdvance(text), metrics.height())
         super()._draw_text(painter, rect, flags, text, elide)
 
 
@@ -36,6 +41,7 @@ class PaginationTests(unittest.TestCase):
 
     def painted_text(self):
         self.wheel.painted_texts.clear()
+        self.wheel.text_layouts.clear()
         self.assertFalse(self.wheel.grab().isNull())
         return list(self.wheel.painted_texts)
 
@@ -65,6 +71,46 @@ class PaginationTests(unittest.TestCase):
         self.assertIn('第 1/2 页', text)
         self.assertIn('正在处理', text)
         self.assertIn('点击取消任务', text)
+
+    def test_page_badge_is_clickable_without_closing_or_running_the_wheel(self):
+        wheel = self.wheel
+        center = wheel.geometry_values()[0].toPoint()
+        badge = center + QPoint(0, 11)
+        cancelled = QSignalSpy(wheel.cancelled)
+        activated = QSignalSpy(wheel.activated)
+        QTest.mouseClick(wheel, Qt.LeftButton, pos=badge)
+        self.assertEqual(wheel.page, 1)
+        self.assertFalse(cancelled or activated)
+        QTest.mousePress(wheel, Qt.LeftButton, pos=badge)
+        QTest.mouseRelease(wheel, Qt.LeftButton, pos=wheel.slot_point(0))
+        self.assertEqual(wheel.page, 1)
+        self.assertFalse(cancelled or activated)
+        QTest.mouseClick(wheel, Qt.LeftButton, pos=center - QPoint(0, 20))
+        self.assertEqual(len(cancelled), 1)
+
+    def test_small_high_dpi_wheel_draws_a_complete_page_number(self):
+        with patch('ui_theme._scale_cache', 2):
+            self.wheel.resize(284, 284)
+            texts = self.painted_text()
+            page = next((text for text in texts if '1/2' in text), None)
+            self.assertIsNotNone(page)
+            box_width, box_height, text_width, text_height = self.wheel.text_layouts[page]
+            self.assertGreaterEqual(box_width, text_width)
+            self.assertGreaterEqual(box_height, text_height)
+            center = self.wheel.geometry_values()[0].toPoint()
+            QTest.mouseClick(self.wheel, Qt.LeftButton, pos=center + QPoint(0, 6))
+            self.assertEqual(self.wheel.page, 1)
+            cancelled = QSignalSpy(self.wheel.cancelled)
+            QTest.mouseClick(self.wheel, Qt.LeftButton, pos=center)
+            self.assertEqual(len(cancelled), 1)
+
+    def test_busy_wheel_keeps_badge_click_available_for_cancelling_the_task(self):
+        self.wheel.busy = True
+        cancelled = QSignalSpy(self.wheel.cancelled)
+        center = self.wheel.geometry_values()[0].toPoint()
+        QTest.mouseClick(self.wheel, Qt.LeftButton, pos=center + QPoint(0, 11))
+        self.assertEqual(self.wheel.page, 0)
+        self.assertEqual(len(cancelled), 1)
 
 if __name__ == '__main__':
     unittest.main()

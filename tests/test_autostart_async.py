@@ -3,8 +3,10 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
+from PyQt5.QtCore import Qt
+from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
 APP = QApplication.instance() or QApplication([])
@@ -177,6 +179,60 @@ class SettingsSaveTests(unittest.TestCase):
         stored = ConfigManager(self.folder)
         self.assertTrue(stored.get("System.AutoStart"))
         self.assertEqual(stored.get("Mark.Watermark.Text"), "只改水印")
+
+    def test_settings_write_failure_preserves_form_for_retry(self):
+        self.config.set("System.AutoStart", False)
+        original = self.config.config_path.read_bytes()
+        apply = Mock()
+        saved = Mock()
+        dialog = self.dialog(apply)
+        dialog.on_saved_callback = saved
+        dialog.chk_autostart.setChecked(True)
+        dialog.ed_watermark.setText("重试后生效")
+        dialog.ed_cap1.setText("F8")
+        dialog.setAttribute(Qt.WA_DontShowOnScreen)
+        dialog.show()
+        APP.processEvents()
+        save_button = next(button for button in dialog.findChildren(main.RecorderVectorButton)
+                           if button.text() == "完成并保存")
+
+        with patch("config_manager.os.replace", side_effect=PermissionError("test disk failure")), \
+                patch("PyQt5.QtWidgets.QMessageBox.warning") as warning:
+            QTest.mouseClick(save_button, Qt.LeftButton)
+
+        warning.assert_called_once()
+        apply.assert_not_called()
+        saved.assert_not_called()
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(self.config.config_path.read_bytes(), original)
+        self.assertFalse(self.config.get("System.AutoStart"))
+        self.assertEqual(self.config.get("Hotkeys.Capture"), "F1")
+        self.assertTrue(dialog.chk_autostart.isChecked())
+        self.assertEqual(dialog.ed_watermark.text(), "重试后生效")
+
+        QTest.mouseClick(save_button, Qt.LeftButton)
+
+        saved.assert_called_once()
+        apply.assert_called_once_with(True)
+        self.assertFalse(dialog.isVisible())
+        self.assertEqual(dialog.result(), dialog.Accepted)
+        stored = ConfigManager(self.folder)
+        self.assertEqual(stored.get("Mark.Watermark.Text"), "重试后生效")
+        self.assertEqual(stored.get("Hotkeys.Capture"), "F8")
+        self.assertTrue(stored.get("System.AutoStart"))
+
+    def test_sync_startup_change_is_reverted_when_config_write_fails(self):
+        self.config.set("System.AutoStart", False)
+        dialog = self.dialog(None)
+        dialog.chk_autostart.setChecked(True)
+        with patch("main.startup_manager.set_enabled") as set_enabled, \
+                patch("config_manager.os.replace", side_effect=PermissionError("test disk failure")), \
+                patch("PyQt5.QtWidgets.QMessageBox.warning") as warning:
+            dialog._save_all()
+
+        self.assertEqual(set_enabled.call_args_list, [call(True), call(False)])
+        warning.assert_called_once()
+        self.assertFalse(self.config.get("System.AutoStart"))
 
 
 if __name__ == "__main__":

@@ -5,9 +5,15 @@ import shutil
 import tempfile
 import threading
 import time
-from task_control import check_cancelled
+from bisect import bisect_right
 from collections.abc import Sequence
+from numbers import Real
+from task_control import check_cancelled
 from PIL import Image, GifImagePlugin
+
+_GIF_TICK_MS = 10
+_GIF_MIN_TICKS = 2
+_GIF_MAX_TICKS = 65535
 
 
 class FrameView(Sequence):
@@ -22,6 +28,41 @@ class FrameView(Sequence):
         if isinstance(index, slice):
             return FrameView(self.source, self.indices[index])
         return self.source[self.indices[index]]
+
+    def __iter__(self):
+        previous = None
+        for index in self.indices:
+            if index != previous:
+                frame = self.source[index]
+                previous = index
+            yield frame
+
+
+class _TimedFrameIndices(Sequence):
+    """每个采集帧只存一个开始帧号，长停顿由索引映射补帧。"""
+
+    def __init__(self, starts, ticks):
+        self.starts = starts
+        self.ticks = ticks
+
+    def __len__(self):
+        return len(self.ticks)
+
+    def __getitem__(self, index):
+        tick = self.ticks[index]
+        if isinstance(index, slice):
+            return _TimedFrameIndices(self.starts, tick)
+        return bisect_right(self.starts, tick) - 1
+
+
+def resample_video_frames(frames, timestamps, fps, last_frame_seconds):
+    """将剪辑时间轴量化到固定帧率，保留首尾，并按真实间距停留。"""
+    origin = timestamps[0]
+    duration = timestamps[-1] - origin + last_frame_seconds
+    count = max(2, round(duration * fps))
+    starts = [0]
+    starts.extend(max(1, min(count - 1, round((stamp - origin) * fps))) for stamp in timestamps[1:])
+    return FrameView(frames, _TimedFrameIndices(starts, range(count)))
 
 
 class DiskFrameStore(Sequence):
@@ -149,6 +190,8 @@ def export_gif_stream(frames, path, durations, cancel=None, progress=None):
     fd, temporary = tempfile.mkstemp(prefix=".LumiPin-gif-", suffix=".gif", dir=folder)
     try:
         with os.fdopen(fd, "wb") as output:
+            elapsed_ms = 0.0
+            written_ticks = 0
             for i, source in enumerate(frames):
                 check_cancelled(cancel)
                 frame = source.convert("RGB").quantize(colors=256)
@@ -156,9 +199,21 @@ def export_gif_stream(frames, path, durations, cancel=None, progress=None):
                     blocks, _ = GifImagePlugin.getheader(frame, info={"loop": 0})
                     for block in blocks:
                         output.write(block)
-                duration = durations if isinstance(durations, int) else durations[i]
-                for block in GifImagePlugin.getdata(frame, duration=duration, disposal=2, include_color_table=True):
-                    output.write(block)
+                duration = durations if isinstance(durations, Real) else durations[i]
+                elapsed_ms += max(_GIF_MIN_TICKS * _GIF_TICK_MS, duration)
+                # GIF 只能记录 10ms 的倍数，量化累计时间，避免逐帧舍入改变整体播放速度。
+                next_tick = max(written_ticks + _GIF_MIN_TICKS, round(elapsed_ms / _GIF_TICK_MS))
+                remaining = next_tick - written_ticks
+                written_ticks = next_tick
+                while remaining:
+                    check_cancelled(cancel)
+                    ticks = min(_GIF_MAX_TICKS, remaining)
+                    if remaining - ticks == 1:
+                        ticks -= 1  # 给最后一个片段留下 20ms，避免产生过短的重复帧。
+                    for block in GifImagePlugin.getdata(frame, duration=ticks * _GIF_TICK_MS,
+                                                       disposal=2, include_color_table=True):
+                        output.write(block)
+                    remaining -= ticks
                 if progress:
                     progress(i + 1, len(frames))
             output.write(b";")

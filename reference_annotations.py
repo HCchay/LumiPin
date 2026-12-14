@@ -4,18 +4,21 @@
 """
 
 import math
+from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 import uuid
 
 import numpy as np
 from PIL import Image, ImageFilter
-from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, pyqtSignal
+from PyQt5.QtCore import QByteArray, QDataStream, QEvent, QIODevice, QPoint, QPointF, QRect, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import (
     QBrush,
     QColor,
     QFont,
     QFontMetricsF,
+    QGuiApplication,
     QImage,
+    QInputMethodEvent,
     QMouseEvent,
     QPainter,
     QPainterPath,
@@ -24,14 +27,18 @@ from PyQt5.QtGui import (
     QPolygonF,
     QTextLayout,
     QTextOption,
+    QTransform,
     QWheelEvent,
 )
 from PyQt5.QtWidgets import (
+    QAction,
+    QApplication,
     QFrame,
     QGraphicsItem,
     QGraphicsObject,
     QHBoxLayout,
     QPlainTextEdit,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -39,13 +46,17 @@ from PyQt5.QtWidgets import (
 from actions_bar import (
     ActionsGapLine,
     ColorSwatchButton,
+    MacVectorMenu,
     MoveGripHandle,
     PalettePillButton,
     PaletteWidthBadge,
     SizeDotButton,
     ToolButton,
 )
-from annotation_canvas import _dist_point_to_segment, apply_shift_constraint
+from annotation_canvas import (_dist_point_to_segment, apply_shift_constraint,
+                               build_callout_bubble_path, default_callout_tip)
+from reference_document import MAX_ANNOTATION_TEXT_LENGTH
+from reference_menu import TOOL_KEYS, ReferenceMenu
 from ui_theme import (
     ACCENT,
     HUD_ACCENT,
@@ -57,6 +68,8 @@ from ui_theme import (
     is_dark_mode,
     paint_hud_card,
 )
+
+ANNOTATION_TEXT_LIMIT_MESSAGE = f"单条文字标注最多 {MAX_ANNOTATION_TEXT_LENGTH} 字，请拆成多条。"
 
 ANNOTATION_TOOLS = (
     "rect",
@@ -121,53 +134,12 @@ def callout_text_color(bg_color: QColor) -> QColor:
     return QColor("#1c1c1e") if lum > 186.0 else QColor("#ffffff")
 
 
-def default_callout_tip(box: QRectF, font_size: float) -> QPointF:
-    """为单击生成或由普通文字一键转为气泡底的图元计算默认左下短引线尖角坐标。"""
-    fs = max(0.2, float(font_size))
-    return QPointF(box.left() - fs * 0.95, box.bottom() + fs * 0.48)
-
-
 def effective_callout_tip(box: QRectF, start: QPointF, end: QPointF, font_size: float) -> QPointF:
     """若 end 尚未拉开或落在文本框近旁/内部且与 start 重合，则退回默认左下短尖角，否则使用实际 end。"""
     fs = max(0.2, float(font_size))
     if math.hypot(end.x() - start.x(), end.y() - start.y()) < max(0.05, fs * 0.16):
         return default_callout_tip(box, fs)
     return end
-
-
-def build_callout_bubble_path(box: QRectF, radius: float, tip: QPointF, font_size: float) -> QPainterPath:
-    """
-    构建纯矢量一体成型的圆角气泡框 + 引线尖角路径（全角度 360° 平滑衔接，圆角拐角处零吃边毛刺）。
-    利用圆角矩形的 Minkowski 内核性质：将尖角根部锚定在内缩 inset 矩形上且半宽 < inset，保证根部始终内嵌于圆角框内。
-    """
-    body = QPainterPath()
-    body.addRoundedRect(box, radius, radius)
-    if box.contains(tip):
-        return body
-
-    fs = max(0.2, float(font_size))
-    min_dim = min(box.width(), box.height())
-    inset = min(max(radius, fs * 0.46), min_dim * 0.46)
-    core = box.adjusted(inset, inset, -inset, -inset)
-    ax = min(max(tip.x(), core.left()), core.right())
-    ay = min(max(tip.y(), core.top()), core.bottom())
-    dx = ax - tip.x()
-    dy = ay - tip.y()
-    dist = math.hypot(dx, dy)
-    if dist < 1e-4:
-        return body
-
-    ux, uy = dx / dist, dy / dist
-    px, py = -uy, ux
-    half_w = inset * 0.84
-    tail = QPainterPath()
-    tail.addPolygon(QPolygonF([
-        tip,
-        QPointF(ax + px * half_w, ay + py * half_w),
-        QPointF(ax - px * half_w, ay - py * half_w),
-    ]))
-    tail.closeSubpath()
-    return body.united(tail)
 
 
 def measure_text_layout(
@@ -434,10 +406,12 @@ def annotation_visual_bounds(state: dict) -> QRectF:
 
     if tool in ("pencil", "marker"):
         pts = state.get("points") or [[sx, sy]]
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
         eff_w = width * 4.0 if tool == "marker" else width
         pad = eff_w * 0.65
+        if isinstance(pts, QPolygonF):
+            return pts.boundingRect().adjusted(-pad, -pad, pad, pad)
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
         return QRectF(min(xs) - pad, min(ys) - pad, (max(xs) - min(xs)) + pad * 2.0, (max(ys) - min(ys)) + pad * 2.0)
 
     if tool == "serial":
@@ -465,6 +439,13 @@ def annotation_visual_bounds(state: dict) -> QRectF:
 
     pad = max(0.1, width * 0.75)
     return QRectF(start, end).normalized().adjusted(-pad, -pad, pad, pad)
+
+
+def _extend_stroke(path, points, first=1):
+    """连接相邻采样点的中点。末尾直线仅在绘制时补齐，下一帧仍可继续追加曲线。"""
+    for idx in range(first, len(points) - 1):
+        point = points[idx]
+        path.quadTo(point, (point + points[idx + 1]) * .5)
 
 
 def render_annotation_state(
@@ -546,7 +527,7 @@ def render_annotation_state(
 
     elif tool in ("pencil", "marker"):
         raw_pts = state.get("points") or []
-        pts = [QPointF(p[0], p[1]) for p in raw_pts]
+        pts = raw_pts if isinstance(raw_pts, QPolygonF) else [QPointF(*p) for p in raw_pts]
         if not pts:
             painter.restore()
             return
@@ -566,10 +547,12 @@ def render_annotation_state(
             dot.addEllipse(pts[0], r, r)
             painter.fillPath(dot, draw_c)
         else:
-            path = QPainterPath(pts[0])
-            for idx in range(1, len(pts) - 1):
-                mid = QPointF((pts[idx].x() + pts[idx + 1].x()) * 0.5, (pts[idx].y() + pts[idx + 1].y()) * 0.5)
-                path.quadTo(pts[idx], mid)
+            prefix = state.get('_stroke_prefix')
+            if prefix is None:
+                path = QPainterPath(pts[0])
+                _extend_stroke(path, pts)
+            else:
+                path = QPainterPath(prefix)
             path.lineTo(pts[-1])
             painter.drawPath(path)
 
@@ -660,6 +643,77 @@ def render_annotation_state(
     painter.restore()
 
 
+@dataclass(frozen=True)
+class _StrokeSnapshot:
+    """编辑时共享 Qt 的写时复制数据，曲线缓存不参与判断笔迹是否改变。"""
+
+    points: QPolygonF
+    prefix: Optional[QPainterPath] = field(compare=False)
+    count: int = field(compare=False)
+
+    def transformed(self, origin: QPointF, target: QPointF, scale: float):
+        if scale == 1.0 and origin == target:
+            return self
+        transform = QTransform.fromTranslate(target.x(), target.y())
+        transform.scale(scale, scale).translate(-origin.x(), -origin.y())
+        prefix = transform.map(self.prefix) if self.prefix is not None else None
+        return _StrokeSnapshot(transform.map(self.points), prefix, self.count)
+
+
+def _rounded_stroke(points: QPolygonF, *, as_list: bool):
+    """统一工程与输出精度。长笔迹用 Qt 值流批量读写，避免逐点跨越 Python 和 Qt。"""
+    if len(points) >= 256:
+        # Qt 5 的 QPolygonF 流为 4 字节点数和成对的双精度坐标，只解析本函数生成的数据。
+        data = QByteArray()
+        stream = QDataStream(data, QIODevice.WriteOnly)
+        stream.setVersion(QDataStream.Qt_5_0)
+        stream << points
+        if stream.status() == QDataStream.Ok and len(data) == 4 + len(points) * 16:
+            xy = np.frombuffer(data, dtype='>f8', offset=4)
+            scaled = xy * 10000
+            nearest = np.rint(scaled)
+            rounded = nearest / 10000
+            # 放大后恰好落在 .5 的值存在二次舍入风险，沿用工程原先的 Python round。
+            for i in np.flatnonzero(np.abs(scaled - nearest) == .5):
+                rounded[i] = round(float(xy[i]), 4)
+            if as_list:
+                return rounded.reshape(-1, 2).tolist()
+            if np.array_equal(xy, rounded):
+                return points
+            packed = data[:4] + rounded.astype('>f8').tobytes()
+            reader = QDataStream(packed, QIODevice.ReadOnly)
+            reader.setVersion(QDataStream.Qt_5_0)
+            result = QPolygonF()
+            reader >> result
+            if reader.status() == QDataStream.Ok and len(result) == len(points):
+                return result
+    if as_list:
+        return [[round(p.x(), 4), round(p.y(), 4)] for p in points]
+    result = QPolygonF([QPointF(round(p.x(), 4), round(p.y(), 4)) for p in points])
+    return points if result == points else result
+
+
+def serialize_annotation(state: dict) -> dict:
+    """写入工程文件时才展开笔迹坐标。"""
+    stroke = state.get('points')
+    if isinstance(stroke, _StrokeSnapshot):
+        return dict(state, points=_rounded_stroke(stroke.points, as_list=True))
+    return state
+
+
+def prepare_render_annotation(state: dict) -> dict:
+    """后台处理笔迹快照，与保存再打开工程后的坐标精度一致。"""
+    stroke = state.get('points')
+    if not isinstance(stroke, _StrokeSnapshot):
+        return state
+    points = _rounded_stroke(stroke.points, as_list=False)
+    result = dict(state, points=points)
+    # 松开鼠标时最后一笔可能尚未重绘。坐标变化或缓存不完整时按完整笔迹重建。
+    if stroke.prefix is not None and stroke.count == len(points) and points is stroke.points:
+        result['_stroke_prefix'] = stroke.prefix
+    return result
+
+
 class ReferenceAnnotationItem(QGraphicsObject):
     """参考画布上的单个矢量标注图元。"""
 
@@ -686,7 +740,8 @@ class ReferenceAnnotationItem(QGraphicsObject):
         self.backdrop: str = state.get("backdrop", default_bd)
         self.start: QPointF = QPointF(*state.get("start", (0.0, 0.0)))
         self.end: QPointF = QPointF(*state.get("end", (self.start.x(), self.start.y())))
-        self.points: List[QPointF] = [QPointF(p[0], p[1]) for p in state.get("points", [])]
+        points = state.get("points", [])
+        self.points = points if isinstance(points, _StrokeSnapshot) else [QPointF(*p) for p in points]
         self.text: str = state.get("text", "")
         self.font_size: float = float(state.get("font_size", 16.0))
         self.serial_num: int = int(state.get("serial_num", 1))
@@ -697,6 +752,26 @@ class ReferenceAnnotationItem(QGraphicsObject):
 
         self.setFlags(QGraphicsItem.ItemIsMovable | QGraphicsItem.ItemIsSelectable)
         self.sync_z_value()
+
+    @property
+    def points(self) -> QPolygonF:
+        return self._points
+
+    @points.setter
+    def points(self, points):
+        # 工程仍保存普通坐标数组。画布中用 Qt 的共享数据，平移和撤销无需逐点创建 Python 对象。
+        if isinstance(points, _StrokeSnapshot):
+            self._points = QPolygonF(points.points)
+            self._stroke_prefix = QPainterPath(points.prefix) if points.prefix is not None else None
+            self._stroke_count = points.count
+            return
+        self._points = QPolygonF(points)
+        self._stroke_prefix = None
+        self._stroke_count = 0
+
+    def stroke_snapshot(self) -> _StrokeSnapshot:
+        prefix = QPainterPath(self._stroke_prefix) if self._stroke_prefix is not None else None
+        return _StrokeSnapshot(QPolygonF(self.points), prefix, self._stroke_count)
 
     def sync_z_value(self) -> None:
         self.setZValue(annotation_z(self.tool, self.backdrop, self.z_order, self.layer_z))
@@ -731,12 +806,20 @@ class ReferenceAnnotationItem(QGraphicsObject):
         self.start = self.start + offset
         self.end = self.end + offset
         if self.points:
-            self.points = [p + offset for p in self.points]
+            self.points.translate(offset)
+            if self._stroke_prefix is not None:
+                self._stroke_prefix.translate(offset)
         self.setPos(0.0, 0.0)
         self.invalidate_backdrop_cache()
 
     def state(self) -> dict:
+        return serialize_annotation(self.edit_state())
+
+    def edit_state(self) -> dict:
         offset = self.pos()
+        points = self.stroke_snapshot() if self.points else []
+        if points and not offset.isNull():
+            points = points.transformed(QPointF(), offset, 1.0)
         sx, sy = self.start.x() + offset.x(), self.start.y() + offset.y()
         ex, ey = self.end.x() + offset.x(), self.end.y() + offset.y()
         data = {
@@ -748,7 +831,7 @@ class ReferenceAnnotationItem(QGraphicsObject):
             "backdrop": self.backdrop,
             "start": [round(sx, 4), round(sy, 4)],
             "end": [round(ex, 4), round(ey, 4)],
-            "points": [[round(p.x() + offset.x(), 4), round(p.y() + offset.y(), 4)] for p in self.points],
+            "points": points,
             "text": self.text,
             "font_size": round(float(self.font_size), 4),
             "serial_num": int(self.serial_num),
@@ -771,7 +854,7 @@ class ReferenceAnnotationItem(QGraphicsObject):
             "backdrop": self.backdrop,
             "start": [self.start.x(), self.start.y()],
             "end": [self.end.x(), self.end.y()],
-            "points": [[p.x(), p.y()] for p in self.points],
+            "points": self.points,
             "text": self.text,
             "font_size": self.font_size,
             "serial_num": self.serial_num,
@@ -812,12 +895,11 @@ class ReferenceAnnotationItem(QGraphicsObject):
             return path
 
         if self.tool in ("pencil", "marker") and self.points:
-            raw = QPainterPath(self.points[0])
-            for pt in self.points[1:]:
-                raw.lineTo(pt)
             if len(self.points) == 1:
                 path.addEllipse(self.points[0], margin, margin)
                 return path
+            raw = QPainterPath()
+            raw.addPolygon(self.points)
             stroker = QPainterPathStroker()
             eff_w = max(13.0 * px, w * 4.2) if self.tool == "marker" else max(12.0 * px, w + 8.0 * px)
             stroker.setWidth(eff_w)
@@ -921,7 +1003,8 @@ class ReferenceAnnotationItem(QGraphicsObject):
                 return hid
         return self.HANDLE_NONE
 
-    def move_handle(self, handle_id: int, local_pt: QPointF, shift: bool = False) -> None:
+    def move_handle(self, handle_id: int, local_pt: QPointF, shift: bool = False,
+                    *, initial_bounds: Optional[QRectF] = None) -> None:
         self.prepareGeometryChange()
         if handle_id == self.HANDLE_START:
             pt = apply_shift_constraint(self.tool, self.end, local_pt) if shift else local_pt
@@ -934,7 +1017,8 @@ class ReferenceAnnotationItem(QGraphicsObject):
                 pt = apply_shift_constraint(self.tool, self.start, local_pt) if shift else local_pt
             self.end = pt
         elif handle_id in (self.HANDLE_TL, self.HANDLE_TR, self.HANDLE_BL, self.HANDLE_BR):
-            rc = QRectF(self.start, self.end).normalized()
+            # 越过对角后左右或上下会交换，固定点仍取自按下时的边框。
+            rc = initial_bounds if initial_bounds is not None else QRectF(self.start, self.end).normalized()
             anchor_map = {
                 self.HANDLE_TL: rc.bottomRight(),
                 self.HANDLE_TR: rc.bottomLeft(),
@@ -968,7 +1052,15 @@ class ReferenceAnnotationItem(QGraphicsObject):
         return blurred
 
     def paint(self, painter: QPainter, option, widget=None) -> None:
-        render_annotation_state(painter, self._local_state(), backdrop_sampler=self._sample_backdrop_scene)
+        state = self._local_state()
+        if self.tool in ('pencil', 'marker') and len(self.points) > 1:
+            if self._stroke_prefix is None:
+                self._stroke_prefix = QPainterPath(self.points[0])
+            if self._stroke_count != len(self.points):
+                _extend_stroke(self._stroke_prefix, self.points, max(1, self._stroke_count - 1))
+                self._stroke_count = len(self.points)
+            state['_stroke_prefix'] = self._stroke_prefix
+        render_annotation_state(painter, state, backdrop_sampler=self._sample_backdrop_scene)
         if not self.isSelected():
             return
 
@@ -1046,17 +1138,22 @@ def sync_annotations_with_image_transforms(
     current_images: Dict[str, Tuple[float, float, float]],
     before_annotations: Dict[str, dict],
     annotations: Sequence[ReferenceAnnotationItem],
+    *,
+    previous_images: Optional[Dict[str, Tuple[float, float, float]]] = None,
 ) -> bool:
     """
     当参考图片发生平移、缩放或智能排列时，让附着在其上的标注同步跟随变换；
     即使图片与附着标注被同时框选，也严格按锚点变换一次，避免双重位移。
     """
-    changed_uids = {
+    # 松手前可以拖回起点；上一帧已移动过的锚点也需要用起始快照重新计算。
+    affected_uids = {
         uid
         for uid, cur in current_images.items()
-        if uid in before_images and cur != before_images[uid]
+        if uid in before_images and (
+            cur != before_images[uid] or (previous_images is not None and cur != previous_images.get(uid, cur))
+        )
     }
-    if not changed_uids:
+    if not affected_uids:
         return False
 
     def transform_pt(pt_xy: Sequence[float], uid: str) -> Tuple[QPointF, float]:
@@ -1072,9 +1169,9 @@ def sync_annotations_with_image_transforms(
             continue
         a1 = st.get("anchor_id", "")
         a2 = st.get("end_anchor_id", "")
-        a1_moved = a1 in changed_uids
-        a2_moved = a2 in changed_uids
-        if not a1_moved and not a2_moved:
+        a1_affected = a1 in affected_uids
+        a2_affected = a2 in affected_uids
+        if not a1_affected and not a2_affected:
             continue
 
         ann.prepareGeometryChange()
@@ -1084,35 +1181,73 @@ def sync_annotations_with_image_transforms(
             or (st["tool"] == "serial" and bool(a2))
             or (st["tool"] == "text" and st.get("backdrop") == "callout" and bool(a1 or a2))
         )
+        style_scale = None
         if is_dual:
-            new_start, r1 = transform_pt(st["start"], a1) if a1_moved else (QPointF(*st["start"]), 1.0)
-            new_end, r2 = transform_pt(st["end"], a2) if a2_moved else (QPointF(*st["end"]), 1.0)
-            ann.start = new_start
-            ann.end = new_end
-            scale_r = r1 if a1_moved else r2
-            if ((a1 and a1 == a2 and a1_moved) or (st["tool"] == "text" and a1_moved)) and abs(scale_r - 1.0) > 1e-6:
-                ann.width = max(0.05, min(1500.0, float(st["width"]) * scale_r))
-                ann.font_size = max(0.4, min(4000.0, float(st["font_size"]) * scale_r))
-        elif a1_moved:
-            new_start, ratio = transform_pt(st["start"], a1)
-            new_end, _ = transform_pt(st["end"], a1)
-            ann.start = new_start
-            ann.end = new_end
-            if st.get("points"):
-                ann.points = [transform_pt(p, a1)[0] for p in st["points"]]
-            if abs(ratio - 1.0) > 1e-6:
-                ann.width = max(0.05, min(1500.0, float(st["width"]) * ratio))
-                ann.font_size = max(0.4, min(4000.0, float(st["font_size"]) * ratio))
+            ann.start, ratio = transform_pt(st["start"], a1) if a1_affected else (QPointF(*st["start"]), 1.0)
+            ann.end = transform_pt(st["end"], a2)[0] if a2_affected else QPointF(*st["end"])
+            if a1_affected and (a1 == a2 or st["tool"] == "text"):
+                style_scale = ratio
+        elif a1_affected:
+            ann.start, style_scale = transform_pt(st["start"], a1)
+            ann.end, _ = transform_pt(st["end"], a1)
+            points = st.get("points")
+            if isinstance(points, _StrokeSnapshot):
+                origin = QPointF(*before_images[a1][:2])
+                target = QPointF(*current_images[a1][:2])
+                ann.points = points.transformed(origin, target, style_scale)
+            elif points:
+                ann.points = [transform_pt(p, a1)[0] for p in points]
+        if style_scale is not None:
+            if abs(style_scale - 1.0) > 1e-6:
+                ann.width = max(0.05, min(1500.0, float(st["width"]) * style_scale))
+                ann.font_size = max(0.4, min(4000.0, float(st["font_size"]) * style_scale))
+            else:
+                ann.width = st["width"]
+                ann.font_size = st["font_size"]
         ann.invalidate_backdrop_cache()
         ann.update()
         updated = True
     return updated
 
 
+class AnnotationTextEdit(QPlainTextEdit):
+    """输入法预编辑不属于 toPlainText，等 Qt 处理完候选事件后再通知尺寸更新。"""
+    compositionChanged = pyqtSignal()
+
+    def inputMethodEvent(self, event):
+        super().inputMethodEvent(event)
+        self.compositionChanged.emit()
+
+    def display_lines(self):
+        lines = []
+        block = self.document().begin()
+        while block.isValid():
+            text = block.text()
+            layout = block.layout()
+            preedit = layout.preeditAreaText()
+            if preedit:
+                # Qt 的位置使用 UTF-16 偏移，中文前有 emoji 时也不能插错位置。
+                offset = max(0, layout.preeditAreaPosition()) * 2
+                encoded = text.encode('utf-16-le')
+                text = encoded[:offset].decode('utf-16-le') + preedit + encoded[offset:].decode('utf-16-le')
+            lines.extend(text.split('\n'))
+            block = block.next()
+        return lines or ['']
+
+    def is_composing(self):
+        block = self.document().begin()
+        while block.isValid():
+            if block.layout().preeditAreaText():
+                return True
+            block = block.next()
+        return False
+
+
 class VectorTextEditorPopup(QWidget):
     """画布内联多行文字输入卡片（纯矢量圆角毛玻璃深色衬底，Enter 换行，Ctrl+Enter 或点外部提交）。"""
 
     committed = pyqtSignal(str)
+    commitRejected = pyqtSignal(str)
     cancelled = pyqtSignal()
     visibilityChanged = pyqtSignal(bool)
 
@@ -1121,20 +1256,24 @@ class VectorTextEditorPopup(QWidget):
         self._color = "#ff453a"
         self._backdrop_mode = "blur_dark"
         self._anchor = QPoint(S(4), S(4))
+        self.commit_error = ""
         self.hide()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(S(8), S(4), S(8), S(4))
         layout.setSpacing(0)
 
-        self.editor = QPlainTextEdit(self)
+        self.editor = AnnotationTextEdit(self)
+        # 单字也能收紧；不用多行编辑控件默认的最小尺寸撑大气泡。
+        self.editor.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.editor.setFrameShape(QFrame.NoFrame)
-        self.editor.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.editor.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.editor.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.editor.setLineWrapMode(QPlainTextEdit.WidgetWidth)
         self.editor.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         self.editor.document().setDocumentMargin(1.0)
         self.editor.installEventFilter(self)
         self.editor.textChanged.connect(self._auto_resize)
+        self.editor.compositionChanged.connect(self._auto_resize)
         layout.addWidget(self.editor)
 
     def update_live_style(self, color_hex: str, pixel_font_size: float, backdrop_mode: str = "blur_dark") -> None:
@@ -1180,8 +1319,7 @@ class VectorTextEditorPopup(QWidget):
         self.editor.horizontalScrollBar().setValue(0)
 
     def _auto_resize(self) -> None:
-        text = self.editor.toPlainText()
-        lines = text.split("\n") if text else [""]
+        lines = self.editor.display_lines()
         fm = QFontMetricsF(self.editor.font())
         max_w = max((fm.horizontalAdvance(line) for line in lines), default=0.0)
         parent_rc = self.parentWidget().rect() if self.parentWidget() else QRect(0, 0, 800, 600)
@@ -1189,8 +1327,8 @@ class VectorTextEditorPopup(QWidget):
         # 外层留白与文档边距分别计算；禁止继承通用输入框的 padding，避免开头被横向卷走。
         doc_margin = self.editor.document().documentMargin()
         extra_w = margins.left() + margins.right() + math.ceil(2 * doc_margin) + self.editor.cursorWidth() + S(4)
-        max_width = max(1, min(S(640), parent_rc.width() - S(8)))
-        w = min(max_width, max(S(116), math.ceil(max_w) + extra_w))
+        max_width = max(1, parent_rc.width() - S(8))
+        w = min(max_width, math.ceil(max(max_w, fm.horizontalAdvance(" "))) + extra_w)
         text_width = max(1, w - extra_w)
         text_height = 0.0
         option = QTextOption()
@@ -1207,8 +1345,10 @@ class VectorTextEditorPopup(QWidget):
                 line.setLineWidth(text_width)
                 text_height += line.height() + max(0.0, line.leading())
             layout.endLayout()
-        h = min(max(1, min(S(380), parent_rc.height() - S(8))),
-                max(S(28), math.ceil(text_height + 2 * doc_margin) + margins.top() + margins.bottom() + S(4)))
+        wanted_h = math.ceil(text_height + 2 * doc_margin) + margins.top() + margins.bottom() + S(4)
+        h = min(max(1, parent_rc.height() - S(8)), wanted_h)
+        # 输入事件会先按旧宽度排版；未超出画布高度时禁止临时滚动条占宽，避免持续误换行。
+        self.editor.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded if wanted_h > h else Qt.ScrollBarAlwaysOff)
         self.setFixedSize(w, h)
         self.layout().activate()
         self.move(max(S(4), min(self._anchor.x(), parent_rc.width() - w - S(4))),
@@ -1220,24 +1360,48 @@ class VectorTextEditorPopup(QWidget):
         if obj is self.editor and event.type() == QEvent.KeyPress:
             key = event.key()
             mods = event.modifiers()
+            if key == Qt.Key_Escape and event.isAutoRepeat():
+                return True
             if key in (Qt.Key_Return, Qt.Key_Enter) and (mods & Qt.ControlModifier):
                 self.commit()
                 return True
             if key == Qt.Key_Escape:
+                if self.editor.is_composing():
+                    # Esc 先取消本次拼音候选，保留整个文字编辑会话。
+                    QGuiApplication.inputMethod().reset()
+                    if self.editor.is_composing():
+                        self.editor.inputMethodEvent(QInputMethodEvent())
+                    return True
                 self.cancel()
                 return True
         return super().eventFilter(obj, event)
 
-    def commit(self) -> None:
-        if not self.isVisible():
-            return
+    def commit(self) -> bool:
+        # 切走截图或暂时隐藏画布时，编辑器仍持有尚未提交的文字。
+        self.commit_error = ""
+        if self.isHidden():
+            return True
+        # 点击画布完成编辑时，先请输入法确认候选，不能直接读取尚未提交的文档。
+        if self.editor.is_composing():
+            QGuiApplication.inputMethod().commit()
         text = self.editor.toPlainText().strip("\r\n")
+        if self.editor.is_composing():
+            self.commit_error = "请先确认输入法候选词，再完成文字编辑。"
+        elif len(text) > MAX_ANNOTATION_TEXT_LENGTH:
+            self.commit_error = ANNOTATION_TEXT_LIMIT_MESSAGE
+        if self.commit_error:
+            self.editor.setFocus()
+            self.commitRejected.emit(self.commit_error)
+            return False
         self.hide()
         self.committed.emit(text)
+        return True
 
     def cancel(self) -> None:
         if not self.isVisible():
             return
+        if self.editor.is_composing():
+            QGuiApplication.inputMethod().reset()
         self.hide()
         self.cancelled.emit()
 
@@ -1354,6 +1518,18 @@ class ReferencePaletteBar(QWidget):
         for child in self.findChildren(QWidget):
             child.update()
         self.update()
+
+    def fit_width(self, width):
+        layout = self.layout()
+        left, top, right, bottom = layout.getContentsMargins()
+        gaps = max(0, sum(not layout.itemAt(index).isEmpty() for index in range(layout.count())) - 1)
+        controls_width = layout.sizeHint().width() - left - right - gaps * layout.spacing()
+        regular_padding = self.shadow_pad + S(8)
+        tight = controls_width + 2 * regular_padding + gaps * S(5) > width
+        padding = self.shadow_pad + S(2) if tight else regular_padding
+        layout.setContentsMargins(padding, top, padding, bottom)
+        layout.setSpacing(S(3 if tight else 5))
+        self.adjustSize()
 
     def _sync_size_dots(self) -> None:
         if self._active_tool == "text":
@@ -1527,6 +1703,46 @@ class ReferencePaletteBar(QWidget):
         if col.isValid():
             self.set_color(col.name())
 
+    def show_style_menu(self, point):
+        menu = MacVectorMenu(parent=self.window(), animate=False)
+        text_tool = self._active_tool == 'text'
+        dimension = '字号' if text_tool else '线宽'
+        current = self.current_font_size if text_tool else self.current_width
+        for size, button in self._size_btns.items():
+            value = TEXT_SIZE_PRESETS[size] if text_tool else size
+            action = menu.add_vector_action(f'{dimension} {value}px', checkable=True, checked=button.isChecked())
+            action.triggered.connect(button.click)
+        custom = menu.add_vector_action(f'自定义{dimension}（{current}px）…')
+        custom.triggered.connect(self._pick_custom_size)
+
+        for button in (self.primary_pill, self.secondary_pill):
+            if not button.isHidden():
+                action = menu.add_vector_action(button.text(), checkable=True, checked=button.isChecked())
+                action.triggered.connect(button.click)
+        colors = MacVectorMenu('颜色', menu, animate=False)
+        for hex_code, button in self._color_btns.items():
+            action = colors.add_vector_action(hex_code.upper(), icon_name='ellipse', icon_color=hex_code,
+                                              checkable=True, checked=button.is_selected)
+            action.triggered.connect(button.click)
+        colors.add_vector_action('自定义颜色…', icon_name='palette').triggered.connect(self._pick_custom_color)
+        menu.addMenu(colors).setProperty('vector_icon', 'palette')
+        try:
+            menu.exec_(point)
+        finally:
+            menu.deleteLater()
+
+    def _pick_custom_size(self):
+        from PyQt5.QtWidgets import QInputDialog
+
+        if self._active_tool == 'text':
+            value, ok = QInputDialog.getInt(self.window(), '自定义字号', '字号（px）', self.current_font_size, 10, 72)
+            if ok:
+                self.set_font_size(value)
+        else:
+            value, ok = QInputDialog.getInt(self.window(), '自定义线宽', '线宽（px）', self.current_width, 1, 24)
+            if ok:
+                self._on_width_clicked(value)
+
     def _refresh_color_swatches(self) -> None:
         low = self.current_color.lower()
         matched = False
@@ -1555,6 +1771,7 @@ class ReferenceAnnotationBar(QWidget):
     undoRequested = pyqtSignal()
     redoRequested = pyqtSignal()
     barDragged = pyqtSignal(QPoint)
+    styleRequested = pyqtSignal(QPoint)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -1571,41 +1788,47 @@ class ReferenceAnnotationBar(QWidget):
         layout.setContentsMargins(pad + S(7), pad + S(5), pad + S(7), pad + S(5))
         layout.setSpacing(S(3))
 
-        grip = MoveGripHandle(self)
-        grip.dragged.connect(self.barDragged.emit)
-        layout.addWidget(grip)
+        self.grip = MoveGripHandle(self)
+        self.grip.dragged.connect(self.barDragged.emit)
+        layout.addWidget(self.grip)
 
-        select_btn = ToolButton(
-            "select",
-            "选择 / 移动模式 (V / Esc) | 拖动参考图或标记 · 空白处拉框多选",
-            checkable=True,
-            parent=self,
-        )
+        def tool_button(name, title, detail=""):
+            key = TOOL_KEYS[name]
+            if name == "select":
+                key += " / Esc"
+            tip = f"{title} ({key})" + (f" | {detail}" if detail else "")
+            button = ToolButton(name, tip, checkable=True, parent=self)
+            button.setAccessibleName(title)
+            return button
+
+        select_btn = tool_button("select", "选择 / 移动模式", "拖动参考图或标记 · 空白处拉框多选")
         select_btn.setChecked(True)
         select_btn.clicked.connect(lambda checked=False: self.select_tool("select"))
         self.tool_buttons["select"] = select_btn
         layout.addWidget(select_btn)
 
-        layout.addWidget(ActionsGapLine(self))
+        self.leading_gap = ActionsGapLine(self)
+        layout.addWidget(self.leading_gap)
 
         drawing_tools = [
-            ("rect", "矩形框 (1) | 按住 Shift 画正方形 | 可在调色栏切换半透填充或模糊压暗底板"),
-            ("ellipse", "椭圆框 (2) | 按住 Shift 画正圆"),
-            ("highlight", "荧光区域高亮框 (3)"),
-            ("arrow", "流线箭头 / 直线 (6) | 按住 Shift 锁定 45° 角 | 双击箭头可加说明文字"),
-            ("pencil", "自由画笔 (4)"),
-            ("marker", "荧光记号笔 (5)"),
-            ("text", "文字标注 (8) | 默认带模糊压暗底衬 | Enter 换行，Ctrl+Enter 完成，双击改字"),
-            ("serial", "自增序号圆章 (9) | 点击盖章，拖拽可拉出指示箭头"),
-            ("eraser", "橡皮擦 (E) | 点击或擦过标记即可删除"),
+            ("rect", "矩形框", "按住 Shift 画正方形 | 可在调色栏切换半透填充或模糊压暗底板"),
+            ("ellipse", "椭圆框", "按住 Shift 画正圆"),
+            ("highlight", "荧光区域高亮框", ""),
+            ("arrow", "流线箭头 / 直线", "按住 Shift 锁定 45° 角 | 双击箭头可加说明文字"),
+            ("pencil", "自由画笔", ""),
+            ("marker", "荧光记号笔", ""),
+            ("text", "文字标注", "默认带模糊压暗底衬 | Enter 换行，Ctrl+Enter 完成，双击改字"),
+            ("serial", "自增序号圆章", "点击盖章，拖拽可拉出指示箭头"),
+            ("eraser", "橡皮擦", "点击或擦过标记即可删除"),
         ]
-        for name, tip in drawing_tools:
-            btn = ToolButton(name, tip, checkable=True, parent=self)
+        for name, title, detail in drawing_tools:
+            btn = tool_button(name, title, detail)
             btn.clicked.connect(lambda checked, t=name: self._on_tool_button_clicked(t, checked))
             self.tool_buttons[name] = btn
             layout.addWidget(btn)
 
-        layout.addWidget(ActionsGapLine(self))
+        self.trailing_gap = ActionsGapLine(self)
+        layout.addWidget(self.trailing_gap)
 
         self.undo_btn = ToolButton("undo", "撤销 (Ctrl+Z)", checkable=False, parent=self)
         self.undo_btn.clicked.connect(self.undoRequested.emit)
@@ -1615,8 +1838,95 @@ class ReferenceAnnotationBar(QWidget):
         self.redo_btn.clicked.connect(self.redoRequested.emit)
         layout.addWidget(self.redo_btn)
 
+        # 菜单展开期间也可能有粘贴完成。共用动作，让名称与可用状态同步更新。
+        self._history_actions = []
+        for button in (self.undo_btn, self.redo_btn):
+            action = QAction(self)
+            action.setProperty('vector_icon', button.icon_name)
+            action.triggered.connect(button.click)
+            self._history_actions.append(action)
+        self.set_history_actions(None, None)
+
+        self.more_button = ToolButton('more', '更多标注工具、撤销与重做', parent=self)
+        self.more_button.setAccessibleName('更多标注工具')
+        self.more_button.clicked.connect(self.show_tools_menu)
+        layout.addWidget(self.more_button)
+        self.more_button.hide()
+        self.style_button = ToolButton('palette', '标注样式与颜色', parent=self)
+        self.style_button.setAccessibleName('标注样式')
+        self.style_button.clicked.connect(lambda: self.styleRequested.emit(
+            self.style_button.mapToGlobal(self.style_button.rect().topLeft())))
+        layout.addWidget(self.style_button)
+        self.style_button.hide()
+        self._full_width = layout.sizeHint().width()
+        self._visible_controls = None
+
         self.apply_theme()
         self.adjustSize()
+
+    def fit_width(self, width, compact_palette=False):
+        style_width = self.style_button.width() + self.layout().spacing() if compact_palette else 0
+        compact = width < self._full_width + style_width
+        quick_tools = set(self.tool_buttons)
+        if compact:
+            quick_tools = {'select'}
+            fixed = [self.grip, self.tool_buttons['select'], self.more_button]
+            if compact_palette:
+                fixed.append(self.style_button)
+            layout = self.layout()
+            margin = layout.contentsMargins()
+            gap = layout.spacing()
+            remaining = width - margin.left() - margin.right() - sum(button.width() for button in fixed)
+            remaining -= (len(fixed) - 1) * gap
+            active = 'arrow' if self.active_tool == 'line' else self.active_tool
+            for name in dict.fromkeys((active, 'rect', 'arrow', 'text')):
+                if name in quick_tools or name not in self.tool_buttons:
+                    continue
+                cost = self.tool_buttons[name].width() + gap
+                if cost <= remaining:
+                    quick_tools.add(name)
+                    remaining -= cost
+        state = (compact, compact_palette, quick_tools)
+        if state == self._visible_controls:
+            return
+        self._visible_controls = state
+        for name, button in self.tool_buttons.items():
+            button.setVisible(name in quick_tools)
+        for button in (self.leading_gap, self.trailing_gap, self.undo_btn, self.redo_btn):
+            button.setVisible(not compact)
+        self.more_button.setVisible(compact)
+        self.style_button.setVisible(compact_palette)
+
+    def show_tools_menu(self):
+        menu = ReferenceMenu(parent=self.window(), animate=False)
+        position = self.more_button.mapToGlobal(self.more_button.rect().topLeft())
+        actions = {}
+        for name, button in self.tool_buttons.items():
+            title = f'{button.accessibleName()}\t{TOOL_KEYS[name]}'
+            action = menu.add_vector_action(title, icon_name=name, checkable=True, checked=button.isChecked())
+            action.triggered.connect(button.click)
+            actions[name] = action
+        menu.addSeparator()
+        menu.addActions(self._history_actions)
+        try:
+            # 高缩放的小屏优先让撤销、重做直接可见，复用各工具的快捷键和勾选状态。
+            screen = QApplication.screenAt(position) or self.screen()
+            if screen and menu.sizeHint().height() > screen.availableGeometry().height():
+                for title, names in (
+                    ('形状与箭头', ('rect', 'ellipse', 'highlight', 'arrow')),
+                    ('画笔与记号笔', ('pencil', 'marker')),
+                    ('文字与序号', ('text', 'serial')),
+                ):
+                    group = ReferenceMenu(title, menu, animate=False)
+                    heading = menu.insertMenu(actions[names[0]], group)
+                    active = next((name for name in names if actions[name].isChecked()), names[0])
+                    heading.setProperty('vector_icon', active)
+                    for name in names:
+                        group.addAction(actions[name])
+                        menu.removeAction(actions[name])
+            menu.exec_(position)
+        finally:
+            menu.deleteLater()
 
     def apply_theme(self) -> None:
         self._last_dark = is_dark_mode()
@@ -1625,11 +1935,18 @@ class ReferenceAnnotationBar(QWidget):
             child.update()
         self.update()
 
-    def set_undo_redo_enabled(self, can_undo: bool, can_redo: bool) -> None:
-        self.undo_btn.setEnabled(can_undo)
-        self.redo_btn.setEnabled(can_redo)
-        self.undo_btn.update()
-        self.redo_btn.update()
+    def set_history_actions(self, undo: Optional[str], redo: Optional[str]) -> None:
+        for action, button, label, default, key in (
+            (self._history_actions[0], self.undo_btn, undo, '撤销', 'Ctrl+Z'),
+            (self._history_actions[1], self.redo_btn, redo, '重做', 'Ctrl+Y'),
+        ):
+            title = label or default
+            if button.accessibleName() != title:
+                button.setAccessibleName(title)
+                button.setToolTip(f'{title} ({key})')
+                action.setText(f'{title}\t{key}')
+            button.setEnabled(bool(label))
+            action.setEnabled(bool(label))
 
     def _on_tool_button_clicked(self, tool_name: str, checked: bool) -> None:
         # 再次点击已激活的标注工具则退回「选择 / 移动」模式

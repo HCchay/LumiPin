@@ -3,6 +3,7 @@ import io
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ from ocr_protocol import encode_json, read_json, write_frame, MAX_HEADER_BYTES
 ROOT = Path(__file__).resolve().parents[1]
 WINDOW = SimpleNamespace(hwnd=101, pid=123, executable='photoshop.exe')
 HOST = r'''
-import os, sys, time
+import os, sys, time, json
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from ocr_protocol import *
@@ -31,6 +32,7 @@ if mode=='startup': time.sleep(60)
 write_frame(sys.stdout.buffer,encode_json({'ready':1,'pid':os.getpid()}))
 if mode=='not-reading': time.sleep(60)
 r=read_json(sys.stdin.buffer,MAX_HEADER_BYTES)
+(base/'sources').write_text(json.dumps(r.get('sources')),encoding='utf-8')
 with (base/'actions').open('a') as f: f.write(r['action']+'\n')
 (base/'entered').touch()
 def send(**v): write_frame(sys.stdout.buffer,encode_json(dict(id=r['id'],**v)))
@@ -54,6 +56,8 @@ send(type='phase',phase='executing')
 if mode=='duplicate': send(type='phase',phase='executing')
 if mode=='hang': time.sleep(60)
 if mode=='slow-exec' and r['action']!='probe': time.sleep(.5)
+if mode=='reported-uncertain' and r['action']!='probe':
+ send(type='result',ok=False,uncertain=True,message='无法确认 Photoshop 置入结果'); sys.exit(0)
 if mode=='bad-id':
  write_frame(sys.stdout.buffer,encode_json({'id':'wrong','type':'result','ok':True,'message':'bad'}))
 else:
@@ -72,6 +76,13 @@ def wait_for(check, timeout=4):
 
 @unittest.skipUnless(os.name == 'nt', 'Windows 工作进程')
 class PhotoshopWorkerTests(unittest.TestCase):
+    def test_selected_paths_cross_process_without_file_picker(self):
+        import json
+        worker = self.worker()
+        paths = [str(self.base/'图片.png'), str(self.base/'素材.psb')]
+        worker.run('place_files', WINDOW, sources=paths)
+        self.assertEqual(json.loads((self.base/'sources').read_text(encoding='utf-8')), paths)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -262,6 +273,17 @@ while True:
         # 只探测一次；上一次的 place_psd 绝不会被自动重放。
         self.assertEqual(self.actions(), ['place_psd', 'probe', 'clear_guides', 'clear_guides'])
 
+    def test_worker_probes_after_a_reported_uncertain_result(self):
+        worker = self.worker()
+        self.mode('reported-uncertain')
+        with self.assertRaisesRegex(RuntimeError, '执行状态未确认'):
+            worker.run('place_psd', WINDOW)
+        self.assertTrue(worker.unconfirmed)
+        self.mode('normal')
+        worker.run('clear_guides', WINDOW)
+        self.assertEqual(self.actions(), ['place_psd', 'probe', 'clear_guides'])
+        self.assertFalse(worker.unconfirmed)
+
     def test_failed_probe_rejects_with_busy_message_until_photoshop_responds(self):
         self.mode('hang')
         worker = self.worker(execution_timeout=.2, heavy_execution_timeout=.2, probe_timeout=.3)
@@ -391,6 +413,87 @@ while True:
 
 
 class PhotoshopHostTests(unittest.TestCase):
+    def test_selected_files_dispatch_from_background_and_reject_modal_before_com(self):
+        import photoshop_worker_host as host
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'selected.png'
+            path.write_bytes(b'fixture')
+            request = dict(version=1, id='background', action='place_files',
+                           window=vars(WINDOW), sources=[str(path)])
+            native = Mock()
+            native.foreground.return_value = 999
+            app = Mock()
+            app.DoJavaScript.return_value = 'placed_files:1'
+            with patch.object(host, 'TargetWindow', return_value=native), \
+                    patch('pythoncom.CoInitialize'), patch('pythoncom.CoUninitialize'), \
+                    patch('win32com.client.GetActiveObject', return_value=app) as connect:
+                result = self.serve(request)[-1]
+                self.assertTrue(result['ok'], result)
+                self.assertIn('1 个智能对象', result['message'])
+                app.DoJavaScript.assert_called_once()
+                app.reset_mock()
+                connect.reset_mock()
+                native.enabled.return_value = False
+                result = self.serve(request)[-1]
+                self.assertFalse(result['ok'])
+                self.assertIn('对话框', result['message'])
+                connect.assert_not_called()
+                app.DoJavaScript.assert_not_called()
+
+    def test_place_replies_distinguish_preflight_rollback_and_uncertain_outcomes(self):
+        import photoshop_worker_host as host
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'selected.png'
+            path.touch()
+            request = dict(version=1, id='placement-result', action='place_files',
+                           window=vars(WINDOW), sources=[str(path)])
+            app = Mock()
+            with patch.object(host, 'TargetWindow', return_value=Mock()), \
+                    patch('pythoncom.CoInitialize'), patch('pythoncom.CoUninitialize'), \
+                    patch('win32com.client.GetActiveObject', return_value=app):
+                for response, uncertain, text in (
+                    ('no_document', False, '没有打开文档'),
+                    ('same_document', False, '不能将文档置入自身'),
+                    ('place_failed:invalid', False, '已撤回'),
+                    ('place_uncertain:history', True, '执行状态未确认'),
+                ):
+                    with self.subTest(response=response):
+                        app.DoJavaScript.return_value = response
+                        result = self.serve(request)[-1]
+                        self.assertFalse(result['ok'])
+                        self.assertEqual(result.get('uncertain', False), uncertain)
+                        self.assertEqual(UNCERTAIN in result['message'], uncertain)
+                        self.assertIn(text, result['message'])
+
+    def test_selected_files_supervisor_allows_background_but_rejects_closed_window(self):
+        native = Mock()
+        native.foreground.return_value = 999
+        paths = [str(ROOT / 'selected.png')]
+        with patch.dict(os.environ, {'LUMIPIN_INPROC_PS_WORKER': '0'}), \
+                patch('photoshop_worker._shared.run', return_value='done') as isolated:
+            self.assertEqual(run_photoshop_action('place_files', WINDOW, native, None, sources=paths), 'done')
+            isolated.assert_called_once_with('place_files', WINDOW, None, sources=paths)
+            isolated.reset_mock()
+            native.valid.return_value = False
+            with self.assertRaises(ValueError):
+                run_photoshop_action('place_files', WINDOW, native, None, sources=paths)
+            isolated.assert_not_called()
+
+    def test_selected_paths_are_forwarded_and_invalid_payload_rejected(self):
+        import photoshop_worker_host as host
+        paths = ['C:/素材/图片.png']
+        request = dict(version=1, id='files', action='place_files', window=vars(WINDOW), sources=paths)
+        with patch.object(host, 'TargetWindow', return_value=Mock()), \
+                patch('photoshop_actions.run_photoshop_action', return_value='placed') as run:
+            result = self.serve(request)
+            self.assertTrue(result[-1]['ok'])
+            self.assertEqual(run.call_args.kwargs['sources'], tuple(paths))
+        request['sources'] = ['relative.png']
+        with patch.object(host, 'TargetWindow') as target:
+            with self.assertRaises(ValueError):
+                self.serve(request)
+            target.assert_not_called()
+
     def test_script_proxy_distinguishes_file_picker_from_mutation(self):
         import photoshop_actions as actions
         phases = []
@@ -438,6 +541,117 @@ class PhotoshopHostTests(unittest.TestCase):
         while output.tell() < end:
             messages.append(read_json(output, MAX_HEADER_BYTES))
         return messages[1:]  # 去掉握手帧
+
+    def test_layer_conversion_actions_report_batch_results(self):
+        import photoshop_actions as actions
+        import photoshop_worker_host as host
+
+        native = Mock()
+        native.foreground.return_value = WINDOW.hwnd
+        app = Mock()
+        with patch.object(host, 'TargetWindow', return_value=native), \
+                patch('win32com.client.GetActiveObject', return_value=app):
+            cases = (
+                ('convert_smart_object', actions.CONVERT_SMART_OBJECT_SCRIPT, (
+                    ('converted:3', True, '3 个智能对象'),
+                    ('already_smart', True, '已经是智能对象'),
+                    ('no_selection', False, '选中要转换的图层'),
+                    ('convert_failed', False, '已恢复转换前的状态'),
+                )),
+                ('rasterize_layers', actions.RASTERIZE_LAYERS_SCRIPT, (
+                    ('rasterized:2', True, '已栅格化 2 个图层'),
+                    ('nothing_to_rasterize', True, '没有需要栅格化的图层'),
+                    ('no_selection', False, '选中要栅格化的图层'),
+                    ('rasterize_failed', False, '已恢复操作前的状态'),
+                )),
+            )
+            common = (
+                ('no_document', False, '没有打开文档'),
+                ('restore_failed', False, '未能恢复历史状态'),
+            )
+            for action, script, responses in cases:
+                request = dict(version=1, id='convert', action=action, window=vars(WINDOW))
+                for response, ok, message in responses + common:
+                    with self.subTest(action=action, response=response):
+                        app.DoJavaScript.reset_mock()
+                        app.DoJavaScript.return_value = response
+                        phase, result = self.serve(request)
+                        self.assertEqual(phase['phase'], 'executing')
+                        self.assertEqual(result['ok'], ok)
+                        self.assertIn(message, result['message'])
+                        app.DoJavaScript.assert_called_once_with(script)
+
+    def test_smart_object_script_never_converts_multiple_layers_at_once(self):
+        from photoshop_actions import CONVERT_SMART_OBJECT_SCRIPT
+
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('Node 未安装，跳过 ExtendScript 模拟执行')
+        harness = r'''
+const assert = require("node:assert/strict");
+const source = require("node:fs").readFileSync(0, "utf8");
+const stringIDToTypeID = value => value;
+const LayerKind = { SMARTOBJECT: "smart" }, DialogModes = { NO: 0 };
+const layers = {
+    10: { id: 10, kind: "pixel", visible: false },
+    20: { id: 20, kind: "smart", visible: true },
+    30: { id: 30, kind: "pixel", visible: true },
+    40: { id: 40, kind: "pixel", visible: true },
+    50: { id: 50, kind: "smart", visible: true, hasUserMask: true },
+    60: { id: 60, kind: "smart", visible: true, hasVectorMask: true },
+};
+let selected = [10, 20, 50, 60, 30], history = 0;
+const conversions = [];
+const doc = {
+    get activeLayer() { return layers[selected[selected.length - 1]]; },
+    suspendHistory(name, code) { history++; eval(code); },
+};
+const app = { documents: [doc], activeDocument: doc };
+function ActionReference() {
+    this.putIdentifier = (type, id) => { this.id = id; };
+    this.putProperty = () => {};
+    this.putEnumerated = () => {};
+}
+function ActionDescriptor() {
+    this.putReference = (key, ref) => { this.id = ref.id; };
+    this.putBoolean = () => {};
+    this.putEnumerated = () => { this.add = true; };
+}
+function executeActionGet(ref) {
+    if (ref.id !== undefined) {
+        const layer = layers[ref.id];
+        return {
+            hasKey: key => key === "smartObject" ? layer.kind === "smart" : true,
+            getBoolean: key => Boolean(layer[key]),
+        };
+    }
+    return { hasKey: () => true, getList: () => ({
+        count: selected.length, getReference: i => ({ getIdentifier: () => selected[i] }),
+    }) };
+}
+function executeAction(event, desc) {
+    if (event === "select") {
+        selected = desc.add ? selected.concat(desc.id) : [desc.id];
+        return;
+    }
+    assert.equal(event, "newPlacedLayer");
+    assert.equal(selected.length, 1);
+    const id = selected[0], result = id + 100;
+    conversions.push(id);
+    layers[result] = { id: result, kind: "smart", visible: true };
+    delete layers[id];
+    selected = [result];
+}
+assert.equal(eval(source), "converted:4");
+assert.deepEqual(conversions, [10, 50, 60, 30]);
+assert.deepEqual(selected, [110, 20, 150, 160, 130]);
+assert.equal(layers[110].visible, false);
+assert.equal(layers[40].kind, "pixel");
+assert.equal(eval(source), "already_smart");
+assert.equal(history, 1);
+'''
+        subprocess.run([node, '-e', harness], input=CONVERT_SMART_OBJECT_SCRIPT,
+                       encoding='utf-8', check=True, timeout=10)
 
     def test_probe_is_read_only_and_reports_version(self):
         import photoshop_worker_host as host

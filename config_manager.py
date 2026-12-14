@@ -173,8 +173,8 @@ class ConfigManager:
         else:
             self.save()
 
-    def save(self) -> None:
-        """原子保存到 LumiPinConfig.json，失败时保留上次配置。"""
+    def save(self) -> bool:
+        """原子保存到 LumiPinConfig.json，返回是否写入成功。"""
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.config_dir,
@@ -182,8 +182,10 @@ class ConfigManager:
                 temporary = f.name
                 json.dump(self.data, f, ensure_ascii=False, indent=4)
             os.replace(temporary, self.config_path)
+            return True
         except Exception as e:
             print(f"[ConfigManager] 保存配置失败: {e}")
+            return False
         finally:
             if temporary and os.path.exists(temporary):
                 with suppress(OSError):
@@ -212,11 +214,14 @@ class ConfigManager:
         if auto_save:
             self.save()
 
-    def save_history_record(self, qimage, rect_tuple: tuple) -> str:
-        return self.history_store.save(qimage, rect_tuple, self.get("Pin.MaxHistoryCount", 25))
+    def save_history_record(self, qimage, rect_tuple: tuple, *, background=False, on_changed=None) -> str:
+        max_count = self.get("Pin.MaxHistoryCount", 25)
+        if background:
+            return self.history_store.enqueue(qimage, rect_tuple, max_count, on_changed)
+        return self.history_store.save(qimage, rect_tuple, max_count)
 
-    def list_history_records(self) -> List[Dict[str, Any]]:
-        return self.history_store.records()
+    def list_history_records(self, *, include_pending=False) -> List[Dict[str, Any]]:
+        return self.history_store.records(include_pending=include_pending)
 
     def _cleanup_old_history(self) -> None:
         self.history_store.cleanup(self.get("Pin.MaxHistoryCount", 25))

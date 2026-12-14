@@ -9,10 +9,10 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
-from PyQt5.QtCore import Qt, QRect
+from PyQt5.QtCore import Qt, QPoint, QRect
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtTest import QTest
-from explorer_actions import RenameHistory, rename_preview, open_in_photoshop
+from explorer_actions import RenameHistory, rename_identities, rename_preview, open_in_photoshop
 from rename_dialog import BatchRenameDialog
 from task_control import TaskCancelled
 import ui_theme
@@ -139,6 +139,70 @@ class FileTests(TempFileCase):
         self.assertEqual((a.read_text(), b.read_text()), ('one', 'two'))
         self.assertFalse(list(self.root.glob('.lumipin-rename-*')))
 
+    def test_batch_invalid_before_first_rename_keeps_the_previous_undo_record(self):
+        previous = self.file('上一批.png', 'previous')
+        self.history.apply(rename_preview([previous], prefix='新_'))
+        saved = self.history.path.read_bytes()
+        a = self.file('当前批.png', 'current')
+        moved = self.root/'外部已移走.png'
+        rows = rename_preview([a], prefix='另_')
+
+        def remove_after_read(paths):
+            identities = rename_identities(paths)
+            a.rename(moved)
+            return identities
+
+        with patch('explorer_actions.rename_identities', side_effect=remove_after_read):
+            with self.assertRaises(ValueError):
+                self.history.apply(rows)
+        self.assertEqual(self.history.path.read_bytes(), saved)
+        self.assertEqual(self.history.recovery_status(), (True, False))
+        self.assertEqual(moved.read_text(encoding='utf-8'), 'current')
+
+    def test_missing_unstarted_entry_does_not_prevent_restoring_already_staged_files(self):
+        previous = self.file('上一批.png', 'previous')
+        self.history.apply(rename_preview([previous], prefix='已改_'))
+        saved = self.history.path.read_bytes()
+        a, b = self.file('a.png', 'one'), self.file('b.png', 'two')
+        moved = self.root/'外部移动的文件.png'
+        real_rename = os.rename
+
+        def move_during_staging(source, target):
+            real_rename(source, target)
+            if source == a and b.exists():
+                real_rename(b, moved)
+
+        with patch('explorer_actions.os.rename', side_effect=move_during_staging):
+            with self.assertRaisesRegex(ValueError, '已恢复原名称'):
+                self.history.apply(rename_preview([a, b], prefix='新_'))
+        self.assertEqual(a.read_text(encoding='utf-8'), 'one')
+        self.assertEqual(moved.read_text(encoding='utf-8'), 'two')
+        self.assertFalse(list(self.root.glob('.lumipin-rename-*')))
+        self.assertEqual(self.history.path.read_bytes(), saved)
+
+    def test_recovering_interrupted_batch_restores_the_previous_successful_undo(self):
+        previous = self.file('上一批.png', 'previous')
+        self.history.apply(rename_preview([previous], prefix='已改_'))
+        a, b = self.file('a.png', 'one'), self.file('b.png', 'two')
+        real_rename = os.rename
+
+        def fail_after_staging_a(source, target):
+            if source == a:
+                return real_rename(source, target)
+            raise PermissionError('模拟文件持续占用')
+
+        with patch('explorer_actions.os.rename', side_effect=fail_after_staging_a):
+            with self.assertRaisesRegex(ValueError, '恢复记录已保留'):
+                self.history.apply(rename_preview([a, b], prefix='新_'))
+        self.assertEqual(self.history.recovery_status(), (True, True))
+        reopened = RenameHistory(self.root/'data')
+        reopened.undo()
+        self.assertEqual(reopened.recovery_status(), (True, False))
+        self.assertEqual(a.read_text(encoding='utf-8'), 'one')
+        self.assertEqual(b.read_text(encoding='utf-8'), 'two')
+        reopened.undo()
+        self.assertEqual(previous.read_text(encoding='utf-8'), 'previous')
+
     def test_recovery_journal_after_rollback_failure(self):
         a, b = self.file('a.png', 'one'), self.file('b.png', 'two')
         real_rename = os.rename
@@ -175,6 +239,27 @@ class FileTests(TempFileCase):
         with self.assertRaises(ValueError):
             self.history.undo()
         self.assertEqual(new.read_text(), 'different')
+
+    def test_interrupted_undo_can_recover_the_staged_files_on_retry(self):
+        a, b = self.file('a.png', 'one'), self.file('b.png', 'two')
+        self.history.apply(rename_preview([a, b], prefix='new_'))
+        rename = os.rename
+        calls = 0
+
+        def fail_second(source, target):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise PermissionError('模拟文件占用')
+            return rename(source, target)
+
+        with patch('explorer_actions.os.rename', side_effect=fail_second), self.assertRaises(PermissionError):
+            self.history.undo()
+        self.assertEqual(self.history.recovery_status(), (True, True))
+        self.assertTrue(list(self.root.glob('.lumipin-rename-*')))
+        self.assertEqual(self.history.undo(), 2)
+        self.assertEqual((a.read_text(), b.read_text()), ('one', 'two'))
+        self.assertFalse(list(self.root.glob('.lumipin-rename-*')))
 
     def test_photoshop_multi_selection_argument_array(self):
         a, b = self.file('中文 空格.png'), self.file('test.psd')
@@ -230,6 +315,99 @@ class DialogTests(TempFileCase):
         self.assertEqual(a.read_text(), 'one')
         self.assertFalse(dialog.undo_btn.isEnabled())
 
+    def test_small_work_area_keeps_preview_apply_and_undo_accessible(self):
+        area = QRect(0, 0, 400, 300)
+        with patch('window_layout.dialog_work_area', return_value=area):
+            dialog, a, b = self.dialog()
+            wait_for(lambda: area.contains(dialog.geometry()))
+            visible = (dialog.hud_close_btn, dialog.table, dialog.status, dialog.apply_btn, dialog.undo_btn)
+            rects = [QRect(widget.mapTo(dialog, QPoint()), widget.size()) for widget in visible]
+            self.assertTrue(all(dialog.rect().contains(rect) for rect in rects), rects)
+            self.assertFalse(any(left.intersects(right) for i, left in enumerate(rects) for right in rects[i + 1:]))
+            self.assertGreaterEqual(dialog.table.viewport().height(), dialog.table.rowHeight(0))
+
+            rules = dialog.rules_scroll
+            view = rules.viewport()
+            for field in (dialog.numbered, dialog.start, dialog.prefix):
+                rules.reveal(field)
+                self.assertTrue(view.rect().contains(QRect(field.mapTo(view, QPoint()), field.size())))
+            QTest.keyClicks(dialog.prefix, 'UI_')
+            wait_for(lambda: dialog.apply_btn.isEnabled())
+            self.assertEqual(dialog.table.item(0, 1).text(), 'UI_图一.png')
+            QTest.mouseClick(dialog.apply_btn, Qt.LeftButton)
+            wait_for(lambda: dialog.undo_btn.isEnabled())
+            self.assertTrue((self.root / 'UI_图一.png').exists())
+            QTest.mouseClick(dialog.undo_btn, Qt.LeftButton)
+            wait_for(lambda: dialog.operation is None and bool(dialog.rows))
+            self.assertTrue(a.exists() and b.exists())
+
+    def test_undo_record_read_is_off_ui_thread_and_does_not_enable_stale_preview(self):
+        dialog, a, b = self.dialog()
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        caller = threading.get_ident()
+        recovery_status = dialog.history.recovery_status
+
+        def slow_recovery_status():
+            calls.append(threading.get_ident())
+            if calls[-1] != caller and len(calls) == 1:
+                entered.set()
+                release.wait(3)
+            return recovery_status()
+
+        with patch.object(dialog.history, 'recovery_status', side_effect=slow_recovery_status):
+            try:
+                dialog.prefix.setText('旧_')
+                self.assertNotIn(caller, calls)
+                wait_for(entered.is_set)
+                old = dialog.preview_task.future
+                dialog.prefix.setText('新_')
+                self.assertFalse(dialog.apply_btn.isEnabled())
+                dialog._apply()
+                self.assertTrue(a.exists() and b.exists())
+                wait_for(lambda: dialog.apply_btn.isEnabled())
+                self.assertEqual([new.name for _, new in dialog.rows], ['新_图一.png', '新_图二.png'])
+            finally:
+                release.set()
+            old.result(3)
+            APP.processEvents()
+        self.assertNotIn(caller, calls)
+        self.assertEqual([new.name for _, new in dialog.rows], ['新_图一.png', '新_图二.png'])
+
+    def test_write_failure_checks_recovery_on_the_worker_before_allowing_another_apply(self):
+        dialog, a, b = self.dialog()
+        dialog.prefix.setText('UI_')
+        wait_for(lambda: dialog.apply_btn.isEnabled())
+        caller = threading.get_ident()
+        entered, release = threading.Event(), threading.Event()
+        threads = []
+
+        def recovery_status():
+            threads.append(threading.get_ident())
+            if threads[-1] != caller:
+                entered.set()
+                release.wait(3)
+            return True, True
+
+        with patch.object(dialog.history, 'apply', side_effect=OSError('磁盘暂不可用')), \
+                patch.object(dialog.history, 'recovery_status', side_effect=recovery_status):
+            try:
+                dialog.apply_btn.click()
+                wait_for(entered.is_set)
+                QTest.qWait(5)
+                self.assertTrue(dialog.isVisible())
+                self.assertFalse(dialog.apply_btn.isEnabled())
+                self.assertFalse(dialog.undo_btn.isEnabled())
+            finally:
+                release.set()
+            wait_for(lambda: dialog.operation is None)
+        self.assertTrue(threads)
+        self.assertNotIn(caller, threads)
+        self.assertTrue(dialog.undo_btn.isEnabled())
+        self.assertFalse(dialog.refresh_btn.isVisible())
+        self.assertIn('上次改名尚未恢复', dialog.status.text())
+        self.assertTrue(a.exists() and b.exists())
+
     def test_conflict_disables_apply_and_stale_preview(self):
         dialog, a, b = self.dialog()
         dialog.find.setText('二')
@@ -242,15 +420,86 @@ class DialogTests(TempFileCase):
         self.assertIn('图四.png', [p.name for _, p in dialog.rows])
         self.assertTrue(a.exists() and b.exists())
 
+    def test_applying_preview_does_not_rename_a_replacement_at_the_same_path(self):
+        dialog, a, b = self.dialog()
+        dialog.prefix.setText('UI_')
+        wait_for(lambda: dialog.apply_btn.isEnabled())
+        original = a.with_name('预览后被移走的原图.png')
+        a.rename(original)
+        a.write_text('new file', encoding='utf-8')
+
+        dialog.apply_btn.click()
+        wait_for(lambda: dialog.operation is None)
+        self.assertTrue(a.exists())
+        self.assertEqual(a.read_text(encoding='utf-8'), 'new file')
+        self.assertEqual(original.read_text(encoding='utf-8'), 'one')
+        self.assertTrue(b.exists())
+        self.assertFalse(dialog.history.records())
+        self.assertFalse(dialog.apply_btn.isEnabled())
+        self.assertIn('重新核对', dialog.status.text())
+        dialog.refresh_btn.click()
+        wait_for(lambda: dialog.apply_btn.isEnabled())
+
+    def test_file_replacement_during_preview_requires_a_new_preview(self):
+        dialog, a, b = self.dialog()
+        started, release = threading.Event(), threading.Event()
+
+        def slow_preview(paths, **options):
+            started.set()
+            release.wait(3)
+            return rename_preview(paths, **options)
+
+        with patch('rename_dialog.rename_preview', side_effect=slow_preview):
+            try:
+                dialog.prefix.setText('UI_')
+                wait_for(started.is_set)
+                original = a.with_name('原图.png')
+                a.rename(original)
+                a.write_text('new image', encoding='utf-8')
+            finally:
+                release.set()
+            wait_for(lambda: dialog.refresh_btn.isVisible())
+        self.assertFalse(dialog.apply_btn.isEnabled())
+        self.assertIn('重新核对', dialog.status.text())
+        self.assertEqual(original.read_text(encoding='utf-8'), 'one')
+        self.assertTrue(b.exists())
+
+    def test_pending_recovery_is_visible_and_blocks_new_rename_in_preview(self):
+        dialog, _, _ = self.dialog()
+        previous = self.file('上一批.png')
+        self.history.apply(rename_preview([previous], prefix='已改_'))
+        self.history._save(self.history.records(), pending=True)
+        dialog.prefix.setText('UI_')
+        wait_for(lambda: bool(dialog.rows))
+        self.assertFalse(dialog.apply_btn.isEnabled())
+        self.assertTrue(dialog.undo_btn.isEnabled())
+        self.assertIn('上次改名尚未恢复', dialog.status.text())
+        dialog.undo_btn.click()
+        wait_for(lambda: dialog.operation is None and bool(dialog.rows))
+        self.assertTrue(previous.exists())
+        self.assertIn('已恢复 1 项', dialog.status.text())
+
+    def test_damaged_undo_record_does_not_crash_the_preview_or_change_files(self):
+        dialog, a, b = self.dialog()
+        self.history.path.parent.mkdir(exist_ok=True, parents=True)
+        self.history.path.write_text('[]', encoding='utf-8')
+        dialog.prefix.setText('UI_')
+        wait_for(lambda: bool(dialog.rows))
+        self.assertFalse(dialog.apply_btn.isEnabled())
+        self.assertFalse(dialog.undo_btn.isEnabled())
+        self.assertIn('撤销记录', dialog.status.text())
+        self.assertEqual(self.history.path.read_text(encoding='utf-8'), '[]')
+        self.assertTrue(a.exists() and b.exists())
+
     def test_retarget_does_not_replace_a_batch_during_write(self):
         dialog, a, b = self.dialog()
         new = self.file('下一批.png', 'next')
         gate, started = threading.Event(), threading.Event()
         real_apply = dialog.history.apply
-        def blocked(rows):
+        def blocked(rows, **kwargs):
             started.set()
             gate.wait(3)
-            return real_apply(rows)
+            return real_apply(rows, **kwargs)
         dialog.prefix.setText('已改_')
         wait_for(lambda: dialog.apply_btn.isEnabled())
         with patch.object(dialog.history, 'apply', side_effect=blocked):
@@ -308,9 +557,14 @@ class DialogTests(TempFileCase):
                 dialog.show()
                 wait_for(lambda: bool(dialog.rows))
                 QTest.qWait(230)
-                for widget in (dialog.apply_btn, dialog.undo_btn, dialog.rules, dialog.table, dialog.status):
-                    self.assertTrue(dialog.rect().contains(QRect(widget.mapTo(dialog, widget.rect().topLeft()), widget.size())))
-                self.assertGreater(dialog.table.viewport().height(), ui_theme.S(80))
+                area = dialog.screen().availableGeometry()
+                self.assertTrue(area.contains(dialog.geometry()), dialog.geometry())
+                for widget in (dialog.apply_btn, dialog.undo_btn, dialog.table, dialog.status):
+                    self.assertTrue(dialog.rect().contains(QRect(widget.mapTo(dialog, QPoint()), widget.size())))
+                if area.height() >= ui_theme.S(360):
+                    self.assertGreater(dialog.table.viewport().height(), ui_theme.S(80))
+                else:
+                    self.assertGreaterEqual(dialog.table.viewport().height(), dialog.table.rowHeight(0) * 2)
                 dialog.grab().save(str(output/f'rename-{theme}-{scale:g}.png'))
                 self.close_dialog(dialog)
 

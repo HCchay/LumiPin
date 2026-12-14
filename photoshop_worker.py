@@ -20,7 +20,7 @@ from worker_process import WorkerProcess
 # 与 main.py 的 error.log 同目录；单文件上限 1 MiB，另保留一份 .1 旧日志。
 LOG_PATH = app_paths.data_dir() / 'photoshop_worker.log'
 # 导出与置入可能处理大文档并包含文件选择框，允许 selecting 阶段且执行阶段放宽到 180 秒；其余动作仍为 60 秒。
-HEAVY_ACTIONS = ('export_png', 'place_psd')
+HEAVY_ACTIONS = ('export_png', 'place_psd', 'place_files')
 DIALOG_ACTIONS = HEAVY_ACTIONS + ('rename_layers',)
 # 执行状态未确认后，按这些间隔（秒）复查残留的 PNG 临时文件，累计约 16 分钟。
 CLEANUP_DELAYS = (10, 20, 30, 60, 120, 240, 480)
@@ -86,7 +86,7 @@ class PhotoshopWorker:
             return self.heavy_execution_timeout
         return self.limits['executing']
 
-    def run(self, action, window, cancel=None):
+    def run(self, action, window, cancel=None, *, sources=()):
         if action not in ACTIONS:
             raise ValueError('未注册的 Photoshop 动作')
         if window.executable != 'photoshop.exe' or not window.hwnd or not window.pid:
@@ -99,6 +99,9 @@ class PhotoshopWorker:
             self._check(cancel)
             if self.unconfirmed:
                 self._confirm(window, cancel)
+            if action == 'place_files':
+                from photoshop_protocol import validate_place_sources
+                return self._session(action, window, cancel, sources=validate_place_sources(sources))
             return self._session(action, window, cancel)
         finally:
             self._request_lock.release()
@@ -115,9 +118,11 @@ class PhotoshopWorker:
             self._unconfirmed = False
         self._sweep_temporaries()  # Photoshop 已能响应，上次残留的临时文件通常已写完，可立即清理。
 
-    def _session(self, action, window, cancel):
+    def _session(self, action, window, cancel, *, sources=()):
         request = dict(version=VERSION, id=uuid.uuid4().hex, action=action,
                        window=dict(hwnd=int(window.hwnd), pid=int(window.pid), executable=window.executable))
+        if action == 'place_files':
+            request['sources'] = list(sources)
         expected = None
         if action == 'export_png':
             request['temporary'] = uuid.uuid4().hex
@@ -180,11 +185,16 @@ class PhotoshopWorker:
                         raise RuntimeError('Photoshop 工作进程消息异常。' + UNCERTAIN)
                     temporary = Path(path)
                 elif message.get('type') == 'result' and type(message.get('ok')) is bool and isinstance(message.get('message'), str):
-                    # 工作进程给出了明确结果（成功或失败），临时文件也已由它自行清理。
-                    definite = True
+                    uncertain = message.get('uncertain', False)
+                    if type(uncertain) is not bool or (uncertain and message['ok']):
+                        raise RuntimeError('Photoshop 工作进程结果无效。' + UNCERTAIN)
+                    definite = not uncertain
+                    detail = message['message']
                     if not message['ok']:
-                        raise RuntimeError(message['message'])
-                    return message['message']
+                        if uncertain and not detail.endswith(UNCERTAIN):
+                            detail += '。' + UNCERTAIN
+                        raise RuntimeError(detail)
+                    return detail
                 else:
                     raise RuntimeError('Photoshop 工作进程结果无效。' + UNCERTAIN)
         except BaseException:
@@ -286,15 +296,15 @@ class PhotoshopWorker:
 _shared = PhotoshopWorker(log_path=LOG_PATH)
 
 
-def run_photoshop_action(action, window, native, cancel):
+def run_photoshop_action(action, window, native, cancel, *, sources=()):
     check_cancelled(cancel)
-    if not native.valid(window) or native.foreground() != window.hwnd:
+    if not native.valid(window) or (action != 'place_files' and native.foreground() != window.hwnd):
         raise ValueError('原 Photoshop 窗口已切换，请重新唤出轮盘')
     if os.environ.get('LUMIPIN_INPROC_PS_WORKER') == '1':
         # 仅故障排查时回退；进程内 COM 无法强行取消。
         from photoshop_actions import run_photoshop_action as inprocess
-        return inprocess(action, window, native, cancel)
-    return _shared.run(action, window, cancel)
+        return inprocess(action, window, native, cancel, sources=sources) if action == 'place_files' else inprocess(action, window, native, cancel)
+    return _shared.run(action, window, cancel, sources=sources) if action == 'place_files' else _shared.run(action, window, cancel)
 
 
 def shutdown():

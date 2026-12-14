@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 from ocr_protocol import encode_json, read_json, write_frame, MAX_HEADER_BYTES
 # 只依赖协议常量模块，不把父进程侧的 photoshop_worker 监管代码拉进本进程。
-from photoshop_protocol import VERSION, ACTIONS, UNCERTAIN, PROBE, temporary_name
+from photoshop_protocol import (VERSION, ACTIONS, UNCERTAIN, PROBE, VerifiedPhotoshopFailure,
+                                temporary_name, validate_place_sources)
 
 
 class TargetWindow:
@@ -19,6 +20,7 @@ class TargetWindow:
             ('CloseDesktop', [w.HANDLE], w.BOOL),
             ('GetThreadDesktop', [w.DWORD], w.HANDLE),
             ('IsWindow', [w.HWND], w.BOOL),
+            ('IsWindowEnabled', [w.HWND], w.BOOL),
             ('GetWindowThreadProcessId', [w.HWND, ctypes.POINTER(w.DWORD)], w.DWORD),
             ('GetForegroundWindow', [], w.HWND),
         ):
@@ -55,6 +57,9 @@ class TargetWindow:
     def foreground(self):
         return int(self.user.GetForegroundWindow() or 0)
 
+    def enabled(self, window):
+        return bool(self.user.IsWindowEnabled(window.hwnd))
+
 
 def serve(source, output):
     write_frame(output, encode_json({'ready': VERSION, 'pid': os.getpid()}))
@@ -67,6 +72,7 @@ def serve(source, output):
             or any(type(identity.get(k)) is not int or identity[k] <= 0 for k in ('hwnd', 'pid'))):
         raise ValueError('Photoshop 来源窗口无效')
     temporary = None
+    sources = validate_place_sources(request.get('sources')) if request['action'] == 'place_files' else None
     if request['action'] == 'export_png' and 'temporary' in request:
         try:
             temporary = temporary_name(request['temporary'])
@@ -93,6 +99,8 @@ def serve(source, output):
         else:
             from photoshop_actions import run_photoshop_action
             extra = {}
+            if sources is not None:
+                extra['sources'] = sources
             if temporary is not None:
                 # 临时文件一创建就告知父进程：执行状态未确认时由父进程负责延迟清理。
                 extra = dict(temporary_name=temporary,
@@ -101,11 +109,13 @@ def serve(source, output):
                                           progress=progress, **extra)
         send(dict(type='result', ok=True, message=result))
     except Exception as exc:
-        # 已进入执行阶段的错误可能有部分写入；连接/选文件时的明确错误保留原提示。
+        # 发生在执行阶段且无法确认回滚的错误，需要由父进程在下次写操作前探测。
         message = str(exc)[:2000]
-        if last_phase == 'executing' and request['action'] != PROBE:
+        uncertain = (last_phase == 'executing' and request['action'] != PROBE
+                     and not isinstance(exc, VerifiedPhotoshopFailure))
+        if uncertain and not message.endswith(UNCERTAIN):
             message += '。' + UNCERTAIN
-        send(dict(type='result', ok=False, message=message))
+        send(dict(type='result', ok=False, message=message, uncertain=uncertain))
     finally:
         if native is not None:
             native.close()

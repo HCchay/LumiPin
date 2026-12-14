@@ -107,6 +107,38 @@ class GroupTests(unittest.TestCase):
         self.board.stack.undo()
         self.assertEqual(self.board.item_states(),before)
 
+    def test_fast_header_drag_and_drop_into_group_use_release_position(self):
+        a, b = self.pair()
+        view = self.board.view
+        viewport = view.viewport()
+        view.resetTransform()
+        view.centerOn(210, 120)
+        frame = group_frame((a, b))
+        start = view.mapFromScene(QPointF(frame.center().x(), frame.top() + 15))
+        original = a.pos(), b.pos()
+        QTest.mousePress(viewport, Qt.LeftButton, pos=start)
+        QTest.mouseRelease(viewport, Qt.LeftButton, pos=start + QPoint(28, 12))
+        self.assertEqual((a.pos(), b.pos()), tuple(p + QPointF(28, 12) for p in original))
+        c = self.board.add_image(self.image('green'), point=QPointF(310, 200))
+        before = self.board.item_states()
+        origin = c.mapToScene(c.body.center())
+        target = view.mapFromScene(group_frame((a, b)).center())
+        QTest.mousePress(viewport, Qt.LeftButton, pos=view.mapFromScene(origin))
+        QTest.mouseRelease(viewport, Qt.LeftButton, pos=target)
+        self.assertEqual(c.group_id, a.group_id)
+        self.assertEqual(c.mapToScene(c.body.center()), view.mapToScene(target))
+        self.board.stack.undo()
+        self.assertEqual(self.board.item_states(), before)
+
+    def test_hover_does_not_scan_group_members(self):
+        self.pair()
+        viewport = self.board.view.viewport()
+        with patch.object(self.board, 'groups', wraps=self.board.groups) as groups:
+            APP.sendEvent(viewport, QMouseEvent(
+                QEvent.MouseMove, viewport.rect().center(), Qt.NoButton, Qt.NoButton, Qt.NoModifier,
+            ))
+            groups.assert_not_called()
+
     def test_dragging_header_moves_group_and_double_click_renames(self):
         a,b=self.pair()
         original=QPointF(a.pos())

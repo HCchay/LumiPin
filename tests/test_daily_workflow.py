@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import main  # 必须先初始化 ONNX，再加载 Qt DLL。
+import os
 import tempfile
 import threading
 import time
@@ -182,6 +183,21 @@ class DailyWorkflowTests(unittest.TestCase):
         self.assertEqual(dialog.editor.toPlainText(), "Player settings")
         self.assertEqual(len(self.config.history_store.search("Player")), 1)
 
+    def test_ocr_retry_with_no_text_keeps_the_previously_edited_result(self):
+        dialog = self.keep(OcrResultDialog('', self.image, config=self.config))
+        blocks = [{"text": "Initial OCR", "rect": QRect(5, 5, 100, 24)}]
+        with patch('pin_window.recognize_image', side_effect=[('Initial OCR', blocks), ('', [])]):
+            dialog._on_lang_changed()
+            wait_until(lambda: not dialog.task.busy)
+            dialog.editor.setPlainText('手动校正后的结果')
+            dialog.lang_combo.setCurrentIndex(1)
+            wait_until(lambda: not dialog.task.busy)
+
+        self.assertEqual(dialog.editor.toPlainText(), '手动校正后的结果')
+        self.assertTrue(dialog.copy_btn.isEnabled())
+        self.assertIn('未识别到文字', dialog.char_count_lbl.text())
+        self.assertEqual(dialog._recognized_source, ('Initial OCR', blocks))
+
     def test_translation_failure_disables_stale_copy_and_cancel_closes_cleanly(self):
         dialog = self.keep(TranslateDialog(self.image, initial_text="Player settings", config=self.config))
         with patch("pro_features.translate_text_cached", return_value="玩家设置"):
@@ -193,6 +209,208 @@ class DailyWorkflowTests(unittest.TestCase):
             wait_until(lambda: not dialog.task.busy)
         self.assertFalse(dialog.copy_btn.isEnabled())
         self.assertFalse(dialog._valid_translation)
+
+    def test_edited_translation_source_requires_new_result_before_copying(self):
+        dialog = self.keep(TranslateDialog(QImage(), initial_text="Player settings", config=self.config))
+        with patch("pro_features.translate_text_cached", side_effect=["玩家设置", "初始设置"]) as translate:
+            dialog._run_translation()
+            wait_until(lambda: not dialog.task.busy)
+            self.assertTrue(dialog.copy_btn.isEnabled())
+            dialog.src_edit.setPlainText("Default settings")
+            self.assertFalse(dialog.copy_btn.isEnabled())
+            with patch.object(QApplication, "clipboard") as clipboard:
+                dialog._copy_and_close()
+                clipboard.return_value.setText.assert_not_called()
+            dialog._run_translation()
+            wait_until(lambda: not dialog.task.busy)
+        self.assertEqual([call.args[0] for call in translate.call_args_list], ["Player settings", "Default settings"])
+        self.assertEqual(dialog.dst_edit.toPlainText(), "初始设置")
+        self.assertTrue(dialog.copy_btn.isEnabled())
+
+    def test_clearing_source_does_not_translate_stale_ocr_after_switching_modes(self):
+        blocks = [{"text": "Previous OCR", "rect": QRect(5, 5, 100, 24)}]
+        dialog = self.keep(TranslateDialog(self.image, initial_text='Previous OCR', config=self.config,
+                                           recognized_source=('Previous OCR', blocks)))
+        with patch('pro_features.translate_text_cached', return_value='译文') as translate, \
+                patch.object(RecognitionEngine, 'render_image_to_image_translation',
+                             return_value=(self.image, '图片译文')):
+            dialog._run_translation()
+            wait_until(lambda: not dialog.task.busy)
+            dialog.src_edit.clear()
+            dialog.lang_combo.setCurrentIndex(dialog.lang_combo.findData('fr'))
+            wait_until(lambda: not dialog.task.busy)
+            translate.assert_called_once()
+            self.assertEqual(dialog.src_edit.toPlainText(), '')
+            self.assertFalse(dialog.copy_btn.isEnabled())
+
+            dialog.mode_combo.setCurrentIndex(dialog.mode_combo.findData('img2img'))
+            wait_until(lambda: not dialog.task.busy)
+            dialog.mode_combo.setCurrentIndex(dialog.mode_combo.findData('img2text'))
+            wait_until(lambda: not dialog.task.busy)
+            self.assertEqual(translate.call_count, 2)
+            self.assertEqual(dialog.src_edit.toPlainText(), '')
+
+            dialog.src_edit.setPlainText('New text')
+            dialog._run_translation()
+            wait_until(lambda: not dialog.task.busy)
+        self.assertEqual(translate.call_args.args[0], 'New text')
+        self.assertTrue(dialog.copy_btn.isEnabled())
+
+    def test_image_translation_keeps_the_text_draft_and_uses_the_recognized_source(self):
+        dialog = self.keep(TranslateDialog(self.image, initial_text="Original draft", config=self.config))
+        blocks = [{"text": "Visible button", "rect": QRect(5, 5, 120, 24)}]
+        with patch("pro_features.recognize_image", return_value=("Visible button", blocks)) as ocr, \
+                patch("pro_features.translate_text_cached", side_effect=["可见按钮", "我的文字译文"]) as translate, \
+                patch.object(RecognitionEngine, "render_image_to_image_translation",
+                             return_value=(self.image, "Visible button → 可见按钮")):
+            dialog.src_edit.setPlainText("Edited text draft")
+            dialog.mode_combo.setCurrentIndex(dialog.mode_combo.findData("img2img"))
+            wait_until(lambda: not dialog.task.busy)
+            self.assertTrue(dialog.dst_edit.isReadOnly())
+            self.assertEqual(dialog.src_edit.toPlainText(), "Edited text draft")
+            self.assertIn("可见按钮", dialog.dst_edit.toPlainText())
+            self.assertTrue(self.config.history_store.search("Visible button"))
+            self.assertFalse(self.config.history_store.search("Edited text draft"))
+            dialog.mode_combo.setCurrentIndex(dialog.mode_combo.findData("img2text"))
+            wait_until(lambda: not dialog.task.busy)
+        ocr.assert_called_once()
+        self.assertEqual([call.args[0] for call in translate.call_args_list], ["Visible button", "Edited text draft"])
+        self.assertEqual(translate.call_args_list[0].args[1], "zh-CN")
+        self.assertEqual(dialog.dst_edit.toPlainText(), "我的文字译文")
+
+    def test_cancel_and_change_language_discards_old_translation_and_history(self):
+        dialog = self.keep(TranslateDialog(self.image, initial_text="Player settings", config=self.config))
+        entered, release = threading.Event(), threading.Event()
+
+        def delayed(text, target, cancel, settings):
+            if target == "auto":
+                entered.set()
+                release.wait(3)
+                return "旧译文"
+            return "Nouvelle traduction"
+
+        with patch("pro_features.translate_text_cached", side_effect=delayed):
+            try:
+                dialog._run_translation()
+                self.assertTrue(entered.wait(1))
+                previous = dialog.task.future
+                self.assertTrue(dialog.dst_edit.isReadOnly())
+                dialog._cancel_translation()
+                self.assertEqual(dialog.dst_edit.placeholderText(), "翻译已取消")
+                dialog.lang_combo.setCurrentIndex(dialog.lang_combo.findData("fr"))
+                wait_until(lambda: dialog.dst_edit.toPlainText() == "Nouvelle traduction")
+            finally:
+                release.set()
+            previous.result(2)
+            APP.processEvents()
+        self.assertEqual(dialog.dst_edit.toPlainText(), "Nouvelle traduction")
+        self.assertTrue(self.config.history_store.search("Nouvelle traduction"))
+        self.assertFalse(self.config.history_store.search("旧译文"))
+
+    def test_screenshot_translation_keeps_recognized_text_when_engine_fails(self):
+        dialog = self.keep(TranslateDialog(self.image, config=self.config))
+        entered, release = threading.Event(), threading.Event()
+        def fail_translation(*args):
+            entered.set()
+            release.wait(3)
+            raise ValueError("翻译网络不可用")
+
+        with patch("pro_features.recognize_image", return_value=("Visible button", [])) as ocr:
+            with patch("pro_features.translate_text_cached", side_effect=fail_translation):
+                try:
+                    dialog._run_translation()
+                    self.assertTrue(entered.wait(1))
+                    APP.processEvents()
+                    self.assertEqual(dialog.src_edit.toPlainText(), "Visible button")
+                    self.assertTrue(dialog.task.busy)
+                finally:
+                    release.set()
+                wait_until(lambda: not dialog.task.busy)
+            self.assertEqual(dialog.src_edit.toPlainText(), "Visible button")
+            self.assertTrue(dialog.source_toggle.isChecked())
+            self.assertFalse(dialog.copy_btn.isEnabled())
+            with patch.object(QApplication, "clipboard") as clipboard:
+                dialog.copy_source_btn.click()
+                clipboard.return_value.setText.assert_called_once_with("Visible button")
+            with patch("pro_features.translate_text_cached", return_value="可见按钮"):
+                dialog._run_translation()
+                wait_until(lambda: not dialog.task.busy)
+        ocr.assert_called_once()
+        self.assertEqual(dialog.dst_edit.toPlainText(), "可见按钮")
+
+    def test_cancel_discards_a_queued_ocr_preview_from_the_cancelled_request(self):
+        dialog = self.keep(TranslateDialog(self.image, config=self.config))
+        entered, release = threading.Event(), threading.Event()
+        def old_translation(*args):
+            entered.set()
+            release.wait(3)
+            return "旧识字的译文"
+
+        with patch("pro_features.recognize_image", return_value=("Old OCR", [])), \
+                patch("pro_features.translate_text_cached", side_effect=old_translation):
+            try:
+                dialog._run_translation()
+                self.assertTrue(entered.wait(1))
+                pending = dialog.task.future
+                # GUI 尚未处理排队中的 OCR 信号，此时取消。
+                dialog._cancel_translation()
+            finally:
+                release.set()
+            pending.result(2)
+            APP.processEvents()
+        self.assertEqual(dialog.src_edit.toPlainText(), "")
+        self.assertEqual(dialog.dst_edit.toPlainText(), "")
+        self.assertTrue(dialog.copy_source_btn.isHidden())
+        self.assertFalse(self.config.history_store.records())
+
+    def test_image_translation_can_copy_ocr_after_failure_and_retry_a_failed_pin(self):
+        pin = Mock(side_effect=[OSError("test pin failed"), None])
+        dialog = self.keep(TranslateDialog(self.image, initial_text="Text draft", config=self.config, on_pin_image=pin))
+        blocks = [{"text": "Visible button", "rect": QRect(5, 5, 120, 24)}]
+        with patch("pro_features.recognize_image", return_value=("Visible button", blocks)) as ocr, \
+                patch("pro_features.translate_text_cached", side_effect=[ValueError("翻译不可用"), "可见按钮"]), \
+                patch.object(RecognitionEngine, "render_image_to_image_translation",
+                             return_value=(self.image, "Visible button → 可见按钮")):
+            dialog.mode_combo.setCurrentIndex(dialog.mode_combo.findData("img2img"))
+            wait_until(lambda: not dialog.task.busy)
+            self.assertTrue(dialog.pin_img_btn.isHidden())
+            with patch.object(QApplication, "clipboard") as clipboard:
+                dialog.copy_source_btn.click()
+                clipboard.return_value.setText.assert_called_once_with("Visible button")
+            self.assertEqual(dialog.src_edit.toPlainText(), "Text draft")
+
+            dialog._run_translation()
+            wait_until(lambda: not dialog.task.busy)
+            self.assertTrue(dialog.copy_source_btn.isHidden())
+            dialog.pin_img_btn.click()
+            self.assertEqual(pin.call_count, 1)
+            self.assertIn("可重试", dialog.status_lbl.text())
+            self.assertTrue(dialog.copy_btn.isEnabled())
+            dialog.pin_img_btn.click()
+        self.assertEqual(pin.call_count, 2)
+        self.assertEqual(ocr.call_count, 1)
+
+    def test_empty_ocr_result_does_not_copy_or_open_translation(self):
+        dialog = self.keep(OcrResultDialog("", self.image, config=self.config))
+        self.assertFalse(dialog.copy_btn.isEnabled())
+        self.assertFalse(dialog.trans_btn.isEnabled())
+        with patch.object(QApplication, "clipboard") as clipboard, patch("pin_window.TranslateDialog") as translate:
+            dialog._copy_all()
+            dialog._open_translate()
+            clipboard.return_value.setText.assert_not_called()
+            translate.assert_not_called()
+        dialog.editor.setPlainText("可继续翻译的文字")
+        self.assertTrue(dialog.copy_btn.isEnabled())
+        self.assertTrue(dialog.trans_btn.isEnabled())
+
+    def test_ocr_text_without_image_opens_pure_text_translation(self):
+        dialog = self.keep(OcrResultDialog("Visible button", config=self.config))
+        with patch("pin_window.TranslateDialog") as translate:
+            dialog._open_translate()
+            self.assertTrue(translate.call_args.args[0].isNull())
+            self.assertEqual(translate.call_args.kwargs["initial_text"], "Visible button")
+        translated = self.keep(TranslateDialog(QImage(), initial_text="Visible button", config=self.config))
+        self.assertEqual(translated.mode_combo.findData("img2img"), -1)
 
     def test_blank_formula_and_undecodable_stripes_do_not_invent_result(self):
         with patch.object(RecognitionEngine, "recognize_with_layout", return_value=("", [])):
@@ -287,9 +505,52 @@ class DailyWorkflowTests(unittest.TestCase):
             dialog._start_export(dialog.recorded_frames[:], str(path), durations=80)
             wait_until(lambda: not dialog._export_running)
         self.assertEqual(path.read_bytes(), b"original")
-        self.assertIn("导出失败", dialog.clip_hint_lbl.text())
+        self.assertIn("导出失败：测试磁盘故障", dialog.clip_hint_lbl.text())
+        self.assertIn("录制片段仍保留", dialog.clip_hint_lbl.toolTip())
         self.assertTrue(dialog.rec_btn.isEnabled())
         self.assertEqual(list(self.base.glob(".LumiPin-*")), [])
+
+    def test_cancel_after_output_commit_reports_saved_file(self):
+        dialog = self.recorder()
+        path = self.base / "clip.gif"
+        committed, finish = threading.Event(), threading.Event()
+        replace = os.replace
+
+        def hold_after_replace(source, target):
+            replace(source, target)
+            if Path(target) != path:
+                return
+            committed.set()
+            if not finish.wait(3):
+                raise RuntimeError("等待导出收尾超时")
+
+        with patch("pro_features.os.replace", side_effect=hold_after_replace):
+            try:
+                dialog._start_export(dialog.recorded_frames[:], str(path), durations=80)
+                self.assertTrue(committed.wait(2))
+                dialog._cancel_export()
+            finally:
+                finish.set()
+                wait_until(lambda: not dialog._export_running)
+        self.assertTrue(path.is_file())
+        self.assertIn("已导出", dialog.clip_hint_lbl.text())
+        self.assertEqual(dialog.clip_hint_lbl.toolTip(), str(path))
+
+    def test_recording_output_can_be_located_and_sets_next_save_directory(self):
+        dialog = self.recorder()
+        folder = self.base / "视频 输出"
+        folder.mkdir()
+        path = folder / "首个片段.gif"
+        self.assertTrue(dialog.reveal_export_btn.isHidden())
+        dialog._start_export(dialog.recorded_frames[:], str(path), durations=80)
+        wait_until(lambda: not dialog._export_running)
+        self.assertFalse(dialog.reveal_export_btn.isHidden())
+        with patch("search_core.interop.ShellInterop.open_folder_and_select_item", return_value=True) as reveal:
+            dialog.reveal_export_btn.click()
+        reveal.assert_called_once_with(str(path))
+        with patch("pro_features.QFileDialog.getSaveFileName", return_value=("", "")) as save:
+            dialog._ask_export_path("导出 MP4", "mp4", "MP4 (*.mp4)")
+        self.assertEqual(Path(save.call_args.args[2]).parent, folder)
 
 
 class SaveAndIndexTests(unittest.TestCase):
@@ -307,6 +568,7 @@ class SaveAndIndexTests(unittest.TestCase):
 
     def tearDown(self):
         self.hub.close()
+        self.hub._image_saves.task._pool.shutdown(wait=True)
         for pool in (self.hub.service._maintenance, self.hub.service._query_pool,
                      self.hub.service._ocr_pool, self.hub.window._preview_pool,
                      self.hub.window._icon_pool):
@@ -314,19 +576,22 @@ class SaveAndIndexTests(unittest.TestCase):
         self.hub.window.deleteLater()
         self.controller.dock.deleteLater()
         APP.processEvents()
+        self.controller.config.history_store.close()
         self.tmp.cleanup()
 
     def test_save_remembers_directory_and_uses_unique_files(self):
         saved = []
         self.hub.quick_save(self.image, saved_callback=saved.append)
-        self.assertIsNotNone(self.hub._pending_image)
+        self.assertIsNotNone(self.hub._pending_save)
         first = self.base / "first.png"
         with patch("search_hub.QFileDialog.getSaveFileName", return_value=(str(first), "PNG")):
             self.hub._folder_chosen(str(self.base))
+        wait_until(lambda: len(saved) == 1)
         with patch.object(self.hub, "save_image") as choose:
             self.hub.quick_save(self.image, saved_callback=saved.append)
             self.hub.quick_save(self.image, saved_callback=saved.append)
             choose.assert_not_called()
+        wait_until(lambda: len(saved) == 3)
         self.assertEqual(len(set(saved)), 3)
         for path in saved:
             self.assertEqual(QImage(path).pixelColor(0, 0), QColor("red"))
@@ -353,6 +618,11 @@ class SaveAndIndexTests(unittest.TestCase):
             ctrl._register_pin(pin)
             pin.save_handler(self.image, None)
             self.assertEqual(choose.call_count, 3)
+            choose.call_args_list[0].args[2]("截图.png")
+            choose.call_args_list[1].args[2]("长截图.png")
+        ctrl.config.history_store.close()
+        self.assertEqual({record["saved_path"] for record in ctrl.config.list_history_records()},
+                         {"截图.png", "长截图.png"})
 
     def test_non_index_settings_preserve_watcher_and_do_not_rebuild(self):
         service = self.hub.service

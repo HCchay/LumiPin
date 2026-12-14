@@ -5,7 +5,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import main
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from PyQt5.QtCore import QPoint, QRect, QSize, Qt
 from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QApplication, QDialog
@@ -20,19 +20,63 @@ APP = QApplication.instance() or QApplication([])
 
 
 class ResultPositionTests(unittest.TestCase):
+    def setUp(self):
+        # 位置测试只测界面。翻译启动由窗口自己的定时器触发，屏蔽启动方法而非全局 QTimer。
+        self.enterContext(patch.object(TranslateDialog, '_init_ocr_and_translate', return_value=None))
+        request = self.enterContext(patch('pro_features.translate_text_cached', return_value='模拟译文'))
+        self.addCleanup(request.assert_not_called)
+
     def dialog(self, cls=QDialog, *args, **kwargs):
         dialog = cls(*args, **kwargs)
         dialog.setAttribute(Qt.WA_DontShowOnScreen)
         self.addCleanup(lambda: sip.delete(dialog))
         return dialog
 
+    def test_toast_wraps_long_paths_inside_a_secondary_monitor(self):
+        old = ui_theme._scale_cache
+        ui_theme._scale_cache = 1.5
+        self.addCleanup(setattr, ui_theme, '_scale_cache', old)
+        toast = self.dialog(main.HudToastWidget)
+        area = QRect(-900, 70, 640, 380)
+        retry = Mock()
+        path = 'C:\\' + ('a' * 230) + '.png'
+        with patch('main.get_monitor_rect_at', return_value=area):
+            toast.show_toast('移动未完成', '目标暂不可用', on_retry=retry)
+            short_height = toast.height()
+            toast.show_toast('移动未完成', '文件路径\n' + path, on_retry=retry)
+        self.assertTrue(area.contains(toast.geometry()), toast.geometry())
+        self.assertGreater(toast.height(), short_height)
+        self.assertTrue(toast.rect().contains(toast._retry_button.geometry()))
+        self.assertFalse(toast._subtitle_rect.intersects(toast._retry_button.geometry()))
+        toast._retry_button.click()
+        retry.assert_called_once_with()
+
+    def test_overflowing_toast_can_copy_the_full_message_without_losing_retry(self):
+        toast = self.dialog(main.HudToastWidget)
+        area = QRect(0, 0, 800, 460)
+        title = '参考画布保存失败'
+        detail = '详情\n' + '此段需要保留以便核对文件。\n' * 120
+        retry = Mock()
+        with patch('main.get_monitor_rect_at', return_value=area), patch.object(QApplication, 'clipboard') as clipboard:
+            toast.show_toast(title, detail, on_retry=retry)
+            self.assertTrue(area.contains(toast.geometry()))
+            self.assertTrue(toast._copy_button.isVisible())
+            self.assertFalse(toast._copy_button.geometry().intersects(toast._retry_button.geometry()))
+            toast._copy_button.click()
+            clipboard.return_value.setText.assert_called_once_with(title + '\n' + detail)
+            retry.assert_not_called()
+            toast._retry_button.click()
+            retry.assert_called_once_with()
+            toast.show_toast('已保存')
+            self.assertTrue(toast._copy_button.isHidden())
+            self.assertTrue(toast._retry_button.isHidden())
+
     def test_result_size_tracks_short_long_and_edited_content(self):
         old = ui_theme._scale_cache
         ui_theme._scale_cache = 1
         self.addCleanup(setattr, ui_theme, '_scale_cache', old)
         for cls, args in ((OcrResultDialog, ('短句',)), (TranslateDialog, (QImage(), 'test'))):
-            with patch('pro_features.QTimer.singleShot'):
-                dialog = self.dialog(cls, *args)
+            dialog = self.dialog(cls, *args)
             editor = dialog.editor if cls is OcrResultDialog else dialog.dst_edit
             editor.setPlainText('请点击保存。')
             dialog.show()
@@ -59,8 +103,7 @@ class ResultPositionTests(unittest.TestCase):
         for scale in (1, 1.5, 2):
             ui_theme._scale_cache = scale
             for cls, args in ((OcrResultDialog, ('短句', image)), (TranslateDialog, (image, 'test'))):
-                with patch('pro_features.QTimer.singleShot'):
-                    dialog = self.dialog(cls, *args)
+                dialog = self.dialog(cls, *args)
                 set_dialog_anchor(dialog, QRect(30, 80, 200, 100))
                 with patch('window_layout.dialog_work_area', return_value=area):
                     dialog.show()
@@ -78,6 +121,50 @@ class ResultPositionTests(unittest.TestCase):
                     self.assertTrue(dialog.rect().contains(copy_rect), (scale, copy_rect, dialog.size()))
                     self.assertGreaterEqual(editor.height(), ui_theme.S(40))
                     dialog.hide()
+
+    def test_long_results_use_scroll_in_the_space_above_a_wide_screenshot(self):
+        self.enterContext(patch.object(ui_theme, '_scale_cache', 1))
+        area = QRect(0, 0, 1280, 800)
+        source = QRect(190, 375, 900, 315)
+        with patch('window_layout.dialog_work_area', return_value=area):
+            for cls, args in ((OcrResultDialog, ('短句',)), (TranslateDialog, (QImage(), 'test'))):
+                with self.subTest(dialog=cls.__name__):
+                    dialog = self.dialog(cls, *args)
+                    set_dialog_anchor(dialog, source)
+                    dialog.show()
+                    QTest.qWait(240)
+                    editor = dialog.editor if cls is OcrResultDialog else dialog.dst_edit
+                    editor.setPlainText('简短结果。')
+                    QTest.qWait(200)
+                    short_height = dialog.height()
+                    self.assertLess(dialog.geometry().bottom(), source.top())
+                    editor.setPlainText('模拟较长的结果，需要滚动阅读和对照。\n' * 100)
+                    QTest.qWait(250)
+                    self.assertGreater(dialog.height(), short_height)
+                    self.assertLess(dialog.geometry().bottom(), source.top())
+                    self.assertGreater(editor.verticalScrollBar().maximum(), 0)
+                    button = QRect(dialog.copy_btn.mapTo(dialog, QPoint()), dialog.copy_btn.size())
+                    self.assertTrue(dialog.rect().contains(button))
+                    self.assertTrue(area.adjusted(8, 8, -8, -8).contains(dialog.geometry()))
+                    dialog.hide()
+
+    def test_result_stays_on_its_initial_side_when_more_text_needs_width(self):
+        self.enterContext(patch.object(ui_theme, '_scale_cache', 1))
+        area = QRect(0, 0, 1460, 900)
+        source = QRect(720, 300, 230, 140)
+        dialog = self.dialog(OcrResultDialog, '短句')
+        set_dialog_anchor(dialog, source)
+        with patch('window_layout.dialog_work_area', return_value=area):
+            dialog.show()
+            QTest.qWait(240)
+            self.assertGreater(dialog.x(), source.right())
+            initial_width = dialog.width()
+            dialog.editor.setPlainText('同一行较长的文本' * 32)
+            QTest.qWait(250)
+            self.assertGreater(dialog.width(), initial_width)
+            self.assertGreater(dialog.x(), source.right())
+            self.assertTrue(area.adjusted(8, 8, -8, -8).contains(dialog.geometry()))
+            dialog.hide()
 
     def test_resizing_result_preserves_manually_moved_position(self):
         dialog = self.dialog(OcrResultDialog, '短句')
@@ -203,8 +290,7 @@ class ResultPositionTests(unittest.TestCase):
         area = APP.primaryScreen().availableGeometry()
         source = QRect(area.topLeft()+QPoint(25, 25), QSize(120, 60))
         for cls, args in ((OcrResultDialog, ('测试',)), (TranslateDialog, (QImage(), 'test'))):
-            with patch('pro_features.QTimer.singleShot'):
-                dialog = self.dialog(cls, *args)
+            dialog = self.dialog(cls, *args)
             set_dialog_anchor(dialog, source)
             dialog.show()
             safe = area.adjusted(8, 8, -8, -8)
@@ -219,8 +305,7 @@ class ResultPositionTests(unittest.TestCase):
         parent = self.dialog(ProHudDialog)
         source = QRect(-1600, 200, 300, 200)
         set_dialog_anchor(parent, source)
-        with patch('pro_features.QTimer.singleShot'):
-            child = self.dialog(TranslateDialog, QImage(), 'test', parent=parent)
+        child = self.dialog(TranslateDialog, QImage(), 'test', parent=parent)
         self.assertEqual(child._lumipin_source_rect, source)
         source.moveLeft(0)
         self.assertEqual(child._lumipin_source_rect.x(), -1600)

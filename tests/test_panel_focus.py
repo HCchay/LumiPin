@@ -515,8 +515,9 @@ class FocusPanelTests(unittest.TestCase):
         self.show()
         self.hub._native_panel = lambda: True
         self.assertEqual(self.hub._present_foreground, 101)
-        self.native.current = 555  # 唤出瞬间的前台变化（热键松开、来源程序切换子窗口）只更新基准
-        self.hub._guard_foreground()
+        self.native.current = 555  # 唤出瞬间切到来源程序的子窗口只更新基准。
+        with patch.object(self.native, 'shares_root_owner', return_value=True):
+            self.hub._guard_foreground()
         self.assertTrue(self.panel.isVisible())
         self.assertEqual(self.hub._present_foreground, 555)
         self.hub._present_at -= 10  # 宽限期已过
@@ -536,6 +537,36 @@ class FocusPanelTests(unittest.TestCase):
         self.hub._guard_foreground()
         self.assertFalse(self.panel.isVisible())
         self.assertEqual(self.native.restores, [])
+
+    def test_foreground_guard_does_not_extend_grace_to_another_app(self):
+        self.show()
+        self.native.window = WindowContext(777, 23456, 'unity.exe', '新场景')
+        self.native.current = self.native.window.hwnd
+        with patch.object(self.hub, '_native_panel', return_value=True):
+            self.hub.run('capture')  # 动作到得比前台变化通知还早，也应先检查。
+        self.assertFalse(self.panel.isVisible())
+        self.controller.execute_command.assert_not_called()
+        self.assertEqual(self.native.restores, [])
+
+    def test_foreground_switch_during_preparation_does_not_become_the_opening_window(self):
+        def switch_window():
+            self.native.current = 777
+            return False
+
+        with patch.object(self.hub, '_native_panel', return_value=True), \
+                patch.object(self.hub, '_check_selection_visibility', side_effect=switch_window):
+            self.hub.show(point=QPoint(200, 200))
+            self.hub._guard_foreground()
+        self.assertFalse(self.panel.isVisible())
+        self.assertEqual(self.native.restores, [])
+
+    def test_same_process_independent_windows_do_not_share_an_owner(self):
+        native = WindowsInput()
+        source = WindowContext(101, 17, 'explorer.exe')
+        with patch.object(native, 'valid', return_value=True), patch.object(native, 'pid', return_value=17), \
+                patch.object(native.user, 'GetAncestor', side_effect=lambda h, _: {101: 101, 202: 101, 303: 303}[h]):
+            self.assertTrue(native.shares_root_owner(source, 202))
+            self.assertFalse(native.shares_root_owner(source, 303))
 
     def test_foreground_guard_pauses_navigation_while_busy(self):
         self.show()

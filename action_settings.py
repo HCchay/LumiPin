@@ -118,7 +118,7 @@ class ActionSettingsPage(QWidget):
         self.background_mode.currentIndexChanged.connect(self._update_background_preview)
         self._update_background_preview()
         card = VectorCardFrame(self)
-        form = QFormLayout(card)
+        form = self._triggers = QFormLayout(card)
         form.setContentsMargins(S(16), S(14), S(16), S(14))
         form.setVerticalSpacing(S(16))
         self.hotkey = VectorLineEdit(self.original["hotkey"], card)
@@ -155,6 +155,11 @@ class ActionSettingsPage(QWidget):
         root.addWidget(note)
         root.addStretch()
         self.refresh_theme()
+
+    def set_compact_layout(self, compact):
+        policy = QFormLayout.WrapLongRows if compact else QFormLayout.DontWrapRows
+        for form in (self._look, self._triggers):
+            form.setRowWrapPolicy(policy)
 
     @staticmethod
     def _validate_image(path):

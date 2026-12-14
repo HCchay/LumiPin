@@ -83,6 +83,10 @@ class FakeNative:
         self.copy_text = "选中的文字"
         self.copy_files = ()
         self.copy_changes = True
+        self.explorer_tab = 0
+
+    def active_explorer_tab(self, hwnd):
+        return self.explorer_tab
 
     def snapshot(self):
         return self.window
@@ -92,6 +96,9 @@ class FakeNative:
 
     def foreground(self):
         return self.current
+
+    def shares_root_owner(self, window, hwnd):
+        return self.valid(window) and window.hwnd == hwnd
 
     def restore(self, window):
         self.restores.append(window.hwnd)
@@ -311,16 +318,24 @@ class ContextTests(unittest.TestCase):
         def read(views, active=0):
             with patch.object(native, 'valid', return_value=True), \
                     patch('win32com.client.Dispatch', return_value=SimpleNamespace(Windows=lambda: views)), \
-                    patch.object(native, '_active_explorer_tab', return_value=active):
+                    patch.object(native, 'active_explorer_tab', return_value=active):
                 return native.selected_files(window, threading.Event())
         # Win11 多标签共用一个顶层窗口：只读取当前可见标签的选区；认不准时返回 None，交给复制兜底。
         self.assertEqual(read([Stale(), first, second], 555), (r'C:\素材\角色.spine',))
         self.assertIsNone(read([first, second], 0))
         self.assertIsNone(read([first, second], 999))
+        self.assertIsNone(read([first], 555))  # COM 暂时只列出了另一标签的残留视图。
+        self.assertEqual(read([second], 555), (r'C:\素材\角色.spine',))
+        switched = tab((r'C:\素材\旧标签.png',), 444, hook=lambda: setattr(active, 'hwnd', 555))
+        active = SimpleNamespace(hwnd=444)
+        with patch.object(native, 'valid', return_value=True), \
+                patch('win32com.client.Dispatch', return_value=SimpleNamespace(Windows=lambda: [switched, second])), \
+                patch.object(native, 'active_explorer_tab', side_effect=lambda hwnd: active.hwnd):
+            self.assertIsNone(native.selected_files(window, threading.Event()))
         # 已关闭窗口的残留条目读取 HWND 会报错，跳过后不影响单标签读取。
         self.assertEqual(read([Stale(), first]), (r'C:\素材\第一个标签.png',))
-        self.assertEqual(native._active_explorer_tab(0), 0)
-        self.assertIsInstance(native._active_explorer_tab(ctypes.windll.user32.GetDesktopWindow()), int)
+        self.assertEqual(native.active_explorer_tab(0), 0)
+        self.assertIsInstance(native.active_explorer_tab(ctypes.windll.user32.GetDesktopWindow()), int)
         # 读取中途取消：抛出 TaskCancelled，COM 只反初始化一次。
         cancel = threading.Event()
         pending = tab((r'C:\素材\a.png', r'C:\素材\b.png'), 444, hook=cancel.set)
@@ -374,6 +389,55 @@ class ContextTests(unittest.TestCase):
         wait_until(lambda: not self.capture.active)
         self.assertFalse(self.results)
         self.assertFalse(self.native.sent)
+
+    def test_explorer_tab_switch_cancels_delayed_file_selection_and_fallback(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        for kind, response in (
+            ('selection_files', (r'C:\标签一\previous.png',)),
+            ('selection_optional_files', None),
+        ):
+            with self.subTest(kind=kind):
+                self.results.clear()
+                self.errors.clear()
+                self.native.sent.clear()
+                self.native.explorer_tab = 444
+                started, release = threading.Event(), threading.Event()
+
+                def read(window, cancel):
+                    started.set()
+                    release.wait(2)
+                    return response
+
+                self.native.selected_files = read
+                self.capture.start(self.native.window, kind)
+                try:
+                    wait_until(started.is_set)
+                    self.native.explorer_tab = 555
+                finally:
+                    release.set()
+                wait_until(lambda: bool(self.results or self.errors or self.native.sent))
+                self.assertFalse(self.results)
+                self.assertFalse(self.native.sent)
+                self.assertEqual(QApplication.clipboard().text(), '原剪贴板')
+                self.assertIn('标签页已切换', self.errors[0])
+
+    def test_explorer_tab_switch_during_clipboard_fallback_ignores_the_new_copy(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        self.native.explorer_tab = 444
+        self.native.selected_files = Mock(return_value=None)
+        self.native.copy_changes = False
+        self.capture.start(self.native.window, 'selection_files')
+        wait_until(lambda: self.capture.sent)
+        self.native.explorer_tab = 555
+        self.native.sequence += 1
+        clipboard = QApplication.clipboard()
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(r'C:\标签二\current.png')])
+        clipboard.setMimeData(mime)
+        self.capture._poll()
+        self.assertFalse(self.results)
+        self.assertIn('标签页已切换', self.errors[0])
+        self.assertEqual(clipboard.mimeData().urls(), mime.urls())
 
     def test_no_copy_change_never_uses_unrelated_old_clipboard(self):
         self.native.copy_changes = False
@@ -508,12 +572,13 @@ class SelectionTypeTests(unittest.TestCase):
         cases = (
             ((), traits()),
             ((str(folder),), traits(count=1)),
-            ((png,), traits(count=1, single_image=True, photoshop=True)),
-            ((png, upper), traits(count=2, photoshop=True)),
+            ((png,), traits(count=1, only_images=True, photoshop=True)),
+            ((png, upper), traits(count=2, only_images=True, photoshop=True)),
+            ((png, txt), traits(count=2, photoshop=True)),
             ((psd,), traits(count=1, photoshop=True)),
             ((png, str(folder)), traits(count=2)),  # 含文件夹时 Photoshop 打不开，不显示。
             ((txt,), traits(count=1)),
-            ((gif,), traits(count=1, single_image=True, photoshop=True)),  # GIF 不算视频。
+            ((gif,), traits(count=1, only_images=True, photoshop=True)),  # GIF 不算视频。
             ((mp4,), traits(count=1, video=True)),
             ((str(self.root/'已删除.mp4'),), traits(count=1)),
             ((spine,), traits(count=1, spine=True)),
@@ -544,20 +609,20 @@ class SelectionTypeTests(unittest.TestCase):
         self.assertEqual(shown(None), [a.id for a in explorer])
         self.assertEqual(shown(PENDING_SELECTION), self.COMMON)
         self.assertEqual(shown(SelectionTraits()), [])
-        self.assertEqual(shown(SelectionTraits(count=1, single_image=True, photoshop=True)),
-                         self.COMMON + ['explorer.pin', 'explorer.photoshop'])
+        self.assertEqual(shown(SelectionTraits(count=1, only_images=True, photoshop=True)),
+                         self.COMMON + ['explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place'])
         self.assertEqual(shown(SelectionTraits(count=1, spine_data=True)), self.COMMON + ['explorer.spine_bake'])
 
     def test_type_entries_sort_after_common_file_entries(self):
         registry = ActionRegistry()
-        types = ['explorer.pin', 'explorer.photoshop', 'explorer.video_gif', 'explorer.video_merge',
+        types = ['explorer.group', 'explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place', 'explorer.video_gif', 'explorer.video_merge',
                  'explorer.spine_export', 'explorer.spine_bake']
-        self.assertEqual([a.id for a in registry.applicable('explorer')][-9:], self.COMMON + types)
+        self.assertEqual([a.id for a in registry.applicable('explorer')][-(len(self.COMMON)+len(types)):], self.COMMON + types)
         # 收藏只在各自分组内靠前：类型入口始终排在复制路径、文件名和批量重命名之后。
         favorites = ['explorer.photoshop', 'explorer.rename']
-        ids = [a.id for a in registry.applicable('explorer', favorites=favorites)][-9:]
+        ids = [a.id for a in registry.applicable('explorer', favorites=favorites)][-(len(self.COMMON)+len(types)):]
         self.assertEqual(ids, ['explorer.rename', 'explorer.paths', 'explorer.names', 'explorer.photoshop',
-                               'explorer.pin', 'explorer.video_gif', 'explorer.video_merge',
+                               'explorer.group', 'explorer.pin', 'explorer.photoshop_place', 'explorer.video_gif', 'explorer.video_merge',
                                'explorer.spine_export', 'explorer.spine_bake'])
 
 
@@ -635,7 +700,7 @@ class PanelTests(unittest.TestCase):
         self.native = FakeNative()
         self.controller = SimpleNamespace(config=self.config, active_overlay=None,
             execute_command=Mock(), open_settings=Mock(), hud_toast=SimpleNamespace(show_toast=Mock()),
-            pin_from_file=Mock(return_value=True), create_pin_window=Mock(),
+            present_pin_images=Mock(), create_pin_window=Mock(),
             search=SimpleNamespace(gesture=SimpleNamespace(middle_enabled=True), show=Mock()))
         self.hub = ActionHub(self.controller, start=False, native=self.native)
         self.hub.panel.setAttribute(Qt.WA_DontShowOnScreen)
@@ -673,6 +738,23 @@ class PanelTests(unittest.TestCase):
         self.assertFalse(panel.isVisible())
         self.assertEqual(self.native.restores[-1], 101)
         self.controller.execute_command.assert_not_called()
+
+    def test_keyboard_starts_from_the_displayed_page_after_turning(self):
+        self.show()
+        panel, wheel = self.hub.panel, self.hub.panel.wheel
+        requested = []
+        panel.requested.disconnect()
+        panel.requested.connect(requested.append)
+
+        for key, target in ((Qt.Key_Down, wheel.PAGE_SIZE), (Qt.Key_Up, len(wheel.items) - 1)):
+            with self.subTest(key=key):
+                QTest.keyClick(panel, Qt.Key_PageDown)
+                self.assertEqual(wheel.page, 1)
+                QTest.keyClick(panel, key)
+                self.assertEqual((wheel.page, wheel.hovered), (1, target))
+                QTest.keyClick(panel, Qt.Key_Return)
+                self.assertEqual(requested[-1], wheel.items[target].id)
+                QTest.keyClick(panel, Qt.Key_PageUp)
 
     def test_photoshop_clear_guides_runs_directly_without_touching_clipboard(self):
         self.show()
@@ -779,6 +861,26 @@ class PanelTests(unittest.TestCase):
         self.assertTrue(panel.busy)
         self.assertEqual(panel._opening_point, QPoint(800, 500))
         panel.set_busy(False)
+
+    def test_reopening_at_same_pointer_after_app_switch_uses_new_context(self):
+        self.hub._mouse_open(self.native.window, (500, 450))
+        other = WindowContext(202, 23456, 'unity.exe', '新场景')
+        self.native.window = other
+        self.native.current = other.hwnd
+        self.hub._mouse_open(other, (500, 450))
+        self.assertTrue(self.hub.panel.isVisible())
+        self.assertEqual(self.hub.source, other)
+        self.assertEqual(self.hub.panel.profile, 'unity')
+        self.assertEqual(self.native.restores, [])
+
+    def test_delayed_mouse_trigger_does_not_show_actions_for_previous_app(self):
+        previous = self.native.window
+        self.native.window = WindowContext(202, 23456, 'unity.exe', '新场景')
+        self.native.current = self.native.window.hwnd
+        with patch.object(self.hub, '_native_panel', return_value=True):
+            self.hub._mouse_open(previous, (500, 450))
+        self.assertFalse(self.hub.panel.isVisible())
+        self.assertEqual(self.native.restores, [])
 
     def test_order_favorites_persist_and_group_boundaries_are_preserved(self):
         self.show()
@@ -1042,6 +1144,30 @@ class PanelTests(unittest.TestCase):
         panel._menu_open = False
         self.assertTrue(panel.wheel.isVisible())
 
+    def test_x2_release_over_page_badge_waits_for_a_deliberate_click(self):
+        panel = self.hub.panel
+        wheel = panel.wheel
+        wheel.motion_enabled = False
+        area = QRect(-400, 0, 400, 300)
+        screen = SimpleNamespace(availableGeometry=lambda: area)
+        with patch.object(panel, '_popup_screen', return_value=screen):
+            self.hub.show(point=area.bottomRight() - QPoint(4, 4), mouse=True)
+        APP.processEvents()
+        self.assertTrue(area.contains(panel.geometry()))
+        self.assertGreater(wheel.pages, 1)
+        center, outer, inner = wheel.geometry_values()
+        badge = wheel._page_badge(center, inner - ui_theme.S(5), wheel._content_scale(outer))[0].center().toPoint()
+        point = wheel.mapToGlobal(badge)
+        self.hub.settings['release_to_run'] = True
+        self.hub._mouse_release((point.x(), point.y()))
+        self.assertTrue(panel.isVisible())
+        self.assertEqual(wheel.page, 0)
+        QTest.mouseClick(wheel, Qt.LeftButton, pos=badge)
+        self.assertEqual(wheel.page, 1)
+        self.assertTrue(panel.isVisible())
+        self.assertFalse(self.native.sent)
+        self.controller.execute_command.assert_not_called()
+
     def test_typing_space_and_ctrl_f_never_open_a_grid(self):
         self.show()
         panel = self.hub.panel
@@ -1239,6 +1365,36 @@ class PanelTests(unittest.TestCase):
         self.assertFalse(self.hub.panel.isVisible())
         self.assertEqual(QApplication.clipboard().text(), 'keep')
 
+    def test_explorer_place_works_when_windows_denies_ps_activation(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        self.native.copy_files = (r'C:\素材\角色.png', r'C:\素材\角色.psb')
+        target = WindowContext(202, 34567, 'photoshop.exe', '目标文档')
+        self.native.photoshop_window = Mock(return_value=target)
+        self.show()
+        self.native.valid = Mock(side_effect=lambda window: window in (self.native.window, target))
+        restore = self.native.restore
+        self.native.restore = Mock(side_effect=lambda window: False if window == target else restore(window))
+        QApplication.clipboard().setText('keep')
+        with patch('action_hub.run_photoshop_action', return_value='已置入 2 个智能对象') as execute:
+            self.hub.run('explorer.photoshop_place')
+            wait_until(lambda: not self.hub.worker.busy)
+            execute.assert_called_once()
+            self.assertEqual(execute.call_args.args[:3], ('place_files', target, self.native))
+            self.assertEqual(execute.call_args.kwargs['sources'], self.native.copy_files)
+            self.assertEqual(self.native.current, self.native.window.hwnd)
+        self.assertFalse(self.hub.panel.isVisible())
+        self.assertEqual(QApplication.clipboard().text(), 'keep')
+
+    def test_explorer_place_does_not_start_ps_when_not_running(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        self.native.copy_files = (r'C:\素材\角色.png',)
+        self.native.photoshop_window = Mock(side_effect=ValueError('请先打开 Photoshop'))
+        self.show()
+        with patch('action_hub.run_photoshop_action') as execute:
+            self.hub.run('explorer.photoshop_place')
+            execute.assert_not_called()
+        self.assertFalse(self.hub.worker.busy)
+
     def test_unity_resource_paths_use_native_menu_and_keep_relative_paths(self):
         self.native.window = WindowContext(101, 12345, 'unity.exe', '测试工程')
         self.show()
@@ -1305,6 +1461,9 @@ class PanelTests(unittest.TestCase):
             self.assertTrue(self.hub.panel.busy)
             self.assertFalse(self.hub._watchdog.isActive())
             wait_until(lambda: not self.hub.panel.busy)
+            self.assertFalse(self.hub.panel._retry_available)
+            self.assertFalse(self.hub.panel.isVisible())
+            self.hub.retry()
             self.assertEqual(run.call_count, 1)
         self.assertFalse(self.hub.worker.busy)
         self.assertIn('执行状态未确认', self.controller.hud_toast.show_toast.call_args[0][1])
@@ -1315,13 +1474,15 @@ class PanelTests(unittest.TestCase):
         gate = threading.Event()
         self.addCleanup(gate.set)
         self.show()
-        with patch('action_hub.run_photoshop_action', side_effect=lambda *args: (gate.wait(3), '完成')[1]) as run, \
-                patch.object(self.hub.panel, 'offer_retry') as offer:
+        with patch('action_hub.run_photoshop_action', side_effect=lambda *args: (gate.wait(3), '完成')[1]) as run:
             self.hub.run('photoshop.clear_guides')
             wait_until(lambda: run.call_count == 1)
             self.hub.cancel()
-            self.assertIn('执行状态未确认', offer.call_args[0][0])
+            self.assertIn('执行状态未确认', self.controller.hud_toast.show_toast.call_args[0][1])
+            self.assertFalse(self.hub.panel._retry_available)
             self.assertFalse(self.hub.panel.busy)
+            self.hub.retry()
+            self.assertEqual(run.call_count, 1)
             gate.set()
             QTest.qWait(40)
             self.assertEqual(run.call_count, 1)
@@ -1356,6 +1517,226 @@ class PanelTests(unittest.TestCase):
             self.assertEqual(invoke.call_count, 2)
         self.assertEqual(QApplication.clipboard().text(), 'Assets/UI/按钮.png')
         self.assertFalse(self.hub.panel.isVisible())
+
+    def test_group_mixed_explorer_selection_in_a_unique_new_folder(self):
+        self.native.window = WindowContext(101, 12345, "explorer.exe", "素材")
+        root = Path(self.tmp.name)
+        (root / "新建文件夹").mkdir()
+        file = root / "photo.png"
+        file.write_bytes(b"image")
+        folder = root / "project"
+        folder.mkdir()
+        (folder / "keep.txt").write_text("keep")
+        self.native.selected_files = Mock(return_value=(str(file), str(folder)))
+        self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        self.hub.run("explorer.group")
+        target = root / "新建文件夹 (2)"
+        wait_until(lambda: (target / "project" / "keep.txt").is_file() and not self.hub.worker.busy)
+        self.assertEqual((target / file.name).read_bytes(), b"image")
+        self.assertFalse(file.exists())
+        self.assertFalse(folder.exists())
+
+    def test_quit_waits_for_batch_rename_or_undo_to_finish(self):
+        for operation in ("apply", "undo"):
+            with self.subTest(operation=operation):
+                self.hub._rename_dialog = SimpleNamespace(operation=operation)
+                self.assertFalse(self.hub.prepare_quit())
+                self.assertIn("重命名", self.controller.hud_toast.show_toast.call_args.args[0])
+        self.hub._rename_dialog = None
+        self.assertTrue(self.hub.prepare_quit())
+
+    def test_group_move_stops_selection_watchdog_before_touching_files(self):
+        from group_files import group_files
+        self.native.window = WindowContext(101, 12345, "explorer.exe", "素材")
+        root = Path(self.tmp.name)
+        sources = (root / "one.png", root / "two.txt")
+        for path in sources:
+            path.touch()
+        self.native.selected_files = Mock(return_value=tuple(map(str, sources)))
+        self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        entered, release = threading.Event(), threading.Event()
+
+        def delayed(files, cancel):
+            entered.set()
+            release.wait(3)
+            return group_files(files, cancel)
+
+        with patch("group_files.group_files", side_effect=delayed):
+            try:
+                self.hub.run("explorer.group")
+                wait_until(entered.is_set)
+                self.assertFalse(self.hub._watchdog.isActive())
+                self.assertTrue(self.hub.panel.busy)
+                self.assertFalse(self.hub.prepare_quit())
+            finally:
+                release.set()
+            wait_until(lambda: not self.hub.panel.busy)
+        self.assertTrue((root / "新建文件夹" / "one.png").exists())
+
+    def test_group_recovery_reports_when_a_moved_file_can_no_longer_be_returned(self):
+        from group_files import group_files
+        root = Path(self.tmp.name)
+        first, second = root / "photo.png", root / "keep.txt"
+        first.write_bytes(b"first")
+        second.write_bytes(b"second")
+        elsewhere = root / "externally-moved.png"
+        rename = Path.rename
+
+        def interrupted(source, target):
+            if source == second:
+                rename(Path(target).parent / first.name, elsewhere)
+                raise PermissionError("test move interrupted")
+            return rename(source, target)
+
+        with patch.object(Path, "rename", new=interrupted):
+            result = group_files((first, second), threading.Event())
+        self.assertFalse(result.completed)
+        self.assertIn(first.name, result.message)
+        self.assertIn("未能移回", result.message)
+        self.assertEqual(elsewhere.read_bytes(), b"first")
+        self.assertEqual(second.read_bytes(), b"second")
+
+    def test_group_does_not_report_success_when_an_item_leaves_during_a_later_move(self):
+        from group_files import group_files
+        root = Path(self.tmp.name)
+        first, second = root / "photo.png", root / "keep.txt"
+        first.write_bytes(b"first")
+        second.write_bytes(b"second")
+        elsewhere = root / "移动中的照片.png"
+        rename = Path.rename
+
+        def move(source, target):
+            if source == second:
+                rename(Path(target).parent / first.name, elsewhere)
+            return rename(source, target)
+
+        with patch.object(Path, 'rename', new=move):
+            result = group_files((first, second), threading.Event())
+        self.assertFalse(result.completed)
+        self.assertIn(first.name, result.message)
+        self.assertEqual(elsewhere.read_bytes(), b"first")
+        self.assertEqual(second.read_bytes(), b"second")
+
+    def test_group_stops_when_its_new_folder_is_replaced(self):
+        from group_files import group_files
+        root = Path(self.tmp.name)
+        first, second = root / "photo.png", root / "keep.txt"
+        first.write_bytes(b"first")
+        second.write_bytes(b"second")
+        elsewhere = root / "迁走的新文件夹"
+        rename = Path.rename
+
+        def move(source, target):
+            result = rename(source, target)
+            if source == first:
+                folder = Path(target).parent
+                rename(folder, elsewhere)
+                folder.mkdir()
+                (folder / "保留.txt").write_bytes(b"another folder")
+            return result
+
+        with patch.object(Path, 'rename', new=move):
+            result = group_files((first, second), threading.Event())
+        self.assertFalse(result.completed)
+        self.assertEqual((elsewhere / first.name).read_bytes(), b"first")
+        self.assertEqual(second.read_bytes(), b"second")
+        self.assertEqual((root / "新建文件夹" / "保留.txt").read_bytes(), b"another folder")
+
+    def test_group_rollback_does_not_remove_an_empty_replacement_folder(self):
+        from group_files import group_files
+        root = Path(self.tmp.name)
+        first, second = root / "photo.png", root / "keep.txt"
+        first.touch()
+        second.touch()
+        rename = Path.rename
+
+        def interrupted(source, target):
+            folder = Path(target).parent
+            rename(folder, root / "迁走的新文件夹")
+            folder.mkdir()
+            raise PermissionError("test move interrupted")
+
+        with patch.object(Path, 'rename', new=interrupted), self.assertRaisesRegex(ValueError, '已恢复原位置'):
+            group_files((first, second), threading.Event())
+        self.assertTrue(first.is_file())
+        self.assertTrue(second.is_file())
+        self.assertTrue((root / "新建文件夹").is_dir())
+
+    def test_group_partial_rollback_preserves_a_same_name_file_and_disables_retry(self):
+        self.native.window = WindowContext(101, 12345, "explorer.exe", "素材")
+        root = Path(self.tmp.name)
+        first, second = root / "photo.png", root / "keep.txt"
+        first.write_bytes(b"original")
+        second.write_bytes(b"untouched")
+        self.native.selected_files = Mock(return_value=(str(first), str(second)))
+        self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        rename = Path.rename
+
+        def interrupted(source, target):
+            if source == second:
+                first.write_bytes(b"new file at original location")
+                raise PermissionError("test failure")
+            return rename(source, target)
+
+        with patch.object(Path, "rename", new=interrupted):
+            self.hub.run("explorer.group")
+            wait_until(lambda: not self.hub.panel.busy)
+        self.assertEqual(first.read_bytes(), b"new file at original location")
+        self.assertEqual(second.read_bytes(), b"untouched")
+        self.assertEqual((root / "新建文件夹" / first.name).read_bytes(), b"original")
+        self.assertFalse(self.hub.panel._retry_available)
+        self.assertIsNone(self.hub.last_action)
+        self.assertIn("未能移回", self.controller.hud_toast.show_toast.call_args.args[1])
+
+    def test_group_recovery_restores_files_when_their_original_locations_are_available(self):
+        from group_files import group_files
+        root = Path(self.tmp.name)
+        first, second = root / "photo.png", root / "keep.txt"
+        first.write_bytes(b"first")
+        second.write_bytes(b"second")
+        rename = Path.rename
+
+        def interrupted(source, target):
+            if source == second:
+                raise PermissionError("test failure")
+            return rename(source, target)
+
+        with patch.object(Path, "rename", new=interrupted), self.assertRaisesRegex(ValueError, "已恢复原位置"):
+            group_files((first, second), threading.Event())
+        self.assertEqual(first.read_bytes(), b"first")
+        self.assertEqual(second.read_bytes(), b"second")
+        self.assertFalse((root / "新建文件夹").exists())
+
+    def test_group_retry_reads_the_current_explorer_selection(self):
+        self.native.window = WindowContext(101, 12345, "explorer.exe", "素材")
+        root = Path(self.tmp.name)
+        older = root / "old.png", root / "old.txt"
+        newer = root / "new.png", root / "new.txt"
+        for path in (*older, *newer):
+            path.touch()
+        selected = Mock(return_value=tuple(map(str, older)))
+        self.native.selected_files = selected
+        self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        from group_files import group_files
+        failures = iter([True])
+
+        def fail_once(files, cancel):
+            if next(failures, False):
+                raise ValueError("模拟首次移动失败")
+            return group_files(files, cancel)
+
+        with patch("group_files.group_files", side_effect=fail_once) as group:
+            self.hub.run("explorer.group")
+            wait_until(lambda: self.hub.panel._retry_available)
+            selected.return_value = tuple(map(str, newer))
+            self.hub.retry()
+            wait_until(lambda: group.call_count == 2 and not self.hub.panel.busy)
+        self.assertEqual(group.call_args.args[0], tuple(map(str, newer)))
+        self.assertTrue(all(path.exists() for path in older))
 
     def test_explorer_rename_dialog_single_instance_and_release(self):
         self.native.window = WindowContext(101, 12345, "explorer.exe", "素材")
@@ -1395,20 +1776,26 @@ class PanelTests(unittest.TestCase):
             dialog.setAttribute(Qt.WA_DontShowOnScreen)
             return dialog
         self.show()
-        with patch('rename_dialog.BatchRenameDialog', side_effect=make_dialog) as create:
+        small_area = QRect(0, 0, 400, 300)
+        larger_area = QRect(0, 0, 1000, 740)
+        with patch('rename_dialog.BatchRenameDialog', side_effect=make_dialog) as create, \
+                patch('window_layout.dialog_work_area', return_value=small_area) as work_area:
             self.hub.run('explorer.rename')
             dialog = self.hub._rename_dialog
             try:
                 wait_until(lambda: bool(dialog.rows))
+                self.assertTrue(small_area.contains(dialog.geometry()))
                 dialog.prefix.setText('UI_')
                 wait_until(lambda: dialog.apply_btn.isEnabled())
                 self.native.copy_files = (str(new),)
+                work_area.return_value = larger_area
                 self.show()
                 self.hub.run('explorer.rename')
                 self.assertEqual(create.call_count, 1)
                 self.assertEqual(dialog.paths, [new])
                 self.assertFalse(dialog.apply_btn.isEnabled())
-                wait_until(lambda: dialog.apply_btn.isEnabled())
+                wait_until(lambda: dialog.apply_btn.isEnabled() and dialog.width() > small_area.width())
+                self.assertTrue(larger_area.contains(dialog.geometry()))
                 dialog._apply()
                 wait_until(lambda: dialog.operation is None)
                 self.assertEqual(old.read_bytes(), b'old')
@@ -1509,6 +1896,132 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(self.hub.panel.selection.count, 0)
         self.assertNotIn('explorer.spine_export', [a.id for a in self.hub.panel.wheel.items])
 
+    def test_switching_explorer_tabs_discards_delayed_wheel_actions(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        QApplication.clipboard().setText('原剪贴板')
+        self.native.explorer_tab = 444
+        project = Path(self.tmp.name) / '上一标签.spine'
+        next_image = Path(self.tmp.name) / '当前标签.png'
+        project.touch()
+        next_image.touch()
+        started, release = threading.Event(), threading.Event()
+
+        def read(window, cancel):
+            started.set()
+            release.wait(2)
+            return (str(project),)
+
+        self.native.selected_files = read
+        self.show()
+        try:
+            wait_until(started.is_set)
+            self.native.explorer_tab = 555
+        finally:
+            release.set()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        self.assertEqual(self.hub.panel.selection, PENDING_SELECTION)
+        self.assertFalse(self.hub.panel.reveal_held)
+        self.assertNotIn('explorer.spine_export', [action.id for action in self.hub.panel.wheel.items])
+        self.hub.run('explorer.paths')
+        self.assertIn('标签页已切换', self.controller.hud_toast.show_toast.call_args.args[1])
+        self.assertFalse(self.native.sent)
+        self.assertEqual(QApplication.clipboard().text(), '原剪贴板')
+
+        self.native.selected_files = Mock(return_value=(str(next_image),))
+        self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        self.hub.run('explorer.paths')
+        wait_until(lambda: not self.hub.panel.busy)
+        self.assertEqual(QApplication.clipboard().text(), str(next_image))
+
+    def test_wheel_clipboard_pin_reads_original_png_and_retries_with_latest_content(self):
+        from reference_board import encode_image
+        self.show()
+        cb = QApplication.clipboard()
+        cb.mime.setData('image/png', b'broken')
+        self.hub.run('pin')
+        wait_until(lambda: self.hub.panel._retry_available)
+        image = QImage(171, 99, QImage.Format_ARGB32)
+        image.fill(QColor(90, 40, 240, 85))
+        cb.mime.setData('image/png', encode_image(image))
+        cb.mime.setImageData(image.convertToFormat(QImage.Format_RGB32))
+        self.hub.retry()
+        wait_until(lambda: not self.hub.panel.busy)
+        self.controller.present_pin_images.assert_called_once_with([('', image)], QPoint(200, 200))
+        self.assertFalse(self.hub.panel.isVisible())
+
+    def test_explorer_several_images_pin_in_order_without_using_clipboard(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        paths = tuple(str(Path(self.tmp.name) / name) for name in ('角色 1.png', '场景 #.PNG'))
+        image = QImage(380, 123, QImage.Format_ARGB32)
+        image.fill(QColor(222, 12, 130, 90))
+        for path in paths:
+            self.assertTrue(image.save(path))
+        self.native.selected_files = Mock(return_value=paths)
+        self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        self.assertIn('explorer.pin', [a.id for a in self.hub.panel.wheel.items])
+        with patch.object(QApplication, 'clipboard', side_effect=AssertionError('不应读取剪贴板')):
+            self.hub.run('explorer.pin')
+            wait_until(lambda: not self.hub.panel.busy)
+        self.controller.present_pin_images.assert_called_once_with([(p, image) for p in paths], QPoint(200, 200))
+        self.assertFalse(self.hub.panel.isVisible())
+
+    def test_delayed_file_pins_respect_close_all_and_explorer_tab_switch(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        self.native.explorer_tab = 444
+        path = str(Path(self.tmp.name) / '贴图.png')
+        Path(path).touch()
+        self.native.selected_files = Mock(return_value=(path,))
+        self.controller.actions = self.hub
+        self.controller.pin_windows = []
+        for close in (True, False):
+            started, release = threading.Event(), threading.Event()
+            def load(paths, cancel):
+                started.set()
+                release.wait(2)
+                return [(path, QImage(20, 10, QImage.Format_RGB32))]
+
+            with patch('clipboard_images._read_files', side_effect=load):
+                self.show()
+                wait_until(lambda: not self.hub._visibility_task.busy)
+                self.hub.run('explorer.pin')
+                try:
+                    wait_until(started.is_set)
+                    future = self.hub.worker.future
+                    if close:
+                        main.LumiPinController.close_all_pins(self.controller)
+                        self.assertFalse(self.hub.panel.busy)
+                    else:
+                        self.native.explorer_tab = 555
+                finally:
+                    release.set()
+                future.result(timeout=2)
+                wait_until(lambda: not self.hub.panel.busy)
+                self.controller.present_pin_images.assert_not_called()
+                self.assertFalse(self.hub.panel.isVisible())
+        self.assertIn('标签页已切换', self.controller.hud_toast.show_toast.call_args.args[1])
+
+    def test_explorer_retry_does_not_reuse_files_from_a_previous_tab(self):
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        self.native.explorer_tab = 444
+        image = Path(self.tmp.name) / '上一标签.png'
+        image.touch()
+        self.native.selected_files = Mock(return_value=(str(image),))
+        self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        self.native.selected_files.reset_mock()
+        self.hub.run('explorer.pin')
+        wait_until(lambda: self.hub.panel._retry_available)
+        self.assertIn(image.name, self.controller.hud_toast.show_toast.call_args.args[1])
+        self.native.explorer_tab = 555
+        self.hub.retry()
+        self.native.selected_files.assert_called_once()
+        self.controller.present_pin_images.assert_not_called()
+        self.assertFalse(self.hub.panel.isVisible())
+        self.assertFalse(self.hub.panel._retry_available)
+        self.assertIn('标签页已切换', self.controller.hud_toast.show_toast.call_args.args[1])
+
     def test_selection_read_failure_shows_all_entries(self):
         self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
         self.native.selected_files = Mock(side_effect=RuntimeError('Explorer unavailable'))
@@ -1517,7 +2030,7 @@ class PanelTests(unittest.TestCase):
         # 读取失败按未知处理：入口全部显示，不因为读不到选区而消失。
         self.assertIsNone(self.hub.panel.selection)
         ids = {a.id for a in self.hub.panel.wheel.items}
-        for action_id in ('explorer.pin', 'explorer.photoshop', 'explorer.video_gif',
+        for action_id in ('explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place', 'explorer.video_gif',
                           'explorer.spine_export', 'explorer.spine_bake'):
             self.assertIn(action_id, ids)
         self.assertFalse(self.hub.panel.busy)
@@ -1575,15 +2088,15 @@ class PanelTests(unittest.TestCase):
         folder = root/'目录'
         folder.mkdir()
         common = ['explorer.paths', 'explorer.names', 'explorer.rename']
-        everything = common + ['explorer.pin', 'explorer.photoshop', 'explorer.video_gif', 'explorer.video_merge',
+        everything = common + ['explorer.group', 'explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place', 'explorer.video_gif', 'explorer.video_merge',
                                'explorer.spine_export', 'explorer.spine_bake']
         cases = (((), [], 1), ((folder,), common, 1),
-                 ((png,), common + ['explorer.pin', 'explorer.photoshop'], 1),
-                 ((png, png2), common + ['explorer.photoshop'], 1), ((psd,), common + ['explorer.photoshop'], 1),
+                 ((png,), common + ['explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place'], 2),
+                 ((png, png2), common + ['explorer.group', 'explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place'], 2), ((psd,), common + ['explorer.photoshop', 'explorer.photoshop_place'], 1),
                  ((mp4,), common + ['explorer.video_gif', 'explorer.video_merge'], 1),
                  ((spine,), common + ['explorer.spine_export', 'explorer.spine_bake'], 1),
                  ((skel,), common + ['explorer.spine_bake'], 1), ((txt,), common, 1),
-                 ((gif,), common + ['explorer.pin', 'explorer.photoshop'], 1), (None, everything, 2))
+                 ((gif,), common + ['explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place'], 2), (None, everything, 2))
         for paths, expected, pages in cases:
             with self.subTest(paths=paths):
                 self.native.selected_files = Mock(return_value=None if paths is None else tuple(map(str, paths)))
@@ -1631,7 +2144,7 @@ class PanelTests(unittest.TestCase):
         ids = [a.id for a in wheel.items]
         # 结果到达后，已显示的入口和悬停位置都不变，类型入口只追加在末尾（收藏的 Photoshop 在前）。
         self.assertEqual(ids[:len(before)], before)
-        self.assertEqual(ids[len(before):], ['explorer.photoshop', 'explorer.pin'])
+        self.assertEqual(ids[len(before):], ['explorer.photoshop', 'explorer.pin', 'explorer.photoshop_place'])
         self.assertEqual(wheel.hovered, 10)
         panel.refresh()
         self.assertEqual([a.id for a in wheel.items], ids)
@@ -1670,7 +2183,7 @@ class PanelTests(unittest.TestCase):
         # 读取超时按未知处理：已显示的入口不动，其余入口追加在后面，共 2 页。
         ids = [a.id for a in self.hub.panel.wheel.items]
         self.assertEqual(ids[:len(before)], before)
-        self.assertEqual(len(ids), GENERAL_ACTION_COUNT + 9)
+        self.assertEqual(len(ids), GENERAL_ACTION_COUNT + 11)
         self.assertEqual(self.hub.panel.wheel.pages, 2)
         gate.set()
         wait_until(finished.is_set)
@@ -1697,7 +2210,7 @@ class PanelTests(unittest.TestCase):
         panel, wheel = self.hub.panel, self.hub.panel.wheel
         reveals = self._record_reveals()
         common = ['explorer.paths', 'explorer.names', 'explorer.rename']
-        for paths, expected in (((), []), ((str(image),), common + ['explorer.pin', 'explorer.photoshop'])):
+        for paths, expected in (((), []), ((str(image),), common + ['explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place'])):
             with self.subTest(paths=paths):
                 reveals.clear()
                 gate = threading.Event()
@@ -1757,8 +2270,8 @@ class PanelTests(unittest.TestCase):
                 if paths:
                     # 新入口追加在末尾淡入，已有入口不动；淡入中的新入口可以直接点中。
                     self.assertEqual(ids[:len(pending)], pending)
-                    self.assertEqual(ids[len(pending):], ['explorer.pin', 'explorer.photoshop'])
-                    self.assertEqual(wheel._appearing, {'explorer.pin', 'explorer.photoshop'})
+                    self.assertEqual(ids[len(pending):], ['explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place'])
+                    self.assertEqual(wheel._appearing, {'explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place'})
                     self.assertEqual(wheel._leaving, {})
                     self.assertEqual(wheel.index_at(wheel.slot_point(len(pending))), len(pending))
                     slots, leaving = (len(pending), len(pending) + 1), False
@@ -1837,6 +2350,7 @@ class PanelTests(unittest.TestCase):
         self.hub._selection_visibility_ready((self.hub._selection_generation-1, SelectionTraits(), (1.0, .1, 0)))
         QTest.qWait(30)
         self.assertTrue(panel.reveal_held)
+        self.assertTrue(self.hub._visibility_timer.isActive())
         self.assertEqual(panel.windowOpacity(), 0)
         self.assertEqual(panel.selection, PENDING_SELECTION)
         # 等待期间收起：之后到达的结果、等待时限和重复放行都不能再把轮盘显示出来。
@@ -1928,9 +2442,9 @@ class PanelTests(unittest.TestCase):
         self.show()  # 测试替身没有选区读取器，入口全部显示。
         panel = self.hub.panel
         ids = [a.id for a in panel.wheel.items]
-        self.assertEqual(len(ids), GENERAL_ACTION_COUNT + 9)
+        self.assertEqual(len(ids), GENERAL_ACTION_COUNT + 11)
         rename, pin = ids.index('explorer.rename'), ids.index('explorer.pin')
-        self.assertEqual(pin, rename + 1)
+        self.assertEqual(ids[rename + 1:pin], ['explorer.group'])
         previous = list(self.hub.settings['order'])
         panel.move_action(rename, pin)  # 通用文件入口不能跨入类型入口组。
         self.assertEqual(self.hub.settings['order'], previous)

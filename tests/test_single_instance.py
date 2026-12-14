@@ -9,6 +9,12 @@ import uuid
 from unittest.mock import Mock, patch
 
 import main
+from PyQt5.QtCore import QObject
+from PyQt5.QtNetwork import QHostAddress, QTcpServer, QTcpSocket
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication
+
+APP = QApplication.instance() or QApplication([])
 
 
 def _free_port() -> int:
@@ -87,7 +93,8 @@ class GateTests(unittest.TestCase):
         main._single_instance_gate(["main.py"])
         text = self.message.call_args.args[0]
         self.assertIn("已经在运行", text)
-        self.assertIn("任务管理器", text)
+        self.assertIn("托盘", text)
+        self.assertIn("重新启动", text)
 
     def test_quit_without_running_instance_exits_without_starting(self):
         self.acquire.return_value = (101, False)
@@ -223,6 +230,42 @@ class ForwardTests(unittest.TestCase):
                                                ack_timeout=0.5, retry_interval=0.05)
         self.assertFalse(ok)
         self.assertLess(time.monotonic() - started, 4)
+
+
+class CommandListenerTests(unittest.TestCase):
+    @staticmethod
+    def wait_until(predicate):
+        deadline = time.monotonic() + 4
+        while not predicate() and time.monotonic() < deadline:
+            QTest.qWait(10)
+
+    def test_resumes_forwarding_after_a_temporary_port_conflict(self):
+        occupied = QTcpServer()
+        self.assertTrue(occupied.listen(QHostAddress.LocalHost, 0))
+        self.addCleanup(occupied.close)
+        port = occupied.serverPort()
+        controller = main.LumiPinController.__new__(main.LumiPinController)
+        controller.dock = QObject()
+        controller.execute_command = Mock()
+        with patch.object(main, "LUMIPIN_IPC_PORT", port):
+            with self.assertLogs(main.__name__, level="WARNING"):
+                controller._init_command_listener(True)
+            self.addCleanup(controller.ipc_server.close)
+            self.addCleanup(controller._ipc_retry_timer.stop)
+            self.assertFalse(controller.ipc_server.isListening())
+            self.assertTrue(controller._ipc_retry_timer.isActive())
+            occupied.close()
+            self.wait_until(controller.ipc_server.isListening)
+            self.assertTrue(controller.ipc_server.isListening())
+            self.assertFalse(controller._ipc_retry_timer.isActive())
+
+        client = QTcpSocket()
+        self.addCleanup(client.abort)
+        client.connected.connect(lambda: client.write(b"search\n"))
+        client.connectToHost(QHostAddress.LocalHost, port)
+        self.wait_until(lambda: client.bytesAvailable() > 0)
+        self.assertEqual(bytes(client.readAll()), b"OK\n")
+        controller.execute_command.assert_called_once_with("search")
 
 
 class StartupLogTests(unittest.TestCase):

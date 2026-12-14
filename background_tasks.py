@@ -1,9 +1,71 @@
 """窗口后台任务：取消后丢弃结果，新请求不会被旧请求覆盖。"""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 import threading
 import weakref
-from PyQt5.QtCore import QObject, pyqtSignal
+from PyQt5.QtCore import QCoreApplication, QObject, QRunnable, QThreadPool, Qt, pyqtSignal
 from task_control import TaskCancelled, check_cancelled
+
+
+class _QtWork(QRunnable):
+    def __init__(self, future, work, args):
+        super().__init__()
+        self.future = future
+        self.work = work
+        self.args = args
+
+    def run(self):
+        if not self.future.set_running_or_notify_cancel():
+            return
+        try:
+            result = self.work(*self.args)
+        except BaseException as exc:
+            self.future.set_exception(exc)
+        else:
+            self.future.set_result(result)
+
+
+class _QtExecutor:
+    """字体绘制使用 Qt 管理的线程，保留 LatestTask 的 Future 和取消语义。"""
+
+    def __init__(self):
+        # 由应用统一释放线程，避免关闭一个画布时在 GUI 线程等待其渲染结束。
+        app = QCoreApplication.instance()
+        self._threads = app.findChild(QThreadPool, 'LumiQtTasks', Qt.FindDirectChildrenOnly)
+        if self._threads is None:
+            self._threads = QThreadPool(app)
+            self._threads.setObjectName('LumiQtTasks')
+            self._threads.setMaxThreadCount(2)
+        self._lock = threading.Lock()
+        self._pending = set()
+        self._closed = False
+
+    def submit(self, work, *args):
+        future = Future()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError('任务已关闭')
+            self._pending.add(future)
+            future.add_done_callback(self._forget)
+            self._threads.start(_QtWork(future, work, args))
+        return future
+
+    def _forget(self, future):
+        with self._lock:
+            self._pending.discard(future)
+
+    def shutdown(self, wait=True, *, cancel_futures=False):
+        with self._lock:
+            self._closed = True
+            pending = tuple(self._pending)
+        if cancel_futures:
+            for future in pending:
+                future.cancel()
+        if wait:
+            for future in pending:
+                try:
+                    future.exception()
+                except CancelledError:
+                    pass
 
 
 class LatestTask(QObject):
@@ -12,9 +74,9 @@ class LatestTask(QObject):
     busyChanged = pyqtSignal(bool)
     _completed = pyqtSignal(int, object, object)
 
-    def __init__(self, parent=None, name="LumiTask"):
+    def __init__(self, parent=None, name="LumiTask", *, qt_threads=False):
         super().__init__(parent)
-        self._pool = ThreadPoolExecutor(2, thread_name_prefix=name)
+        self._pool = _QtExecutor() if qt_threads else ThreadPoolExecutor(2, thread_name_prefix=name)
         self._closed = threading.Event()
         self._cancel = threading.Event()
         self._lifetime = {"cancel": self._cancel}

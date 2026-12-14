@@ -2,6 +2,7 @@
 from collections import OrderedDict
 from dataclasses import dataclass
 import math
+import threading
 from PyQt5.QtCore import QBuffer, QIODevice, QObject, QSize, QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import QImage, QImageReader
 from background_tasks import LatestTask
@@ -12,26 +13,46 @@ THUMB_BUDGET = 64 * 1024 * 1024
 DETAIL_BUDGET = 128 * 1024 * 1024
 
 
+class BoardImageReader(QImageReader):
+    # Windows 上预览的 size() 和导出的 read() 同时进入 Qt 曾互相卡住。
+    # 只串行化单次读取，排版、绘制、编码及预览缓存仍独立运行。
+    _lock = threading.Lock()
+
+    def size(self):
+        with self._lock:
+            return super().size()
+
+    def read(self, *args):
+        with self._lock:
+            return super().read(*args)
+
+
 @dataclass(frozen=True)
 class Preview:
     image: QImage
     source_size: QSize
 
 
-def decode_preview(data, side=THUMB_SIDE):
+def read_image(data, side=None):
+    """画布预览与剪贴板贴图共享解码锁和尺寸上限。贴图不指定边长，读原始分辨率。"""
     buffer = QBuffer()
     buffer.setData(data)
     buffer.open(QIODevice.ReadOnly)
-    reader = QImageReader(buffer)
+    reader = BoardImageReader(buffer)
     size = reader.size()
     if not size.isValid() or size.width()*size.height() > 40_000_000:
         raise ValueError('图片尺寸无效或超过 4000 万像素')
-    if max(size.width(), size.height()) > side:
+    if side is not None and max(size.width(), size.height()) > side:
         scaled = size.scaled(side, side, Qt.KeepAspectRatio)
         reader.setScaledSize(QSize(max(1, scaled.width()), max(1, scaled.height())))
     image = reader.read()
     if image.isNull():
         raise ValueError('图片内容损坏')
+    return image, size
+
+
+def decode_preview(data, side=THUMB_SIDE):
+    image, size = read_image(data, side)
     # 统一为可直接绘制的四字节格式，避免 16 位 PNG 脱离像素预算。
     image = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
     return Preview(image, size)
@@ -128,6 +149,18 @@ class DetailCache(QObject):
         self._epoch += 1
         self._requests.clear()
         self._suppressed.clear()
+
+    def discard(self, keys):
+        """释放已无法恢复的图片，不打断其他图片的高清预览。"""
+        for key in keys:
+            self._requests.pop(key, None)
+            self._images.pop(key, None)
+            self._suppressed.discard(key)
+        if self._active and self._active[0] in keys:
+            self.task.cancel()
+            self._active = None
+            if self._requests:
+                self._schedule()
 
     def clear(self):
         self.task.cancel()

@@ -623,21 +623,37 @@ def get_virtual_desktop_rect() -> QRect:
 
 def grab_screen_rect(x: int, y: int, w: int, h: int):
     """
-    使用 GDI BitBlt 抓取任意全局物理坐标矩形（可横跨多块显示器），返回 QImage(Format_RGB32)。
+    使用 GDI BitBlt 抓取任意全局物理坐标矩形。失败时返回空 QImage。
     """
     import numpy as np
     from PyQt5.QtGui import QImage
 
     _init_win32_signatures()
-    w = max(1, int(w))
-    h = max(1, int(h))
+    w, h = int(w), int(h)
+    if w <= 0 or h <= 0:
+        return QImage()
 
     hdc_screen = user32.GetDC(0)
-    hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
-    hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, w, h)
-    old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+    if not hdc_screen:
+        return QImage()
+    hdc_mem = hbmp = None
     try:
-        gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, int(x), int(y), SRCCOPY | CAPTUREBLT)
+        hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+        if not hdc_mem:
+            return QImage()
+        hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, w, h)
+        if not hbmp:
+            return QImage()
+        old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+        if not old_obj:
+            return QImage()
+        try:
+            copied = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, int(x), int(y), SRCCOPY | CAPTUREBLT)
+        finally:
+            # GetDIBits 要求待读位图已经从设备上下文撤选。
+            deselected = gdi32.SelectObject(hdc_mem, old_obj)
+        if not copied or not deselected:
+            return QImage()
 
         bmi = BITMAPINFOHEADER()
         bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
@@ -651,14 +667,16 @@ def grab_screen_rect(x: int, y: int, w: int, h: int):
         ctypes.memmove(bmi_buf, ctypes.byref(bmi), ctypes.sizeof(BITMAPINFOHEADER))
 
         pixels = ctypes.create_string_buffer(w * h * 4)
-        gdi32.GetDIBits(hdc_mem, hbmp, 0, h, pixels, bmi_buf, 0)
+        if gdi32.GetDIBits(hdc_screen, hbmp, 0, h, pixels, bmi_buf, 0) != h:
+            return QImage()
     finally:
-        gdi32.SelectObject(hdc_mem, old_obj)
-        gdi32.DeleteObject(hbmp)
-        gdi32.DeleteDC(hdc_mem)
+        if hdc_mem:
+            gdi32.DeleteDC(hdc_mem)
+        if hbmp:
+            gdi32.DeleteObject(hbmp)
         user32.ReleaseDC(0, hdc_screen)
 
-    arr = np.frombuffer(pixels, dtype=np.uint8).reshape((h, w, 4)).copy()
+    arr = np.frombuffer(pixels, dtype=np.uint8).reshape((h, w, 4))
     arr[:, :, 3] = 255
     img = QImage(arr.data, w, h, w * 4, QImage.Format_RGB32)
     return img.copy()

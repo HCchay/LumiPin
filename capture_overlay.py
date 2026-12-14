@@ -6,18 +6,21 @@ LumiPin 跨显示器截图遮罩、取色放大镜与长截图组件。
 
 import math
 from typing import List, Optional, Tuple
-from PyQt5.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
     QBrush,
     QColor,
     QCursor,
+    QFont,
     QImage,
+    QInputMethodEvent,
     QKeyEvent,
     QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
+    QTextOption,
     QWheelEvent,
 )
 from PyQt5.QtWidgets import (
@@ -27,14 +30,16 @@ from PyQt5.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from actions_bar import ActionsBar, ColorPalette, prewarm_ocr_worker
-from annotation_canvas import AnnotationItem, AnnotationRenderer, apply_shift_constraint
+from annotation_canvas import (AnnotationHistory, AnnotationItem, AnnotationRenderer, apply_shift_constraint, fit_text_annotation,
+                               text_annotation_colors, text_annotation_padding, text_annotation_rect, text_callout_path)
 from config_manager import ConfigManager
-from window_layout import set_dialog_anchor
+from window_layout import set_dialog_anchor, toolbar_positions
 from pro_features import (
     BarcodeDialog,
     HudIconBadge,
@@ -569,6 +574,119 @@ class LongShotDialog(QDialog):
         self.accept()
 
 
+class InlineTextEdit(QTextEdit):
+    """把气泡和文字一起绘制，编辑时覆盖同一区域的截图工具栏。"""
+    compositionChanged = pyqtSignal()
+    returnPressed = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.bubble = QPainterPath()
+        self.bubble_color = QColor()
+        self._preedit = ""
+        self.setAcceptRichText(False)
+        self.setFrameShape(self.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setLineWrapMode(QTextEdit.FixedPixelWidth)
+        self.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self.document().setDocumentMargin(0)
+
+    def text(self):
+        return self.toPlainText()
+
+    def setText(self, value):
+        self.setPlainText(value)
+        self.moveCursor(self.textCursor().End)
+
+    def insert(self, text):
+        self.insertPlainText(text)
+
+    def setCursorPosition(self, position):
+        cursor = self.textCursor()
+        cursor.setPosition(position)
+        self.setTextCursor(cursor)
+
+    def is_composing(self):
+        return bool(self._preedit)
+
+    def inputMethodEvent(self, event):
+        self._preedit = event.preeditString()
+        super().inputMethodEvent(event)
+        self.compositionChanged.emit()
+
+    def display_text(self):
+        if not self._preedit:
+            return self.text()
+        # Qt 光标使用 UTF-16 偏移。拼音只参与尺寸计算，不写入标注。
+        data = self.text().encode('utf-16-le', 'surrogatepass')
+        offset = self.textCursor().position() * 2
+        return data[:offset].decode('utf-16-le', 'replace') + self._preedit + data[offset:].decode('utf-16-le', 'replace')
+
+    def cancel_composition(self):
+        if self.hasFocus():
+            QApplication.inputMethod().reset()
+        if self.is_composing():
+            self.inputMethodEvent(QInputMethodEvent())
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            if not event.isAutoRepeat():
+                if event.modifiers() & Qt.ShiftModifier and not self.is_composing():
+                    self.insertPlainText('\n')
+                else:
+                    self.returnPressed.emit()
+            event.accept()
+            return
+        if event.key() == Qt.Key_Escape or (
+                event.modifiers() & Qt.ControlModifier and event.key() in (Qt.Key_S, Qt.Key_T)):
+            event.ignore()
+            return
+        super().keyPressEvent(event)
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.ControlModifier:
+            self.parentWidget().wheelEvent(event)
+        else:
+            super().wheelEvent(event)
+            event.accept()
+
+    def event(self, event):
+        # QTextEdit 的 paintEvent 仅覆盖文字视口，尖角和内边距在外层绘制。
+        if event.type() == QEvent.Paint and not self.bubble.isEmpty():
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.fillPath(self.bubble, self.bubble_color)
+            painter.end()
+        return super().event(event)
+
+
+class _InlineHint(QWidget):
+    """在文字框上层显示短提示，避免长文本遮住提交失败的原因。"""
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setFont(make_font(13, bold=True))
+        self.hide()
+
+    def show_near(self, editor, area, text):
+        self.resize(self.fontMetrics().horizontalAdvance(text) + S(42), S(38))
+        x = editor.center().x() - self.width() // 2
+        y = editor.top() - self.height() - S(2)
+        if editor.top() - self.height() < area.top():
+            y = editor.bottom() + S(2)
+        self.move(max(area.left(), min(x, area.right() + 1 - self.width())),
+                  max(area.top(), min(y, area.bottom() + 1 - self.height())))
+        self.show()
+        self.raise_()
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        self.parentWidget()._draw_hud_pill(painter, self.rect())
+
+
 class CaptureOverlay(QWidget):
     """
     LumiPin全屏跨显示器截屏与智能框选组件
@@ -632,10 +750,11 @@ class CaptureOverlay(QWidget):
 
         # 标注系统状态
         self.annotations: List[AnnotationItem] = []
-        self.redo_stack: List[AnnotationItem] = []
+        self.annotation_history = AnnotationHistory(self.annotations)
         self.active_item: Optional[AnnotationItem] = None
         self.selected_annotation: Optional[AnnotationItem] = None
         self.moving_annotation: Optional[AnnotationItem] = None
+        self._move_original = None
         self.move_annot_last_pt: QPointF = QPointF()
 
         self.current_tool: str = ""
@@ -644,7 +763,6 @@ class CaptureOverlay(QWidget):
         self.is_filled: bool = False
         self.mosaic_mode: str = "pixelate"
         self.watermark_text: str = self.config.get("Mark.Watermark.Text", "LumiPin 保密水印")
-        self.serial_counter: int = 1
 
         # 浮动 HUD 提示胶囊 (例如滚轮调粗细提示)
         self._hud_text: str = ""
@@ -659,10 +777,13 @@ class CaptureOverlay(QWidget):
         self._cached_crop_rect: QRect = QRect()
 
         # 画布内嵌文字输入框 (对应 Text 工具直写体验)
-        self.inline_text_edit = QLineEdit(self)
+        self.inline_text_edit = InlineTextEdit(self)
         self.inline_text_edit.hide()
+        self.inline_hint = _InlineHint(self)
         self.inline_text_edit.returnPressed.connect(self._commit_inline_text)
-        self.inline_text_edit.editingFinished.connect(self._commit_inline_text)
+        # 调色和切换底色也会暂时移走焦点，只有明确的提交操作才结束编辑。
+        self.inline_text_edit.compositionChanged.connect(self._layout_inline_text)
+        self.inline_text_edit.textChanged.connect(self._layout_inline_text)
         self._text_insert_pt: QPointF = QPointF()
 
         # 悬浮动作栏与二级调色盘
@@ -674,6 +795,7 @@ class CaptureOverlay(QWidget):
 
         palette_colors = self.config.get("Mark.PaletteColors", ["#d84a2f", "#1890ff", "#52c41a"])
         self.palette_bar = ColorPalette(palette_colors, self.current_color, self)
+        self.palette_bar.set_text_background(self.config.get("Mark.TextBackground", "solid"))
         self.palette_bar.hide()
         self.palette_bar.colorChanged.connect(self._on_color_changed)
         self.palette_bar.widthChanged.connect(self._on_width_changed)
@@ -681,6 +803,7 @@ class CaptureOverlay(QWidget):
         self.palette_bar.mosaicModeChanged.connect(self._on_mosaic_mode_changed)
         self.palette_bar.subToolChanged.connect(self._on_sub_tool_changed)
         self.palette_bar.watermarkTextChanged.connect(self._on_watermark_text_changed)
+        self.palette_bar.textBackgroundChanged.connect(self._on_text_background_changed)
 
         # 全屏无边框置顶窗口初始化（横跨所有显示器）
         self.setWindowFlags(
@@ -709,10 +832,15 @@ class CaptureOverlay(QWidget):
     def show_hud(self, text: str, duration_ms: int = 1000) -> None:
         self._hud_text = text
         self._hud_timer.start(duration_ms)
+        if self.inline_text_edit.isVisible():
+            editor = self.inline_text_edit.geometry()
+            area = self._local_monitor_rect_at(editor.center())
+            self.inline_hint.show_near(editor, area if not area.isEmpty() else self.rect(), text)
         self.update()
 
     def _clear_hud(self) -> None:
         self._hud_text = ""
+        self.inline_hint.hide()
         self.update()
 
     def _local_monitor_rect_at(self, local_pt: QPoint) -> QRect:
@@ -875,7 +1003,7 @@ class CaptureOverlay(QWidget):
             self._draw_magnifier_loupe(painter, self.cursor_pos, active_rect)
 
         # 7. 绘制浮动 HUD 胶囊 (如画笔粗细调节提示)
-        if self._hud_text and active_rect and not active_rect.isEmpty():
+        if self._hud_text and not self.inline_hint.isVisible() and active_rect and not active_rect.isEmpty():
             self._draw_hud_pill(painter, active_rect)
 
     def _draw_resize_handles(self, painter: QPainter, rect: QRect, color: QColor) -> None:
@@ -1169,22 +1297,24 @@ class CaptureOverlay(QWidget):
             if delta != 0:
                 step = 1 if delta > 0 else -1
                 self.current_width = max(1, min(24, self.current_width + step))
-                if self.selected_annotation is not None:
-                    self.selected_annotation.width = self.current_width
+                self._on_width_changed(self.current_width)
                 self.palette_bar.set_width_display(self.current_width)
-                self.show_hud(f"线条粗细: {self.current_width} px", 850)
+                self.show_hud(f"字号 {self._inline_font_size()} pt" if self.inline_text_edit.isVisible()
+                              else f"线条粗细: {self.current_width} px", 850)
                 self.update()
                 event.accept()
                 return
         super().wheelEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if self.inline_text_edit.isVisible():
-            self._commit_inline_text()
+        if not self._commit_inline_text():
+            event.accept()
+            return
 
         if event.button() == Qt.RightButton:
             # 右键逻辑：若正在标注或有选中图元则先取消工具，若在 LOCKED 状态则重选区域；若在 HOVER 状态则退出截屏
             if self.state == self.STATE_LOCKED:
+                self._finish_annotation_move()
                 if self.current_tool:
                     self.actions_bar._on_tool_clicked(self.current_tool, False)
                     if self.current_tool in self.actions_bar.tool_buttons:
@@ -1193,8 +1323,7 @@ class CaptureOverlay(QWidget):
                     self.palette_bar.hide()
                     self.update()
                     return
-                self.annotations.clear()
-                self.redo_stack.clear()
+                self.annotation_history.clear()
                 self.selected_annotation = None
                 self.actions_bar.hide()
                 self.palette_bar.hide()
@@ -1227,6 +1356,7 @@ class CaptureOverlay(QWidget):
                         self.selected_annotation = item
                         if not self.current_tool:
                             self.moving_annotation = item
+                            self._move_original = item.clone()
                             self.move_annot_last_pt = local_annot_pt
                             self.setCursor(Qt.SizeAllCursor)
                             self.update()
@@ -1254,7 +1384,7 @@ class CaptureOverlay(QWidget):
                 self.state = self.STATE_SELECTING
                 self.drag_start_pt = pos
                 self.selection_rect = QRect(pos, pos)
-                self.annotations.clear()
+                self.annotation_history.clear()
                 self.selected_annotation = None
                 self.actions_bar.hide()
                 self.palette_bar.hide()
@@ -1378,7 +1508,7 @@ class CaptureOverlay(QWidget):
                 return
 
             if self.moving_annotation is not None:
-                self.moving_annotation = None
+                self._finish_annotation_move(pos)
                 self.update()
                 return
 
@@ -1387,6 +1517,16 @@ class CaptureOverlay(QWidget):
                 self._refresh_crop_cache()
                 self._position_and_show_toolbars()
                 self.update()
+
+    def _finish_annotation_move(self, pos=None):
+        if self.moving_annotation is None:
+            return
+        if pos is not None:
+            delta = QPointF(pos - self.selection_rect.topLeft()) - self.move_annot_last_pt
+            if not delta.isNull():
+                self.moving_annotation.translate(delta.x(), delta.y())
+        self.annotation_history.record_move(self.moving_annotation, self._move_original)
+        self.moving_annotation = self._move_original = None
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.LeftButton and self.state == self.STATE_LOCKED:
@@ -1403,7 +1543,7 @@ class CaptureOverlay(QWidget):
                             ann.text,
                         )
                         if ok:
-                            ann.text = txt.strip()
+                            self.annotation_history.update(ann, text=txt.strip())
                             self.show_hud("已更新箭头标注文字" if ann.text else "已清除箭头文字")
                             self.update()
                         return
@@ -1419,20 +1559,42 @@ class CaptureOverlay(QWidget):
         key = event.key()
         mods = event.modifiers()
 
+        if key in (Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter) and event.isAutoRepeat():
+            event.accept()
+            return
+
+        editor = self.inline_text_edit
+        if editor.isVisible():
+            if key == Qt.Key_Escape:
+                if editor.is_composing():
+                    editor.cancel_composition()
+                    editor.setFocus()
+                else:
+                    editor.hide()
+                    self._clear_hud()
+                    self.setFocus()
+            elif key in (Qt.Key_Return, Qt.Key_Enter):
+                self._commit_inline_text()
+            elif key == Qt.Key_S and mods & Qt.ControlModifier:
+                self._on_action_triggered("save_preview" if mods & Qt.ShiftModifier else "save")
+            elif key == Qt.Key_T and mods & Qt.ControlModifier:
+                self._on_action_triggered("pin")
+            # 不让文字输入框未处理的按键触发 OCR、长截图等单键动作。
+            event.accept()
+            return
+
         if key == Qt.Key_Escape:
             self.close()
             return
 
         if key in (Qt.Key_Return, Qt.Key_Enter) and self.state == self.STATE_LOCKED:
-            if not self.inline_text_edit.isVisible():
-                self._on_action_triggered(self.auto_action or "copy")
+            self._on_action_triggered(self.auto_action or "copy")
             return
 
         # Delete / Backspace 删除当前选中的标注图元
         if key in (Qt.Key_Delete, Qt.Key_Backspace) and self.state == self.STATE_LOCKED:
-            if not self.inline_text_edit.isVisible() and self.selected_annotation in self.annotations:
-                self.annotations.remove(self.selected_annotation)
-                self.redo_stack.append(self.selected_annotation)
+            self._finish_annotation_move()
+            if self.annotation_history.remove(self.selected_annotation):
                 self.selected_annotation = None
                 self.update()
                 return
@@ -1483,7 +1645,7 @@ class CaptureOverlay(QWidget):
             return
 
         # 数字键 1~9 及 M / E 快速切换标注工具
-        if self.state == self.STATE_LOCKED and not self.inline_text_edit.isVisible() and not (mods & Qt.ControlModifier):
+        if self.state == self.STATE_LOCKED and not (mods & Qt.ControlModifier):
             quick_tool_map = {
                 Qt.Key_1: "rect",
                 Qt.Key_2: "ellipse",
@@ -1516,7 +1678,7 @@ class CaptureOverlay(QWidget):
             return
 
         # 扩展功能快捷键：Ctrl+Q 翻译 / Shift+Q 表格识别 / Shift+F 公式识别 / Shift+B 条码识别 / R 屏幕录制
-        if self.state == self.STATE_LOCKED and not self.inline_text_edit.isVisible():
+        if self.state == self.STATE_LOCKED:
             if key == Qt.Key_Q and (mods & Qt.ControlModifier):
                 self._on_action_triggered("translate")
                 return
@@ -1533,9 +1695,9 @@ class CaptureOverlay(QWidget):
                 self._on_action_triggered("record")
                 return
 
-        # Ctrl+Z / Ctrl+Y 撤销与重做
+        # Ctrl+Z 撤销，Ctrl+Shift+Z 或 Ctrl+Y 重做
         if key == Qt.Key_Z and (mods & Qt.ControlModifier):
-            self._on_action_triggered("undo")
+            self._on_action_triggered("redo" if mods & Qt.ShiftModifier else "undo")
             return
         if key == Qt.Key_Y and (mods & Qt.ControlModifier):
             self._on_action_triggered("redo")
@@ -1566,7 +1728,8 @@ class CaptureOverlay(QWidget):
                 WindowSystem.adjust_mouse_by_key(dx, dy)
             elif self.state == self.STATE_LOCKED:
                 if self.selected_annotation is not None:
-                    self.selected_annotation.translate(dx, dy)
+                    self._finish_annotation_move()
+                    self.annotation_history.move(self.selected_annotation, dx, dy)
                 else:
                     self.selection_rect.translate(dx, dy)
                     self._refresh_crop_cache()
@@ -1575,19 +1738,16 @@ class CaptureOverlay(QWidget):
 
     # ================= 标注工具栏定位与绘制逻辑 =================
     def _on_toolbar_dragged(self, delta: QPoint) -> None:
-        """用户通过左侧握把手动拖拽工具栏"""
-        self.actions_bar.move(self.actions_bar.pos() + delta)
-        if self.palette_bar.isVisible():
-            self.palette_bar.move(self.palette_bar.pos() + delta)
+        cursor = self.actions_bar.drag_cursor_position
+        point = self.mapFromGlobal(cursor) if cursor is not None else self.actions_bar.geometry().center() + delta
+        monitor = self._local_monitor_rect_at(point)
+        self._place_toolbars(monitor, requested=self.actions_bar.pos() + delta)
 
     def _position_and_show_toolbars(self) -> None:
         if self.auto_action:
             return
         self.actions_bar.apply_theme()
         self.palette_bar.apply_theme()
-        self.actions_bar.adjustSize()
-        bw = self.actions_bar.width()
-        bh = self.actions_bar.height()
 
         # 以选区右下角所在的物理显示器作为参考边界，避免工具栏被双屏接缝劈成两半
         anchor_pt = QPoint(
@@ -1595,47 +1755,45 @@ class CaptureOverlay(QWidget):
             max(0, min(self.height() - 1, self.selection_rect.bottom())),
         )
         mon_rc = self._local_monitor_rect_at(anchor_pt)
+        if self.current_tool and self.current_tool != "eraser":
+            self.palette_bar.configure_for_tool(self.current_tool)
+        self._place_toolbars(mon_rc)
 
-        tx = self.selection_rect.right() - bw + self.actions_bar.shadow_pad
-        tx = max(mon_rc.left() + S(6), min(tx, mon_rc.right() - bw - S(6)))
-        ty = self.selection_rect.bottom() + S(6)
-
-        # 若当前显示器底部空间不足以容纳主工具栏 + 二级调色栏，放到选区上方或内部右下角
-        if ty + bh + S(52) > mon_rc.bottom():
-            if self.selection_rect.top() - bh - S(52) > mon_rc.top() + S(6):
-                ty = self.selection_rect.top() - bh - S(6)
-            else:
-                ty = self.selection_rect.bottom() - bh - S(10)
-
-        self.actions_bar.move(tx, ty)
+    def _place_toolbars(self, monitor, *, requested=None):
+        margin = S(6)
+        area = (monitor if not monitor.isEmpty() else self.rect()).adjusted(margin, margin, -margin, -margin)
+        self.actions_bar.fit_width(area.width())
+        palette_size = None
+        if self.current_tool and self.current_tool != "eraser":
+            self.palette_bar.fit_width(area.width())
+            palette_size = self.palette_bar.size()
+        main_pos, palette_pos = toolbar_positions(self.selection_rect, area, self.actions_bar.size(), palette_size,
+                                                   requested=requested)
+        self.actions_bar.move(main_pos)
         self.actions_bar.show()
         self.actions_bar.raise_()
 
-        if self.current_tool and self.current_tool != "eraser":
-            self.palette_bar.configure_for_tool(self.current_tool)
-            pw = self.palette_bar.width()
-            px = max(mon_rc.left() + S(6), min(tx + bw - pw, mon_rc.right() - pw - S(6)))
-            py = ty + bh + S(2)
-            if py + self.palette_bar.height() > mon_rc.bottom():
-                py = ty - self.palette_bar.height() - S(2)
-            self.palette_bar.move(px, py)
+        if palette_pos is not None:
+            self.palette_bar.move(palette_pos)
             self.palette_bar.show()
             self.palette_bar.raise_()
         else:
             self.palette_bar.hide()
 
     def _on_tool_selected(self, tool_name: str) -> None:
-        if self.inline_text_edit.isVisible():
-            self._commit_inline_text()
+        if not self._commit_inline_text():
+            self.actions_bar.active_tool = 'text'
+            for name, button in self.actions_bar.tool_buttons.items():
+                button.setChecked(name == 'text')
+            return
 
         # 如果选择的是防伪水印工具，直接添加/切换全图水印图层
         if tool_name == "watermark":
             existing = [a for a in self.annotations if a.tool == "watermark"]
             if existing:
-                for e in existing:
-                    self.annotations.remove(e)
+                self.annotation_history.remove(*existing)
             else:
-                self.annotations.append(
+                self.annotation_history.append(
                     AnnotationItem(
                         tool="watermark",
                         color=self.current_color,
@@ -1669,26 +1827,117 @@ class CaptureOverlay(QWidget):
     def _on_color_changed(self, hex_code: str) -> None:
         self.current_color = hex_code
         if self.selected_annotation is not None:
-            self.selected_annotation.color = hex_code
+            self.annotation_history.update(self.selected_annotation, color=hex_code)
         for a in self.annotations:
             if a.tool == "watermark" and self.current_tool == "watermark":
-                a.color = hex_code
+                self.annotation_history.update(a, color=hex_code)
+        if self.inline_text_edit.isVisible():
+            self._style_inline_text()
+            self._layout_inline_text()
+            self.inline_text_edit.setFocus()
         self.update()
+
+    def _on_text_background_changed(self, mode: str) -> None:
+        if self.selected_annotation is not None and self.selected_annotation.tool == 'text':
+            item = self.selected_annotation
+            changed = item.clone()
+            changed.text_background = mode
+            if not fit_text_annotation(changed, self.selection_rect.size(), editing=True):
+                self.palette_bar.set_text_background(item.text_background)
+                self.show_hud('当前选区放不下这种底色，已保留原样', 1800)
+                return
+            self.annotation_history.update(item, text_background=mode, text_width=changed.text_width,
+                                           start=changed.start, end=changed.end)
+        self.config.set("Mark.TextBackground", mode)
+        if self.inline_text_edit.isVisible():
+            self._style_inline_text()
+            self._layout_inline_text()
+        self._position_and_show_toolbars()
+        if self.inline_text_edit.isVisible():
+            self.inline_text_edit.raise_()
+            self.inline_text_edit.setFocus()
+        self.update()
+
+    def _inline_font_size(self) -> int:
+        return max(14, 12 + self.current_width * 2)
+
+    def _style_inline_text(self) -> None:
+        font_sz = self._inline_font_size()
+        mode = self.palette_bar.text_background
+        foreground, _ = text_annotation_colors(self.current_color, mode)
+        self.inline_text_edit.setStyleSheet(
+            'QTextEdit {background: transparent; border: none; padding: 0;'
+            f'color: {foreground.name()}; font-family: "Microsoft YaHei UI"; font-size: {font_sz}pt; font-weight: bold;'
+            '}'
+        )
+        self.inline_text_edit.setFont(QFont('Microsoft YaHei UI', font_sz, QFont.Bold))
+
+    def _inline_annotation(self, text: str, *, require_fit=False) -> Optional[AnnotationItem]:
+        item = AnnotationItem(
+            tool="text",
+            color=self.current_color,
+            width=self.current_width,
+            start=QPointF(self._text_insert_pt),
+            end=QPointF(self._text_insert_pt),
+            text=text,
+            font_size=self._inline_font_size(),
+            text_background=self.palette_bar.text_background,
+        )
+        fits = fit_text_annotation(item, self.selection_rect.size(), editing=True)
+        return item if fits or not require_fit else None
+
+    def _layout_inline_text(self) -> None:
+        if self.inline_hint.isVisible():
+            self._clear_hud()
+        origin = self.selection_rect.topLeft()
+        editor = self.inline_text_edit
+        item = self._inline_annotation(editor.display_text() or '文字')
+        box = text_annotation_rect(item).translated(QPointF(origin))
+        _, background = text_annotation_colors(item.color, item.text_background)
+        if item.text_background == 'solid':
+            bubble = text_callout_path(box, item.font_size)
+        else:
+            if not background.alpha():
+                # 无底色只在编辑期间补对比，浅色文字也能看清。
+                background, _ = text_annotation_colors(item.color, 'solid')
+                background.setAlpha(235)
+            bubble = QPainterPath()
+            bubble.addRoundedRect(box, 5, 5)
+        extent = bubble.boundingRect().toAlignedRect().intersected(self.selection_rect)
+        editor.bubble = bubble.translated(-extent.x(), -extent.y())
+        editor.bubble_color = background
+        editor.setGeometry(extent)
+        pad_x, pad_y = text_annotation_padding(item)
+        body = box.adjusted(pad_x, pad_y, -pad_x, -pad_y).toAlignedRect().intersected(extent)
+        if not body.isEmpty():
+            editor.setViewportMargins(body.left() - extent.left(), body.top() - extent.top(),
+                                      extent.right() - body.right(), extent.bottom() - body.bottom())
+        else:
+            editor.setViewportMargins(0, 0, 0, 0)
+        editor.setLineWrapColumnOrWidth(item.text_width)
+        editor.ensureCursorVisible()
+        editor.update()
 
     def _on_width_changed(self, width_val: int) -> None:
         self.current_width = width_val
         if self.selected_annotation is not None:
-            self.selected_annotation.width = width_val
+            self.annotation_history.update(self.selected_annotation, width=width_val)
+        if self.inline_text_edit.isVisible():
+            self._style_inline_text()
+            self._layout_inline_text()
+            self.inline_text_edit.setFocus()
         self.update()
 
     def _on_fill_toggled(self, filled: bool) -> None:
         self.is_filled = filled
         if self.selected_annotation is not None and self.selected_annotation.tool in ("rect", "ellipse"):
-            self.selected_annotation.fill = filled
+            self.annotation_history.update(self.selected_annotation, fill=filled)
         self.update()
 
     def _on_mosaic_mode_changed(self, mode: str) -> None:
         self.mosaic_mode = mode
+        if self.palette_bar.isVisible():
+            self._on_toolbar_dragged(QPoint())
         self.update()
 
     def _on_watermark_text_changed(self, text: str) -> None:
@@ -1701,37 +1950,23 @@ class CaptureOverlay(QWidget):
 
     def _start_drawing_annotation(self, local_pt: QPointF) -> None:
         if self.current_tool == "eraser":
-            for i in range(len(self.annotations) - 1, -1, -1):
-                if self.annotations[i].hit_test(local_pt):
-                    removed = self.annotations.pop(i)
-                    if removed == self.selected_annotation:
+            for item in reversed(self.annotations):
+                if item.hit_test(local_pt):
+                    self.annotation_history.remove(item)
+                    if item is self.selected_annotation:
                         self.selected_annotation = None
-                    self.redo_stack.append(removed)
                     self.update()
                     break
             return
 
         if self.current_tool == "text":
+            self.selected_annotation = None
             self._text_insert_pt = local_pt
-            global_in_widget = self.selection_rect.topLeft() + QPoint(int(local_pt.x()), int(local_pt.y()))
-            font_sz = max(13, 12 + self.current_width * 2)
-            self.inline_text_edit.setStyleSheet(
-                f"""
-                QLineEdit {{
-                    background-color: rgba(255, 255, 255, 238);
-                    border: 1.5px dashed {self.current_color};
-                    border-radius: 5px;
-                    padding: 3px 8px;
-                    color: {self.current_color};
-                    font-family: "Microsoft YaHei UI";
-                    font-size: {font_sz}pt;
-                    font-weight: bold;
-                }}
-                """
-            )
+            self._style_inline_text()
             self.inline_text_edit.setText("")
-            self.inline_text_edit.setGeometry(global_in_widget.x(), global_in_widget.y() - 12, S(250), font_sz * 2 + 12)
+            self._layout_inline_text()
             self.inline_text_edit.show()
+            self.inline_text_edit.raise_()
             self.inline_text_edit.setFocus()
             return
 
@@ -1746,7 +1981,7 @@ class CaptureOverlay(QWidget):
             start=local_pt,
             end=local_pt,
             points=[local_pt],
-            serial_num=self.serial_counter if self.current_tool == "serial" else 1,
+            serial_num=self.annotation_history.next_serial() if self.current_tool == "serial" else 1,
             mosaic_mode=self.mosaic_mode,
         )
         self.selected_annotation = None
@@ -1757,44 +1992,42 @@ class CaptureOverlay(QWidget):
             return
         if self.active_item.tool == "eraser":
             return
-        self.active_item.end = local_pt
-        if self.active_item.tool in ("pencil", "marker", "mosaic_brush"):
-            self.active_item.points.append(local_pt)
+        self.active_item.extend_to(local_pt)
         self.update()
 
     def _finish_drawing_annotation(self, local_pt: QPointF) -> None:
         if self.active_item is None:
             return
-        self.active_item.end = local_pt
-        if self.active_item.tool == "serial":
-            self.serial_counter += 1
-        self.annotations.append(self.active_item)
+        self.active_item.extend_to(local_pt)
+        self.annotation_history.append(self.active_item)
         self.selected_annotation = self.active_item
-        self.redo_stack.clear()
         self.active_item = None
         self.update()
 
-    def _commit_inline_text(self) -> None:
-        if not self.inline_text_edit.isVisible():
-            return
-        txt = self.inline_text_edit.text().strip()
-        self.inline_text_edit.hide()
+    def _commit_inline_text(self) -> bool:
+        editor = self.inline_text_edit
+        if not editor.isVisible():
+            return True
+        if editor.is_composing():
+            editor.setFocus()
+            QApplication.inputMethod().commit()
+            if editor.is_composing():
+                self.show_hud("请先确认输入法候选词", 1600)
+                return False
+        txt = editor.text().strip()
         if txt:
-            font_sz = max(14, 12 + self.current_width * 2)
-            item = AnnotationItem(
-                tool="text",
-                color=self.current_color,
-                width=self.current_width,
-                start=self._text_insert_pt,
-                end=self._text_insert_pt,
-                text=txt,
-                font_size=font_sz,
-            )
-            self.annotations.append(item)
+            item = self._inline_annotation(txt, require_fit=True)
+            if item is None:
+                self.show_hud("文字超出选区，请缩短文字或用 Ctrl + 滚轮调小字号", 2400)
+                editor.setFocus()
+                return False
+            self.annotation_history.append(item)
             self.selected_annotation = item
-            self.redo_stack.clear()
-            self.update()
+        editor.hide()
+        self._clear_hud()
+        self.update()
         self.setFocus()
+        return True
 
     def _emit_pinned_pro_image(self, qimg: QImage) -> None:
         if qimg is None or qimg.isNull():
@@ -1804,25 +2037,25 @@ class CaptureOverlay(QWidget):
         self.close()
 
     def _on_action_triggered(self, action_name: str) -> None:
-        if self.inline_text_edit.isVisible():
-            self._commit_inline_text()
+        editor = self.inline_text_edit
+        if editor.isVisible() and action_name in ("undo", "redo"):
+            editor.setFocus()
+            if not editor.is_composing():
+                if action_name == "undo":
+                    editor.undo()
+                else:
+                    editor.redo()
+            return
+        if action_name != "close" and not self._commit_inline_text():
+            return
 
-        if action_name == "undo":
-            if self.annotations:
-                item = self.annotations.pop()
-                if item == self.selected_annotation:
-                    self.selected_annotation = None
-                if item.tool == "serial":
-                    self.serial_counter = max(1, self.serial_counter - 1)
-                self.redo_stack.append(item)
-                self.update()
-        elif action_name == "redo":
-            if self.redo_stack:
-                item = self.redo_stack.pop()
-                if item.tool == "serial":
-                    self.serial_counter = max(self.serial_counter, item.serial_num + 1)
-                self.annotations.append(item)
-                self.selected_annotation = item
+        if action_name in ("undo", "redo"):
+            self._finish_annotation_move()
+            history = self.annotation_history
+            changed, restored = history.undo() if action_name == "undo" else history.redo()
+            if changed:
+                if restored is not None or not any(item is self.selected_annotation for item in self.annotations):
+                    self.selected_annotation = restored
                 self.update()
         elif action_name in ("ocr", "reference", "ai") or (action_name == "translate" and self.auto_action == "translate"):
             if self._ocr_submitted or self.selection_rect.isEmpty():
@@ -1874,9 +2107,8 @@ class CaptureOverlay(QWidget):
             self.actions_bar.hide()
             self.palette_bar.hide()
             self.hide()
-            self.close()
-            QApplication.processEvents()
             self.captureCompleted.emit(crop_img, global_sel, annot_copy, "long_shot")
+            self.close()
         elif action_name in ("pin", "copy", "save"):
             self._refresh_crop_cache()
             global_sel = self.selection_rect.translated(self.screen_geo.topLeft())

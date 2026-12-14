@@ -1,13 +1,17 @@
 """捕获调用来源；只有用户选择需要选区的动作后才临时复制，按序列号保护剪贴板。"""
 import ctypes
 from ctypes import wintypes
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import os
 import time
 from PyQt5.QtCore import QObject, QTimer, QMimeData, pyqtSignal
 from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QApplication
 from background_tasks import LatestTask, check_cancelled
+
+
+FILE_SELECTION_INPUTS = ("selection_files", "selection_optional_files")
+EXPLORER_TAB_CHANGED = "资源管理器标签页已切换，请重新唤出轮盘"
 
 
 class KEYBDINPUT(ctypes.Structure):
@@ -57,6 +61,19 @@ class WindowContext:
     pid: int = 0
     executable: str = ""
     title: str = ""
+    explorer_tab: int = 0
+
+
+def bind_explorer_tab(native, window):
+    """固定本次动作的 Explorer 标签；旧版 Explorer 或无法识别标签时仍使用顶层窗口。"""
+    if window.executable != 'explorer.exe' or window.explorer_tab:
+        return window
+    tab = native.active_explorer_tab(window.hwnd)
+    return replace(window, explorer_tab=tab) if tab else window
+
+
+def explorer_tab_matches(native, window):
+    return not window.explorer_tab or native.active_explorer_tab(window.hwnd) == window.explorer_tab
 
 
 @dataclass
@@ -94,6 +111,7 @@ class WindowsInput:
             ("SendInput", [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int], wintypes.UINT),
             ("FindWindowExW", [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR], wintypes.HWND),
             ("IsWindowVisible", [wintypes.HWND], wintypes.BOOL),
+            ("IsWindowEnabled", [wintypes.HWND], wintypes.BOOL),
         ):
             fn = getattr(u, name)
             fn.argtypes, fn.restype = args, result
@@ -111,8 +129,8 @@ class WindowsInput:
     def foreground(self):
         return int(self.user.GetForegroundWindow() or 0)
 
-    def snapshot(self):
-        hwnd = self.foreground()
+    def snapshot(self, hwnd=None):
+        hwnd = self.foreground() if hwnd is None else int(hwnd)
         pid = self.pid(hwnd)
         if (hwnd, pid) != self._last_identity:
             self._last_identity, self._last_exe = (hwnd, pid), ""
@@ -128,8 +146,35 @@ class WindowsInput:
         self.user.GetWindowTextW(hwnd, title, 512)
         return WindowContext(hwnd, pid, self._last_exe, title.value)
 
+    def photoshop_window(self):
+        """只选择已运行的 PS 主窗口；多个实例时拒绝猜测 COM 将连接哪一个。"""
+        windows = []
+        hwnd = 0
+        for _ in range(64):
+            hwnd = int(self.user.FindWindowExW(0, hwnd, 'Photoshop', None) or 0)
+            if not hwnd:
+                break
+            window = self.snapshot(hwnd)
+            if window.executable == 'photoshop.exe' and self.user.IsWindowVisible(hwnd):
+                windows.append(window)
+        if not windows:
+            raise ValueError('请先打开 Photoshop 和要置入图片的文档')
+        if len({window.pid for window in windows}) != 1:
+            raise ValueError('检测到多个 Photoshop 实例，请只保留一个实例后重试')
+        return windows[0]
+
     def valid(self, window):
         return bool(window.hwnd and self.user.IsWindow(window.hwnd) and self.pid(window.hwnd) == window.pid)
+
+    def shares_root_owner(self, window, hwnd):
+        """同一程序的独立顶层窗口也要分别处理，只接纳具有同一所有者的弹窗。"""
+        if not hwnd or not self.valid(window) or self.pid(hwnd) != window.pid:
+            return False
+        root_owner = self.user.GetAncestor(window.hwnd, 3)  # GA_ROOTOWNER
+        return bool(root_owner and root_owner == self.user.GetAncestor(hwnd, 3))
+
+    def enabled(self, window):
+        return bool(self.user.IsWindowEnabled(window.hwnd))
 
     def restore(self, window):
         if not self.valid(window):
@@ -257,6 +302,9 @@ class WindowsInput:
             return None
         import pythoncom
         check_cancelled(cancel)
+        window = bind_explorer_tab(self, window)
+        if not explorer_tab_matches(self, window):
+            return None
         pythoncom.CoInitialize()
         try:
             # COM 对象都在辅助方法里创建，随方法返回一起释放，早于 CoUninitialize。
@@ -264,7 +312,7 @@ class WindowsInput:
         finally:
             pythoncom.CoUninitialize()
         check_cancelled(cancel)
-        return paths
+        return paths if explorer_tab_matches(self, window) else None
 
     def _explorer_selection(self, window, cancel):
         """在已初始化 COM 的线程里读取来源窗口的选中项；取消时直接返回，不在这里抛出异常。"""
@@ -279,9 +327,9 @@ class WindowsInput:
                         views.append(view)
                 except errors:
                     continue  # 已关闭窗口的残留条目读取 HWND 会报错，跳过即可。
-            if len(views) > 1:
-                # Win11 多标签共用同一个顶层窗口，按当前可见的标签找出对应视图。
-                views = self._active_tab_views(window.hwnd, views)
+            if window.explorer_tab:
+                # 每个标签页共用顶层句柄。即使 COM 暂时只枚举到一个视图，也要确认它属于来源标签。
+                views = self._tab_views(window.explorer_tab, views)
             if len(views) != 1:
                 return None  # 认不准是哪个标签时交给来源窗口复制，不拼接其他标签的选区。
             items = views[0].Document.SelectedItems()
@@ -297,11 +345,8 @@ class WindowsInput:
         except errors:
             return None
 
-    def _active_tab_views(self, hwnd, views):
-        """多标签窗口：只保留当前可见标签对应的视图（IShellBrowser 窗口与可见标签一致）。"""
-        active = self._active_explorer_tab(hwnd)
-        if not active:
-            return []
+    def _tab_views(self, tab, views):
+        """按 IShellBrowser 的窗口句柄匹配本次动作的来源标签。"""
         import pythoncom
         from win32com.shell import shell
         matched = []
@@ -309,13 +354,13 @@ class WindowsInput:
             try:
                 browser = view._oleobj_.QueryInterface(pythoncom.IID_IServiceProvider).QueryService(
                     shell.IID_IShellBrowser, shell.IID_IShellBrowser)
-                if int(browser.GetWindow()) == active:
+                if int(browser.GetWindow()) == tab:
                     matched.append(view)
             except (pythoncom.com_error, AttributeError, TypeError, ValueError):
                 continue
         return matched
 
-    def _active_explorer_tab(self, hwnd):
+    def active_explorer_tab(self, hwnd):
         """返回顶层窗口里唯一可见的 ShellTabWindowClass 子窗口；找不到或不唯一时返回 0。"""
         if not hwnd:
             return 0
@@ -367,10 +412,14 @@ class SelectionCapture(QObject):
         if window.executable in self.TERMINALS:
             self.ready.emit(ActionContext(window, source='selection'))
             return  # 搜索允许没有选区；终端不发送 Ctrl+C，以免中断命令。
+        if kind in FILE_SELECTION_INPUTS:
+            window = bind_explorer_tab(self.native, window)
         self.window, self.kind = window, kind
         self.active, self.sent = True, False
+        if not self._check_source():
+            return
         self.deadline = time.monotonic() + 1.2
-        if kind in ("selection_files", "selection_optional_files") and hasattr(self.native, "selected_files"):
+        if kind in FILE_SELECTION_INPUTS and hasattr(self.native, "selected_files"):
             if self.file_task is None:
                 self.file_task = LatestTask(self, "LumiFileSelection")
                 self.file_task.succeeded.connect(self._files_ready)
@@ -381,10 +430,7 @@ class SelectionCapture(QObject):
         self._poll()
 
     def _files_ready(self, files):
-        if not self.active:
-            return
-        if not self.native.valid(self.window) or self.native.foreground() != self.window.hwnd:
-            self._fail("原窗口已切换，已停止获取选区")
+        if not self.active or not self._check_source():
             return
         if files is None:
             self.deadline = time.monotonic() + 1.2
@@ -401,10 +447,7 @@ class SelectionCapture(QObject):
             self.ready.emit(ActionContext(self.window, files=tuple(files), source="selection"))
 
     def _poll(self):
-        if not self.active:
-            return
-        if not self.native.valid(self.window) or self.native.foreground() != self.window.hwnd:
-            self._fail("原窗口已切换，已停止获取选区")
+        if not self.active or not self._check_source():
             return
         if not self.sent:
             if self.native.modifiers_down():
@@ -420,6 +463,8 @@ class SelectionCapture(QObject):
                 if old.hasImage():
                     self.original.setImageData(cb.image())
             self.sequence = self.native.clipboard_sequence()
+            if self.window.explorer_tab and not self._check_source():
+                return
             try:
                 if self.kind == "selection_unity_paths":
                     from unity_actions import copy_asset_paths
@@ -468,8 +513,10 @@ class SelectionCapture(QObject):
                     return  # 飞书可能先发布剪贴板格式，再由辅助进程补上选中文字。
                 result = ActionContext(self.window, text=text)
             else:
-                result = clipboard_context(self.window, files_only=self.kind in ("selection_files", "selection_optional_files"))
-            if self.kind in ("selection_files", "selection_optional_files") and not result.files and time.monotonic() < self.deadline:
+                result = clipboard_context(self.window, files_only=self.kind in FILE_SELECTION_INPUTS)
+            if self.window.explorer_tab and not self._check_source():
+                return
+            if self.kind in FILE_SELECTION_INPUTS and not result.files and time.monotonic() < self.deadline:
                 return  # Explorer 延迟发布文件列表时，等待完整数据，不把第一帧空数据当成失败。
             result.source = "selection"
             self.active = False
@@ -492,6 +539,15 @@ class SelectionCapture(QObject):
                 self.ready.emit(ActionContext(self.window, source='selection'))
             else:
                 self._fail("未取得新的复制内容，请先选择内容或使用剪贴板动作")
+
+    def _check_source(self):
+        if not self.native.valid(self.window) or self.native.foreground() != self.window.hwnd:
+            self._fail("原窗口已切换，已停止获取选区")
+            return False
+        if self.kind in FILE_SELECTION_INPUTS and not explorer_tab_matches(self.native, self.window):
+            self._fail(EXPLORER_TAB_CHANGED)
+            return False
+        return True
 
     def _fail(self, message):
         self.cancel()

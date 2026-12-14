@@ -46,8 +46,10 @@ ACTIONS = (
     Action("explorer.paths", "复制文件路径", "copy", "paths", "paths", "selection_files", "explorer", "当前选中文件"),
     Action("explorer.names", "复制文件名称", "copy", "paths", "names", "selection_files", "explorer", "当前选中文件"),
     Action("explorer.rename", "批量重命名", "text", "rename_files", input="selection_files", profile="explorer", hint="预览后应用 · 可撤销", keywords="piliang chongmingming"),
-    Action("explorer.pin", "选中图片贴图", "pin", "pin_file", input="selection_files", profile="explorer", hint="一次处理一张图片"),
+    Action("explorer.group", "移入新文件夹", "save", "group_files", input="selection_files", profile="explorer", hint="将选中项移入同目录下的新文件夹"),
+    Action("explorer.pin", "选中图片贴图", "pin", "pin_file", input="selection_files", profile="explorer", hint="多选图片自动排开"),
     Action("explorer.photoshop", "用 Photoshop 打开", "palette", "open_photoshop", input="selection_files", profile="explorer", hint="支持多选文件", keywords="ps dakai"),
+    Action("explorer.photoshop_place", "置入当前 PS", "paste_pin", "place_photoshop", input="selection_files", profile="explorer", hint="选中图片 → 当前文档 · 嵌入智能对象 · 支持多选", keywords="ps zhiru tupian zhineng duixiang place"),
     Action("explorer.video_gif", "视频转 GIF", "gif", "video_gif", input="selection_files", profile="explorer", hint="支持多选 · 后台转换", keywords="shipin dongtu gif"),
     Action("explorer.video_merge", "视频拼接", "video_merge", "video_merge", input="selection_optional_files", profile="explorer", hint="首尾无缝合成 · 同屏对比 · 支持调序", keywords="shipin pinjie hebing hecheng concat merge"),
     Action("explorer.spine_export", "Spine 单页导出", "save", "spine_export", input="selection_files", profile="explorer", hint="Spine 3.8.84 · 多骨架共用单页", keywords="spine daochu atlas"),
@@ -56,7 +58,10 @@ ACTIONS = (
     Action("photoshop.undo", "撤销一步", "undo", "keys", "Ctrl+Z", profile="photoshop", hint="Ctrl+Z", keywords="chexiao"),
     Action("photoshop.transform", "自由变换", "rect", "keys", "Ctrl+T", profile="photoshop", hint="Ctrl+T", keywords="ziyou bianhuan"),
     Action("photoshop.clear_guides", "清除参考线", "eraser", "photoshop", "clear_guides", profile="photoshop", hint="当前文档 · 可撤销", keywords="qingchu cankaoxian guides"),
+    Action("photoshop.convert_smart_object", "转为智能对象", "copy", "photoshop", "convert_smart_object", profile="photoshop", hint="选中图层逐个转换 · 整批可撤销", keywords="zhuanwei zhineng duixiang convert smart object"),
+    Action("photoshop.rasterize_layers", "栅格化图层", "rect", "photoshop", "rasterize_layers", profile="photoshop", hint="选中图层分别栅格化 · 整批可撤销", keywords="格栅化 shangehua zhagehua geshanhua rasterize pixel layer"),
     Action("photoshop.toggle_backdrop", "切换深灰/透明底", "ps_backdrop", "photoshop", "toggle_backdrop", profile="photoshop", hint="深灰 #333333 ↔ 透明棋盘格 · 不改图层", keywords="beijing shenhui touming qipange background dark gray transparent backdrop"),
+    Action("photoshop.remove_black", "图层去黑", "eraser", "photoshop", "remove_black", profile="photoshop", hint="黑底转透明 · 保留原图层 · 可撤销", keywords="quhei heidi touming unmult black to alpha"),
     Action("photoshop.rename_layers", "批量命名", "text", "photoshop", "rename_layers", profile="photoshop", hint="选中图层 · 编号、前后缀和替换 · 可撤销", keywords="piliang mingming chongmingming layer rename"),
     Action("photoshop.export_png", "导出 PNG", "save", "photoshop", "export_png", profile="photoshop", hint="当前画布 · 透明背景 · 自动编号", keywords="daochu png huabu export"),
     Action("photoshop.place_psd", "置入文件", "paste_pin", "photoshop", "place_psd", profile="photoshop", hint="PSD / PSB / PNG 等 · 嵌入智能对象 · 可撤销", keywords="zhiru wenjian psd psb png jpg jpeg tif tiff zhineng duixiang place smart object"),
@@ -73,7 +78,7 @@ ACTIONS = (
 class SelectionTraits:
     """资源管理器选区的类型摘要，后台读取选区后生成，决定轮盘显示哪些资源管理器入口。"""
     count: int = 0              # 选中项数量（含文件夹）
-    single_image: bool = False  # 只选了一张 Qt 能读取的图片
+    only_images: bool = False  # 仅选中了 Qt 支持的图片文件
     photoshop: bool = False     # 全部是文件，且至少一项是 Photoshop 能打开的格式
     video: bool = False         # 至少一项是视频文件
     spine: bool = False         # 至少一项是 .spine 工程文件
@@ -88,8 +93,10 @@ PENDING_SELECTION = SelectionTraits(pending=True)
 SELECTION_RULES = {
     "paths": lambda s: s.count > 0,
     "rename_files": lambda s: s.count > 0,
-    "pin_file": lambda s: s.single_image,
+    "group_files": lambda s: s.count > 1,
+    "pin_file": lambda s: s.only_images,
     "open_photoshop": lambda s: s.photoshop,
+    "place_photoshop": lambda s: s.photoshop,
     "video_gif": lambda s: s.video,
     "video_merge": lambda s: s.video,
     "spine_export": lambda s: s.spine,

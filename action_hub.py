@@ -5,9 +5,11 @@ from pathlib import Path
 import threading
 import time
 from PyQt5.QtCore import QObject, QPoint, QTimer, Qt, QEvent, pyqtSignal
-from PyQt5.QtGui import QImage, QCursor, QImageReader
+from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QApplication, QWidget
-from action_context import WindowsInput, WindowContext, ActionContext, SelectionCapture, clipboard_context
+from action_context import (EXPLORER_TAB_CHANGED, FILE_SELECTION_INPUTS, ActionContext, SelectionCapture,
+                            WindowsInput, WindowContext, bind_explorer_tab, clipboard_context,
+                            explorer_tab_matches)
 from action_registry import (ActionRegistry, EXECUTABLES, PENDING_SELECTION, SelectionTraits,
                              selection_allows, transform_text)
 from action_mouse import PanelMouseHook
@@ -15,6 +17,8 @@ from action_panel import ActionPanel, ActionTextResult
 from action_settings import action_settings, background_path
 from foreground_events import ForegroundEvents
 from background_tasks import LatestTask
+from clipboard_images import clipboard_pin_input, file_pin_input, image_suffixes as pin_image_suffixes
+from photoshop_protocol import UNCERTAIN
 from photoshop_worker import run_photoshop_action
 from ui_theme import S
 
@@ -51,8 +55,15 @@ def classify_selection(paths, image_suffixes, cancel=None):
             spine = spine or path.is_file()
         elif not spine_data:
             spine_data = is_spine_data_path(path)
-    single_image = len(items) == 1 and items[0].suffix.lower() in image_suffixes and items[0].is_file()
-    return SelectionTraits(count=len(items), single_image=single_image, photoshop=photoshop,
+    only_images = bool(items) and all(p.suffix.lower() in image_suffixes for p in items)
+    if only_images and not photoshop:
+        # Photoshop 分支已经检查过整批文件时，不再访问一次磁盘。
+        for path in items:
+            check_cancelled(cancel)
+            if not path.is_file():
+                only_images = False
+                break
+    return SelectionTraits(count=len(items), only_images=only_images, photoshop=photoshop,
                            video=video, spine=spine, spine_data=spine_data)
 
 
@@ -60,7 +71,7 @@ class ActionHub(QObject):
     # 看门狗时限：读取 Explorer 选区（COM）与 Photoshop / 文字处理等后台动作卡住时自动取消。
     SELECTION_TIMEOUT_MS = 5000
     WORKER_TIMEOUT_MS = 30000
-    # 轮盘不抢焦点后，唤出瞬间前台还可能变化（热键松开、来源程序切换子窗口），这段时间内只更新基准窗口。
+    # 唤出瞬间允许同一来源窗口的弹窗切换，切到其他独立窗口仍立即收起。
     FOREGROUND_GRACE_S = 0.6
     # 前几次唤出把来源窗口与前台变化写进日志（info），确认没有把前台从原程序切走；之后降为 debug。
     PRESENT_INFO_LOGS = 5
@@ -96,7 +107,6 @@ class ActionHub(QObject):
         self._reveal_timer.setSingleShot(True)
         self._reveal_timer.timeout.connect(self._reveal_timeout)
         self._selection_generation = 0
-        self._image_suffix_cache = None
         # 选区读取的耗时日志：已记录次数、开始读取的时刻、开始读取到轮盘显示（仍透明）所用时间、是否已超时先显现。
         self._selection_logs = 0
         self._selection_started = 0.0
@@ -134,7 +144,7 @@ class ActionHub(QObject):
         self.panel.retryRequested.connect(self.retry)
         self.panel.settingsRequested.connect(self.open_settings)
         self.selection.ready.connect(self._execute)
-        self.selection.failed.connect(self._failed)
+        self.selection.failed.connect(self._selection_failed)
         self.mouseOpened.connect(self._mouse_open)
         self.mouseReleased.connect(self._mouse_release)
         self.mouseFailed.connect(lambda text: controller.hud_toast.show_toast("动作台", text, duration_ms=4000))
@@ -221,17 +231,18 @@ class ActionHub(QObject):
         menu = panel._menu
         # effectiveWinId 只读取已有的原生句柄，不会像 winId 那样顺带创建窗口（PyQt5 没有 internalWinId）。
         try:
-            menu_id = int(menu.effectiveWinId()) if menu is not None else 0
+            menu_id = int(menu.effectiveWinId() or 0) if menu is not None else 0
         except RuntimeError:  # 菜单已被删除
             menu_id = 0
         # 来源窗口重新回到前台（例如中途短暂切到别处又切回来）同样视为没有离开。
-        allowed = {self._present_foreground, int(self.source.hwnd or 0), int(panel.effectiveWinId()), menu_id}
+        allowed = {self._present_foreground, int(self.source.hwnd or 0), int(panel.effectiveWinId() or 0), menu_id}
         if foreground in allowed:
             if self._nav_paused:
                 self._nav_paused = False
                 panel.set_navigation(True)
             return
-        if time.monotonic()-self._present_at < self.FOREGROUND_GRACE_S:
+        if (time.monotonic()-self._present_at < self.FOREGROUND_GRACE_S
+                and self.native.shares_root_owner(self.source, foreground)):
             self._present_foreground = foreground
             return
         if panel.busy:
@@ -287,7 +298,7 @@ class ActionHub(QObject):
         start = time.perf_counter()
         window = window or self.native.snapshot()
         if window.hwnd and window.pid != os.getpid():
-            self.source = window
+            self.source = bind_explorer_tab(self.native, window)
         # 唤出不读取可能昂贵的延迟渲染剪贴板；选择相关动作时再取快照。
         self.context = ActionContext(self.source)
         self._visibility_task.cancel()
@@ -302,7 +313,7 @@ class ActionHub(QObject):
         # 资源管理器：先在后台开始读选区（与玻璃截图同时进行），轮盘显示后保持透明，
         # 读到结果或等满 REVEAL_WAIT_MS 再显现，避免入口先出现又消失。
         reading = self._check_selection_visibility()
-        self._present(point, mouse, hold=reading)
+        self._present(point, mouse, hold=reading, opening_hwnd=window.hwnd)
         if reading:
             self._selection_present_ms = (time.perf_counter()-self._selection_started)*1000
             self._reveal_timer.start(max(0, round(self.REVEAL_WAIT_MS-self._selection_present_ms)))
@@ -314,7 +325,7 @@ class ActionHub(QObject):
         reader = getattr(self.native, 'selected_files', None)
         if window.executable != 'explorer.exe' or reader is None:
             return False
-        generation, suffixes = self._selection_generation, self._image_suffixes()
+        generation, suffixes = self._selection_generation, pin_image_suffixes()
         def inspect(cancel):
             started = time.perf_counter()
             paths = reader(window, cancel)
@@ -329,21 +340,13 @@ class ActionHub(QObject):
         self._visibility_timer.start()
         return True
 
-    def _image_suffixes(self):
-        # 在主线程查询一次 Qt 支持的图片格式并缓存；后台线程只读取这份扩展名集合。
-        if self._image_suffix_cache is None:
-            formats = QImageReader.supportedImageFormats()
-            suffixes = {'.' + f.data().decode('ascii', 'ignore').lower() for f in formats}
-            self._image_suffix_cache = frozenset(suffixes | {'.jfif', '.jpe'})
-        return self._image_suffix_cache
-
     def _prewarm_selection(self):
         """在后台预加载读取选区要用的组件（pywin32 的 COM 模块、Shell.Application 和分类用到的模块），
         第一次在资源管理器唤出时少等约 90 ms。只创建 Shell 对象，不枚举也不访问任何资源管理器窗口。"""
         if self.closed:
             return
         prewarm = getattr(self.native, 'prewarm_selection', None)
-        suffixes = self._image_suffixes()  # Qt 图片格式只能在主线程查询，这里顺带缓存。
+        suffixes = pin_image_suffixes()  # Qt 图片格式只能在主线程查询，这里顺带缓存。
         def run():
             started = time.perf_counter()
             try:
@@ -357,13 +360,14 @@ class ActionHub(QObject):
         threading.Thread(target=run, name="LumiSelectionPrewarm", daemon=True).start()
 
     def _selection_visibility_ready(self, result):
-        self._visibility_timer.stop()
         generation, selection, timing = result
         if not self.closed and generation == self._selection_generation:
+            self._visibility_timer.stop()
             self._reveal_timer.stop()
             self._log_selection(timing)
             # 还没显现时直接换成最终入口再显现；已超时先显现的，入口淡入淡出更新。
-            self.panel.update_selection(selection)
+            if explorer_tab_matches(self.native, self.source):
+                self.panel.update_selection(selection)
             self.panel.release_reveal()
 
     def _selection_visibility_failed(self, message):
@@ -410,20 +414,27 @@ class ActionHub(QObject):
 
     def _selection_unknown(self):
         # 读取失败或超时按未知处理，补齐全部入口，不让入口因为读不到选区而消失。
-        if not self.closed and self.panel.selection == PENDING_SELECTION:
+        if (not self.closed and self.panel.selection == PENDING_SELECTION
+                and explorer_tab_matches(self.native, self.source)):
             self.panel.update_selection(None)
 
-    def _present(self, point=None, mouse=False, hold=False):
+    def _present(self, point=None, mouse=False, hold=False, *, opening_hwnd=0):
         profile = EXECUTABLES.get(self.source.executable, "general")
         before = self._foreground()
+        exe = self.source.executable.casefold()
+        spine = exe == "spine.exe" or exe.startswith("spine-")
+        graphics = exe in ("mumunxdevice.exe", "callofdragons.exe")
+        if spine and self._native_panel() and before == self.source.hwnd:
+            graphics = self.native.covers_monitor(self.source.hwnd)
+        self.panel.graphics_source = self.source.hwnd if graphics and before == self.source.hwnd else 0
         self.panel.present(profile, self.settings["order"], self.settings["favorites"], point, mouse, hold=hold)
         # 轮盘不再抢前台焦点（全屏程序失焦会闪一下），按键改由面板的导航热键接收。
         self._present_at = time.monotonic()
-        self._present_foreground = self._foreground()
+        self._present_foreground = opening_hwnd or before
         self._nav_paused = False
         self.mouse.panel_visible = True
         self.mouse.wheel_target = self._wheel_target()
-        self._log_present(before)
+        self._log_present(before, self._foreground())
 
     def _wheel_target(self):
         """系统没有开启“滚轮发给鼠标下的窗口”时，由鼠标钩子把落在轮盘上的滚轮转交给轮盘。"""
@@ -436,15 +447,17 @@ class ActionHub(QObject):
             routing = None
         return 0 if routing == 2 else int(self.panel.winId())
 
-    def _log_present(self, before):
+    def _log_present(self, before, after):
         """前几次唤出记录来源窗口与前台变化（info），用于确认轮盘没有把前台从原程序切走；之后降为 debug。"""
         if not self._native_panel():
             return
-        level = logging.INFO if self._present_logs < self.PRESENT_INFO_LOGS else logging.DEBUG
+        source = self.source
+        # 普通唤出日志限量；排查全屏兼容时仍要能看到目标程序的尝试。
+        fullscreen_probe = bool(self.panel.graphics_source) or source.executable.startswith("spine")
+        level = logging.INFO if fullscreen_probe or self._present_logs < self.PRESENT_INFO_LOGS else logging.DEBUG
         self._present_logs += 1
         if not log.isEnabledFor(level):
             return
-        source, after = self.source, self._present_foreground
         try:
             reader = getattr(self.native, "window_class", None)
             window_class = reader(source.hwnd) if reader else ""
@@ -462,9 +475,9 @@ class ActionHub(QObject):
             if self.closed:
                 return
             now = self._foreground()
-            log.log(level, "轮盘唤出 300 ms 后：前台 0x%X（%s），轮盘%s", now,
+            log.log(level, "轮盘唤出 300 ms 后：前台 0x%X（%s），轮盘%s，透明度 %.2f", now,
                     "与唤出前一致" if now == before else "与唤出前不同",
-                    "仍在显示" if self.panel.isVisible() else "已收起")
+                    "仍在显示" if self.panel.isVisible() else "已收起", self.panel.windowOpacity())
         except Exception:  # noqa: BLE001  定时回调里的异常不能拖垮常驻进程
             pass
 
@@ -472,9 +485,17 @@ class ActionHub(QObject):
         if self.closed or self._blocked() or self.panel.busy:
             return
         point = QPoint(*point)
-        if self.panel.isVisible():
+        visible = self.panel.isVisible()
+        panel_hwnd = int(self.panel.effectiveWinId() or 0) if visible else 0
+        if self._native_panel() and window.hwnd and window.pid != os.getpid():
+            foreground = self._foreground()
+            if (foreground and foreground not in (window.hwnd, panel_hwnd)
+                    and not self.native.shares_root_owner(window, foreground)):
+                return  # 忽略排队期间已经切到其他程序的鼠标事件。
+        if visible:
             # 原地再次按下仍可收起；换位置只需一次按下即可替换旧轮盘。
-            if (point-self.panel._opening_point).manhattanLength() < S(12):
+            same_target = window.hwnd in (self.source.hwnd, self._present_foreground, panel_hwnd)
+            if same_target and (point-self.panel._opening_point).manhattanLength() < S(12):
                 self.panel.dismiss(True)
                 return
             # 右键菜单是独立的 Tool 窗口（isAncestorOf 判断不到），交给面板关闭。
@@ -541,8 +562,14 @@ class ActionHub(QObject):
     def run(self, action_id):
         if self.closed or self.panel.busy or action_id not in self.registry.actions:
             return
+        if self.panel.isVisible():
+            self._guard_foreground()
+            if not self.panel.isVisible():
+                return
         action = self.registry.resolve(action_id, EXECUTABLES.get(self.source.executable, 'general'))
         if action.profile not in ("general", EXECUTABLES.get(self.source.executable, "general")):
+            return
+        if not self._check_action_tab(action):
             return
         # 与轮盘显示规则一致：没显示的资源管理器入口不执行；读取选区期间只放行通用文件入口。
         if not selection_allows(action, self.panel.selection):
@@ -561,7 +588,7 @@ class ActionHub(QObject):
         if action.input.startswith("selection_"):
             self.selection.start(self.source, action.input)
         else:
-            if action.input.startswith("clipboard"):
+            if action.input.startswith("clipboard") and action.kind != "pin":
                 self.context = clipboard_context(self.source)
             # 鼠标/键盘来源窗口不再被面板抢焦点；纯剪贴板动作无需强制激活。
             self._execute(self.context)
@@ -607,7 +634,10 @@ class ActionHub(QObject):
                 status = {
                     'export_png': '正在导出 PNG…',
                     'place_psd': '请选择要置入的文件…',
+                    'convert_smart_object': '正在将选中图层转为智能对象…',
+                    'rasterize_layers': '正在栅格化选中图层…',
                     'toggle_backdrop': '正在切换画布背景显示…',
+                    'remove_black': '正在将图层黑底转为透明…',
                     'rename_layers': '正在读取选中图层并打开命名预览…',
                     'import_shortcuts': '正在导入快捷键预设…',
                     'export_shortcuts': '正在获取当前快捷键预设…',
@@ -633,9 +663,21 @@ class ActionHub(QObject):
                 dialog = TranslateDialog(context.image, initial_text=context.text if context.image.isNull() else "",
                                          config=self.controller.config)
                 self._show_dialog(dialog)
-            elif action.kind == "pin":
-                self._pin_context(context)
-                self._done("已创建贴图")
+            elif action.kind in ("pin", "pin_file"):
+                # 与 F2 共用输入快照。重试时重新读取，避免把旧位图当作这次的 PNG。
+                source = (file_pin_input(context.files) if action.kind == "pin_file"
+                          else clipboard_pin_input(QApplication.clipboard()))
+                if source is None:
+                    raise ValueError("剪贴板中没有图片或文字")
+                if source.text:
+                    from pin_window import PinWindow
+                    pin = PinWindow.create_from_text(source.text, self.panel._opening_point, self.controller.config)
+                    self.controller._register_pin(pin)
+                    self._done("已创建贴图")
+                else:
+                    self.panel.set_busy(True, "正在读取图片…")
+                    self.worker.start(source.load_images)
+                    self._watchdog.start(self.WORKER_TIMEOUT_MS)
             elif action.kind == "unity_paths":
                 from unity_actions import valid_asset_paths
                 paths = valid_asset_paths(context.text)
@@ -648,12 +690,13 @@ class ActionHub(QObject):
                     raise ValueError("没有选中文件")
                 QApplication.clipboard().setText(text)
                 self._done(f"已复制 {len(paths)} 个文件的" + ("名称" if action.value == "names" else "路径"))
-            elif action.kind == "pin_file":
-                if len(context.files) != 1:
-                    raise ValueError("请只选择一张图片，再重新唤出面板")
-                if not self.controller.pin_from_file(context.files[0]):
-                    raise ValueError("选中文件不是可读取的图片")
-                self._done("已将图片贴到屏幕")
+            elif action.kind == "place_photoshop":
+                target = self.native.photoshop_window()
+                # 文件路径经 COM 直接置入，不依赖前台键盘焦点；Windows 拒绝激活也不应阻断。
+                sources = tuple(context.files)
+                self.panel.set_busy(True, '正在置入当前 PS 文档…')
+                self._watchdog.stop()
+                self.worker.start(lambda cancel: run_photoshop_action('place_files', target, self.native, cancel, sources=sources))
             elif action.kind == "open_photoshop":
                 from explorer_actions import open_in_photoshop
                 self.panel.set_busy(True, "正在交给 Photoshop 打开…")
@@ -661,8 +704,13 @@ class ActionHub(QObject):
                 self._watchdog.start(self.WORKER_TIMEOUT_MS)
             elif action.kind in CONVERSIONS:
                 self.show_conversion(CONVERSIONS[action.kind], context.files)
+            elif action.kind == "group_files":
+                from group_files import group_files
+                self._watchdog.stop()  # 已取得选区，移动与回退需要等到实际结束。
+                self.panel.set_busy(True, "正在移动选中项…")
+                self.worker.start(lambda cancel: group_files(context.files, cancel))
             elif action.kind == "rename_files":
-                from window_layout import set_dialog_anchor, fit_dialog_to_screen
+                from window_layout import set_dialog_anchor
                 from PyQt5.QtCore import QRect
                 anchor = QRect(self.panel._opening_point.x(), self.panel._opening_point.y(), 1, 1)
                 if self._rename_dialog is None:
@@ -675,7 +723,7 @@ class ActionHub(QObject):
                     dialog = self._rename_dialog
                     if dialog.set_targets(context.files):
                         set_dialog_anchor(dialog, anchor)
-                        fit_dialog_to_screen(dialog, dialog.size(), animate=True)
+                        dialog.fit_work_area(animate=True)
                     else:
                         self.controller.hud_toast.show_toast("批量重命名", "正在处理上一批文件，本次未切换选区", duration_ms=3000)
                     dialog.show()
@@ -685,20 +733,6 @@ class ActionHub(QObject):
                 raise ValueError("动作尚未接入执行器")
         except Exception as exc:
             self._failed(str(exc) or type(exc).__name__)
-
-    def _pin_context(self, context):
-        if not context.image.isNull():
-            self.controller.create_pin_window(context.image, QCursor.pos())
-        elif context.files:
-            if len(context.files) != 1 or not self.controller.pin_from_file(context.files[0]):
-                raise ValueError("请只复制一张图片文件")
-        elif context.text.strip():
-            from pin_window import PinWindow
-            pin = PinWindow.create_from_text(context.text, QCursor.pos(), self.controller.config)
-            self.controller._register_pin(pin)
-            pin.show()
-        else:
-            raise ValueError("剪贴板中没有图片或文字")
 
     def _show_dialog(self, dialog):
         self.panel.set_busy(False)
@@ -751,6 +785,12 @@ class ActionHub(QObject):
         dialog.activateWindow()
 
     def prepare_quit(self):
+        if self._group_move_active():
+            self.controller.hud_toast.show_toast("正在移动文件", "请等待移动完成后再退出", duration_ms=3000)
+            return False
+        if self._rename_dialog is not None and self._rename_dialog.operation:
+            self.controller.hud_toast.show_toast("正在批量重命名", "请等待改名或恢复完成后再退出", duration_ms=3000)
+            return False
         from spine_bake import has_pending_cleanup
         if has_pending_cleanup():
             self.controller.hud_toast.show_toast('Spine 烘焙仍在清理', '当前任务进程停止尚未确认，请稍后再退出', duration_ms=4000)
@@ -783,7 +823,23 @@ class ActionHub(QObject):
             self._failed(str(exc))
 
     def _worker_done(self, result):
-        if self.last_action and self.last_action.kind in ("photoshop", "open_photoshop"):
+        kind = self.last_action.kind if self.last_action else None
+        if kind in ("pin", "pin_file"):
+            if not self._check_action_tab(self.last_action):
+                return
+            try:
+                self.controller.present_pin_images(result, self.panel._opening_point)
+            except Exception as exc:
+                self._failed(str(exc) or "贴图失败")
+                return
+            self._done(f"已创建 {len(result)} 张贴图")
+        elif kind == "group_files":
+            if result.completed:
+                self._done(result.message)
+            else:
+                self.last_action = None
+                self._failed(result.message, can_retry=False)
+        elif kind in ("photoshop", "open_photoshop", "place_photoshop"):
             self._done(result)
         else:
             self._transformed(result)
@@ -803,57 +859,94 @@ class ActionHub(QObject):
         self.panel.hide()
         self.controller.hud_toast.show_toast("快捷动作", message, duration_ms=2200)
 
-    def _failed(self, message):
+    def _check_action_tab(self, action):
+        if action.input not in FILE_SELECTION_INPUTS or explorer_tab_matches(self.native, self.source):
+            return True
+        self._watchdog.stop()
+        self.last_action = None
+        self.panel.set_busy(False)
+        self.panel.dismiss(False)
+        self.controller.hud_toast.show_toast("动作未完成", EXPLORER_TAB_CHANGED, icon_name="close",
+                                             badge_color="#FF9F0A", duration_ms=4000)
+        return False
+
+    def _selection_failed(self, message):
+        if self.last_action is None or self._check_action_tab(self.last_action):
+            self._failed(message)
+
+    def _failed(self, message, *, can_retry=True):
         self._watchdog.stop()
         if not self.closed:
-            self.panel.error(message)
+            uncertain = (self.last_action is not None and self.last_action.kind in ('photoshop', 'place_photoshop')
+                         and message.endswith(UNCERTAIN))
+            if uncertain:
+                # 一次执行可能已经改变文档，收起旧轮盘，避免通过中心重试重复执行。
+                self.last_action = None
+                can_retry = False
+            self.panel.error(message, can_retry=can_retry)
             # 延迟的失败只能在原窗口或轮盘仍是前台时重新显示；用户切走后不抢回焦点。
             foreground = self.native.foreground()
-            if (self.native.valid(self.source) and foreground in (self.source.hwnd, int(self.panel.winId()))
+            if (not uncertain and self.native.valid(self.source)
+                    and foreground in (self.source.hwnd, int(self.panel.winId()))
                     and not self._blocked()):
-                self._present()
+                # 贴图失败时让重试中心留在原落点，不能随移开的鼠标跳到另一块屏幕。
+                pin_action = self.last_action and self.last_action.kind in ("pin", "pin_file")
+                self._present(self.panel._opening_point if pin_action else None)
             else:
                 self.panel.hide()
                 self.mouse.panel_visible = False
             self.controller.hud_toast.show_toast("动作未完成", message, icon_name="close",
-                                                 badge_color="#FF9F0A", duration_ms=4000)
+                                                 badge_color="#FF9F0A", duration_ms=4000 if can_retry else 7000)
 
     def retry(self):
         if self.last_action and not self.panel.busy:
             action = self.last_action
+            if not self._check_action_tab(action):
+                return
             self.panel.hide()
             self.panel.set_busy(True, "正在重试…")
             self._watchdog.start(self.SELECTION_TIMEOUT_MS)
-            # Unity 复制路径必须重新调用原生命令；不能反复校验上次的无效文本。
-            # 其他动作保留已取得的快照，获取选区之前失败才重新读取。
-            if action.input.startswith("selection_") and (action.input in ("selection_unity_paths", "selection_optional_text")
-                    or not self.context or self.context.source != "selection"):
+            # 文件移动和 Unity 路径重试均以当前选区为准。
+            reread = action.kind in ("group_files", "pin_file") or action.input in ("selection_unity_paths", "selection_optional_text")
+            if action.input.startswith("selection_") and (reread or not self.context or self.context.source != "selection"):
                 self.selection.start(self.source, action.input)
             else:
                 self._execute(self.context)
 
     def _watchdog_timeout(self):
         # 只在仍处于忙碌状态时介入；被阻塞的后台线程会继续运行，但结果按代次丢弃，界面先恢复可用。
-        if self.closed or not self.panel.busy:
+        if self.closed or not self.panel.busy or self._group_move_active():
             return
         self.cancel()
         self.controller.hud_toast.show_toast("动作超时", "目标程序长时间没有响应，已自动取消，可重新唤出轮盘",
                                              icon_name="close", badge_color="#FF9F0A", duration_ms=4000)
 
+    def _group_move_active(self):
+        return self.worker.busy and self.last_action is not None and self.last_action.kind == "group_files"
+
+    def cancel_pending_pin(self):
+        if (not self.closed and self.panel.busy and self.last_action
+                and self.last_action.kind in ("pin", "pin_file")):
+            self.last_action = None
+            self.cancel()
+            self.panel.hide()
+
     def cancel(self):
-        ps_pending = self.worker.busy and self.last_action is not None and self.last_action.kind == 'photoshop'
+        if self._group_move_active():
+            return
+        ps_pending = self.worker.busy and self.last_action is not None and self.last_action.kind in ('photoshop', 'place_photoshop')
         self._watchdog.stop()
         self.selection.cancel()
         self.worker.cancel()
         self._keyboard_timer.stop()
         self._keyboard_job = None
+        if ps_pending and not self.closed:
+            self._failed('已停止等待。' + UNCERTAIN)
+            return
         message = "已取消；输入仍保留，可重试"
-        if ps_pending:
-            from photoshop_worker import UNCERTAIN
-            message = '已停止等待。' + UNCERTAIN
         self.panel.set_busy(False, message)
         if self.last_action is not None:
-            self.panel.offer_retry(message, title="已停止等待" if ps_pending else "已取消")
+            self.panel.offer_retry(message, title="已取消")
 
     def close(self):
         if self.closed:

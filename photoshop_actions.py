@@ -11,7 +11,8 @@ import xml.etree.ElementTree as ET
 from xml.sax.saxutils import quoteattr
 
 import app_paths
-from photoshop_rename_layers import RENAME_LAYER_PLAN_SCRIPT, rename_layers
+from photoshop_rename_layers import LAYER_HELPERS_JS, RENAME_LAYER_PLAN_SCRIPT, rename_layers
+from photoshop_protocol import UNCERTAIN, VerifiedPhotoshopFailure
 from task_control import check_cancelled
 
 
@@ -23,6 +24,129 @@ CLEAR_GUIDES_SCRIPT = r'''(function () {
     doc.suspendHistory("清除参考线", "app.activeDocument.guides.removeAll()");
     return "cleared:" + count;
 })()'''
+
+
+CONVERT_SMART_OBJECT_SCRIPT = r'''var lumiPinConvertSmartObjects;
+(function () {
+    if (!app.documents.length) return "no_document";
+    var doc = app.activeDocument;
+    LAYER_HELPERS
+    var ids = selectedLayerIDs(doc);
+    if (!ids.length) return "no_selection";
+
+    function selectLayer(id, add) {
+        var ref = new ActionReference(), desc = new ActionDescriptor();
+        ref.putIdentifier(s("layer"), id);
+        desc.putReference(s("null"), ref);
+        desc.putBoolean(s("makeVisible"), false);
+        if (add) desc.putEnumerated(s("selectionModifier"), s("selectionModifierType"), s("addToSelection"));
+        executeAction(s("select"), desc, DialogModes.NO);
+    }
+
+    var smart = s("smartObject"), userMask = s("hasUserMask"), vectorMask = s("hasVectorMask");
+    function hasLayerMask(layer) {
+        return (layer.hasKey(userMask) && layer.getBoolean(userMask)) ||
+               (layer.hasKey(vectorMask) && layer.getBoolean(vectorMask));
+    }
+
+    // 只重新封装仍带外部图层蒙版的智能对象，避免重复调用时继续套层。
+    var targets = {}, remaining = 0;
+    for (var i = 0; i < ids.length; i++) {
+        var info = getLayer(ids[i]), isSmart = info.hasKey(smart);
+        if (isSmart && !hasLayerMask(info)) continue;
+        targets[ids[i]] = isSmart ? "rewrap" : "convert";
+        remaining++;
+    }
+    if (!remaining) return "already_smart";
+
+    var previous = doc.activeHistoryState, primary = doc.activeLayer.id, complete = false;
+    try {
+        lumiPinConvertSmartObjects = function () {
+            var resultIDs = [], activeResult = null;
+            for (var j = 0; j < ids.length; j++) {
+                var id = ids[j], resultID = id;
+                if (targets[id]) {
+                    // 原生命令会合并当前选区，因此每次只选一个图层再执行。
+                    selectLayer(id, false);
+                    var visible = doc.activeLayer.visible;
+                    executeAction(s("newPlacedLayer"), undefined, DialogModes.NO);
+                    var converted = doc.activeLayer;
+                    if (converted.kind !== LayerKind.SMARTOBJECT) throw new Error("未生成智能对象");
+                    if (targets[id] === "rewrap" && hasLayerMask(getLayer(converted.id)))
+                        throw new Error("蒙版仍在智能对象外部");
+                    if (converted.visible !== visible) converted.visible = visible;
+                    resultID = converted.id;
+                }
+                if (id === primary) activeResult = resultID;
+                else resultIDs.push(resultID);
+            }
+            // 重新选中每个结果，并最后选原主选图层对应的对象。
+            if (activeResult !== null) resultIDs.push(activeResult);
+            for (var k = 0; k < resultIDs.length; k++) selectLayer(resultIDs[k], k > 0);
+            complete = true;
+        };
+        doc.suspendHistory("逐个转为智能对象", "lumiPinConvertSmartObjects()");
+        if (!complete) throw new Error("智能对象转换未完成");
+        return "converted:" + remaining;
+    } catch (error) {
+        try { doc.activeHistoryState = previous; }
+        catch (rollback) { return "restore_failed"; }
+        return "convert_failed";
+    } finally {
+        lumiPinConvertSmartObjects = null;
+    }
+})()'''.replace('LAYER_HELPERS', LAYER_HELPERS_JS)
+
+
+RASTERIZE_LAYERS_SCRIPT = r'''var lumiPinRasterizeLayers;
+(function () {
+    if (!app.documents.length) return "no_document";
+    var doc = app.activeDocument;
+    LAYER_HELPERS
+    var ids = selectedLayerIDs(doc);
+    if (!ids.length) return "no_selection";
+
+    var kindKey = s("layerKind"), vectorKey = s("hasVectorMask"), pixel = 1;
+    // Action Manager 的文字、形状、智能对象、视频、3D 和填充图层类型。
+    var rasterizable = {3: true, 4: true, 5: true, 6: true, 8: true, 9: true, 10: true, 11: true};
+    function hasVectorMask(info) {
+        return info.hasKey(vectorKey) && info.getBoolean(vectorKey);
+    }
+    var targets = [];
+    for (var i = 0; i < ids.length; i++) {
+        var info = getLayer(ids[i]), kind = info.getInteger(kindKey);
+        if (rasterizable[kind] || (kind === pixel && hasVectorMask(info))) {
+            targets.push({id: ids[i], maskOnly: kind === pixel});
+        }
+    }
+    if (!targets.length) return "nothing_to_rasterize";
+
+    var previous = doc.activeHistoryState, complete = false;
+    try {
+        lumiPinRasterizeLayers = function () {
+            var ref = new ActionReference(), desc = new ActionDescriptor();
+            ref.putEnumerated(s("layer"), s("ordinal"), s("targetEnum"));
+            desc.putReference(s("null"), ref);
+            // Photoshop 原生命令按选区分别转换，保留图层 ID，不合并图层。
+            executeAction(s("rasterizeLayer"), desc, DialogModes.NO);
+            for (var j = 0; j < targets.length; j++) {
+                var target = targets[j], result = getLayer(target.id);
+                if (result.getInteger(kindKey) !== pixel || (target.maskOnly && hasVectorMask(result)))
+                    throw new Error("选中图层未完成栅格化");
+            }
+            complete = true;
+        };
+        doc.suspendHistory("栅格化选中图层", "lumiPinRasterizeLayers()");
+        if (!complete) throw new Error("栅格化未完成");
+        return "rasterized:" + targets.length;
+    } catch (error) {
+        try { doc.activeHistoryState = previous; }
+        catch (rollback) { return "restore_failed"; }
+        return "rasterize_failed";
+    } finally {
+        lumiPinRasterizeLayers = null;
+    }
+})()'''.replace('LAYER_HELPERS', LAYER_HELPERS_JS)
 
 
 # Photoshop 首选项「透明度与色域」中的自定义纯深灰底（#333333）：
@@ -231,22 +355,30 @@ def _place_psd_script(document_id, source):
         var currentPath = "";
         try { currentPath = doc.fullName.fsName; } catch (e) {}
         if (currentPath && currentPath.toLowerCase() === file.fsName.toLowerCase()) return "same_document";
-        var previousState = doc.activeHistoryState;
+        var previousState = doc.activeHistoryState, documentChanged = false;
         try {
             var descriptor = new ActionDescriptor();
             descriptor.putPath(charIDToTypeID("null"), file);
             descriptor.putBoolean(stringIDToTypeID("linked"), false);
             descriptor.putEnumerated(charIDToTypeID("FTcs"), charIDToTypeID("QCSt"), charIDToTypeID("Qcsa"));
+            if (!app.documents.length || app.activeDocument.id !== DOCUMENT_ID) return "document_changed";
             executeAction(charIDToTypeID("Plc "), descriptor, DialogModes.NO);
+            documentChanged = !app.documents.length || app.activeDocument.id !== DOCUMENT_ID;
+            if (documentChanged) throw new Error("置入期间当前文档已切换");
             if (doc.activeLayer.kind !== LayerKind.SMARTOBJECT) {
                 doc.activeHistoryState = previousState;
                 return "not_smart_object";
             }
             return "placed:" + encodeURIComponent(doc.activeLayer.name);
         } catch (e) {
-            // 本次同步置入失败时恢复其前置状态，不留下半成品图层。
-            doc.activeHistoryState = previousState;
-            return "place_failed:" + encodeURIComponent(e.message || String(e));
+            documentChanged = documentChanged || !app.documents.length || app.activeDocument.id !== DOCUMENT_ID;
+            // 原文档的历史回滚失败，或者命令期间文档切换时，不能告诉用户已完整撤回。
+            try {
+                doc.activeHistoryState = previousState;
+            } catch (rollback) {
+                return "place_uncertain:" + encodeURIComponent("无法恢复原文档状态");
+            }
+            return (documentChanged ? "place_uncertain:" : "place_failed:") + encodeURIComponent(e.message || String(e));
         }
     })()'''.replace('DOCUMENT_ID', str(int(document_id))).replace('SOURCE_PATH', path_literal)
 
@@ -272,19 +404,107 @@ def _place_psd(app, window, native, cancel):
         raise ValueError('窗口已切换，未置入文件；请回到 Photoshop 重新唤出轮盘')
     result = str(app.DoJavaScript(_place_psd_script(document_id, source)))
     if result in ('no_document', 'document_changed'):
-        raise ValueError('当前文档已切换，未置入文件；请重新唤出轮盘')
+        raise VerifiedPhotoshopFailure('当前文档已切换，未置入文件；请重新唤出轮盘')
     if result == 'same_document':
-        raise ValueError('请选择其他文件，不能将当前文档置入自身')
+        raise VerifiedPhotoshopFailure('请选择其他文件，不能将当前文档置入自身')
     if result == 'invalid_source':
-        raise ValueError('文件已移动或不可用，请重新选择')
+        raise VerifiedPhotoshopFailure('文件已移动或不可用，请重新选择')
     if result.startswith('place_failed:'):
         detail = unquote(result[len('place_failed:'):])[:400]
-        raise ValueError('Photoshop 无法置入此文件，请检查格式是否支持、文件是否完整；本次置入已撤回。'
-                         + ('\n' + detail if detail else ''))
+        raise VerifiedPhotoshopFailure('Photoshop 无法置入此文件，请检查格式是否支持、文件是否完整；本次置入已撤回。'
+                                       + ('\n' + detail if detail else ''))
+    if result.startswith('place_uncertain:'):
+        detail = unquote(result[len('place_uncertain:'):])[:400]
+        raise ValueError('无法确认 Photoshop 置入结果：' + detail + '。' + UNCERTAIN)
     if result == 'not_smart_object':
-        raise ValueError('Photoshop 未生成智能对象，本次置入已撤回')
+        raise VerifiedPhotoshopFailure('Photoshop 未生成智能对象，本次置入已撤回')
     if result.startswith('placed:'):
         return '已置入智能对象：' + unquote(result[7:]) + ' · 可在 Photoshop 中撤销'
+    raise ValueError('Photoshop 未返回置入结果，请检查当前文档')
+
+
+def _place_files_script(sources):
+    paths = json.dumps(list(sources), ensure_ascii=True)
+    return r'''(function () {
+        if (!app.documents.length) return "no_document";
+        var doc = app.activeDocument, documentId = doc.id;
+        var paths = SOURCE_PATHS, files = [], currentPath = "";
+        try { currentPath = doc.fullName.fsName; } catch (e) {}
+        // 整批预检完成后才创建图层，不会把当前 PSD 置入自身。
+        for (var i = 0; i < paths.length; i++) {
+            var file = new File(paths[i]);
+            if (!file.exists) return "invalid_source";
+            if (currentPath && currentPath.toLowerCase() === file.fsName.toLowerCase()) return "same_document";
+            files.push(file);
+        }
+        var previousState = doc.activeHistoryState, documentChanged = false, attempted = false;
+        function verifyDocument() {
+            if (!app.documents.length || app.activeDocument.id !== documentId) {
+                documentChanged = true;
+                throw new Error("置入期间当前文档已切换");
+            }
+        }
+        try {
+            for (var i = 0; i < files.length; i++) {
+                var descriptor = new ActionDescriptor();
+                descriptor.putPath(charIDToTypeID("null"), files[i]);
+                descriptor.putBoolean(stringIDToTypeID("linked"), false);
+                descriptor.putEnumerated(charIDToTypeID("FTcs"), charIDToTypeID("QCSt"), charIDToTypeID("Qcsa"));
+                verifyDocument();
+                attempted = true;
+                executeAction(charIDToTypeID("Plc "), descriptor, DialogModes.NO);
+                verifyDocument();
+                if (doc.activeLayer.kind !== LayerKind.SMARTOBJECT) throw new Error("未生成智能对象");
+            }
+            return "placed_files:" + files.length;
+        } catch (e) {
+            if (!attempted) return "place_rejected:" + encodeURIComponent(e.message || String(e));
+            documentChanged = documentChanged || !app.documents.length || app.activeDocument.id !== documentId;
+            try {
+                doc.activeHistoryState = previousState;
+            } catch (rollback) {
+                return "place_uncertain:" + encodeURIComponent("无法恢复原文档状态");
+            }
+            return (documentChanged ? "place_uncertain:" : "place_failed:") + encodeURIComponent(e.message || String(e));
+        }
+    })()'''.replace('SOURCE_PATHS', paths)
+
+
+def _check_place_target(window, native):
+    # 资源管理器动作没有焦点依赖，但不能越过 Photoshop 的模态弹窗。
+    if not native.valid(window):
+        raise ValueError('Photoshop 窗口已关闭，未置入图片')
+    if not native.enabled(window):
+        raise ValueError('Photoshop 有打开的对话框，请关闭后重试')
+
+
+def _place_files(app, window, native, cancel, sources):
+    from photoshop_protocol import validate_place_sources
+    from explorer_actions import PHOTOSHOP_EXTENSIONS
+    sources = validate_place_sources(sources)
+    for source in sources:
+        check_cancelled(cancel)
+        path = Path(source)
+        if not path.is_file() or path.suffix.lower() not in PHOTOSHOP_EXTENSIONS:
+            raise ValueError('选区包含不存在或不支持置入的文件，请只选择图片、PSD、PSB 等素材')
+    _check_place_target(window, native)
+    check_cancelled(cancel)
+    result = str(app.DoJavaScript(_place_files_script(sources)))
+    if result == 'no_document':
+        raise VerifiedPhotoshopFailure('Photoshop 没有打开文档，请先打开要置入图片的文档')
+    if result == 'same_document':
+        raise VerifiedPhotoshopFailure('选区包含当前 Photoshop 文档，不能将文档置入自身')
+    if result == 'invalid_source':
+        raise VerifiedPhotoshopFailure('选中的文件已移动或不可用，未置入图片')
+    if result.startswith('place_rejected:'):
+        raise VerifiedPhotoshopFailure('未置入图片：' + unquote(result[len('place_rejected:'):])[:400])
+    if result.startswith('place_failed:'):
+        raise VerifiedPhotoshopFailure('置入失败，本批新增图层已撤回：' + unquote(result[len('place_failed:'):])[:400])
+    if result.startswith('place_uncertain:'):
+        detail = unquote(result[len('place_uncertain:'):])[:400]
+        raise ValueError('无法确认 Photoshop 置入结果：' + detail + '。' + UNCERTAIN)
+    if result == 'placed_files:' + str(len(sources)):
+        return f'已向当前 PS 文档置入 {len(sources)} 个智能对象 · 可在 Photoshop 中撤销'
     raise ValueError('Photoshop 未返回置入结果，请检查当前文档')
 
 
@@ -614,19 +834,25 @@ def _toggle_backdrop_message(result):
     raise ValueError("Photoshop 未能切换透明度显示，请重试")
 
 
-def run_photoshop_action(action, window, native, cancel, progress=None, temporary_name=None, on_temporary=None):
+def run_photoshop_action(action, window, native, cancel, progress=None, temporary_name=None, on_temporary=None, sources=()):
     if action not in (
         "clear_guides",
         "export_png",
         "place_psd",
+        "place_files",
         "toggle_backdrop",
+        "remove_black",
         "rename_layers",
+        "convert_smart_object",
+        "rasterize_layers",
         "import_shortcuts",
         "export_shortcuts",
     ):
         raise ValueError("未注册的 Photoshop 动作")
     if window.executable != "photoshop.exe" or not native.valid(window):
         raise ValueError("原 Photoshop 窗口已关闭，请重新唤出轮盘")
+    if action == 'place_files':
+        _check_place_target(window, native)
     check_cancelled(cancel)
     try:
         import pythoncom
@@ -641,7 +867,7 @@ def run_photoshop_action(action, window, native, cancel, progress=None, temporar
         if progress:
             app = _ProgressApp(app, progress)
         check_cancelled(cancel)
-        if not native.valid(window) or native.foreground() != window.hwnd:
+        if not native.valid(window) or (action != 'place_files' and native.foreground() != window.hwnd):
             raise ValueError("窗口已切换，未执行动作；请回到 Photoshop 重新唤出轮盘")
         if action == 'export_png':
             # 仅在调用方提供时才传临时文件参数，保持原有四参数调用不变。
@@ -650,10 +876,45 @@ def run_photoshop_action(action, window, native, cancel, progress=None, temporar
             return _export_png(app, window, native, cancel, **extra)
         if action == 'place_psd':
             return _place_psd(app, window, native, cancel)
+        if action == 'place_files':
+            return _place_files(app, window, native, cancel, sources)
         if action == 'toggle_backdrop':
             return _toggle_backdrop_message(str(app.DoJavaScript(TOGGLE_BACKDROP_SCRIPT)))
+        if action == 'remove_black':
+            from photoshop_remove_black import remove_black
+            return remove_black(app, window, native, cancel)
         if action == 'rename_layers':
             return rename_layers(app, window, native, cancel)
+        if action == 'convert_smart_object':
+            result = str(app.DoJavaScript(CONVERT_SMART_OBJECT_SCRIPT))
+            if result.startswith("converted:") and result[10:].isdigit():
+                return f"已逐个转换 {result[10:]} 个智能对象 · 可在 Photoshop 中撤销"
+            if result == "already_smart":
+                return "选中图层已经是智能对象"
+            if result == "no_document":
+                raise ValueError("Photoshop 没有打开文档")
+            if result == "no_selection":
+                raise ValueError("请先在 Photoshop 图层面板选中要转换的图层")
+            if result == "convert_failed":
+                raise ValueError("选区中的图层无法逐个转为智能对象，已恢复转换前的状态")
+            if result == "restore_failed":
+                raise ValueError("转换未完成且未能恢复历史状态，请检查 Photoshop 图层")
+            raise ValueError("Photoshop 未确认智能对象转换，请检查当前文档")
+        if action == 'rasterize_layers':
+            result = str(app.DoJavaScript(RASTERIZE_LAYERS_SCRIPT))
+            if result.startswith("rasterized:") and result[11:].isdigit():
+                return f"已栅格化 {result[11:]} 个图层 · 可在 Photoshop 中撤销"
+            if result == "nothing_to_rasterize":
+                return "当前选区没有需要栅格化的图层"
+            if result == "no_document":
+                raise ValueError("Photoshop 没有打开文档")
+            if result == "no_selection":
+                raise ValueError("请先在 Photoshop 图层面板选中要栅格化的图层")
+            if result == "rasterize_failed":
+                raise ValueError("栅格化未完成，已恢复操作前的状态")
+            if result == "restore_failed":
+                raise ValueError("栅格化未完成且未能恢复历史状态，请检查 Photoshop 图层")
+            raise ValueError("Photoshop 未确认栅格化结果，请检查当前文档")
         if action == 'import_shortcuts':
             return _import_shortcuts(app, window, native, cancel)
         if action == 'export_shortcuts':

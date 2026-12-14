@@ -23,7 +23,7 @@ import time
 import uuid
 from PIL import Image, ImageOps
 from recording_store import FrameView
-from task_control import TaskCancelled
+from task_control import TaskCancelled, check_cancelled
 
 _LOG = logging.getLogger(__name__)
 TEMP_PREFIX = 'LumiPin-record-'
@@ -187,8 +187,10 @@ def _annotated(exc, suffix):
 
 class _Encoder:
     """看门线程只终止本对象创建的编码器，阻塞的管道写入也能退出。"""
-    def __init__(self, command, timeout):
+    def __init__(self, command, timeout, cancel=None):
+        check_cancelled(cancel)
         self.timeout = timeout
+        self.cancel = cancel
         self.deadline = 0.0
         self.timed_out = False
         self.stopped = threading.Event()
@@ -212,12 +214,16 @@ class _Encoder:
 
     def _watch(self):
         while not self.stopped.wait(.05):
+            if self.cancel is not None and self.cancel.is_set():
+                self.kill()
+                return
             if self.deadline and time.monotonic() >= self.deadline and self.process.poll() is None:
                 self.timed_out = True
                 self.kill()
                 return
 
     def write(self, data, timeout=None):
+        check_cancelled(self.cancel)
         self.deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         try:
             remaining = memoryview(data).cast('B')
@@ -228,6 +234,7 @@ class _Encoder:
                 remaining = remaining[written:]
         except (OSError, ValueError) as exc:
             self.deadline = 0.0  # 下面等待进程退出时不再触发看门线程的超时判断
+            check_cancelled(self.cancel)
             raise self.exit_error() from exc
         finally:
             self.deadline = 0.0
@@ -265,6 +272,7 @@ class _Encoder:
                 self.process.wait(timeout=self.timeout + 1)
             except subprocess.TimeoutExpired:
                 self.timed_out = True
+            check_cancelled(self.cancel)
             if self.timed_out or self.process.returncode:
                 detail = self.error_text()
                 message = '录屏编码器响应超时' if self.timed_out else '录屏编码失败'
@@ -278,6 +286,13 @@ class _Encoder:
         self.wait_exit()
 
     def kill(self):
+        with self._close_lock:
+            job, self.job = self.job, None
+        if job is not None:
+            try:
+                job.close()
+            except Exception:
+                pass
         process = self.process
         if process is not None and process.poll() is None:
             try:
@@ -288,16 +303,9 @@ class _Encoder:
     def close(self):
         """逐步释放；任一步失败或等待超时都不跳过后续清理，可重复调用。"""
         self.stopped.set()
-        with self._close_lock:
-            job, self.job = self.job, None
-        if job is not None:
-            try:
-                job.close()
-            except Exception:
-                pass
+        self.kill()
         process = self.process
         if process is not None:
-            self.kill()
             try:
                 process.wait(timeout=3)
             except Exception:
@@ -317,6 +325,20 @@ class _Encoder:
             self.errors.close()
         except Exception:
             pass
+
+
+def write_video_stream(command, packets, total, cancel=None, progress=None):
+    """逐帧写入 FFmpeg，等待管道或文件尾时均可取消。"""
+    encoder = _Encoder(command, timeout=60, cancel=cancel)
+    try:
+        for index in range(total):
+            check_cancelled(cancel)
+            encoder.write(next(packets), timeout=10)
+            if progress:
+                progress(index + 1, total)
+        encoder.finish()
+    finally:
+        encoder.close()
 
 
 class _Segment:

@@ -162,6 +162,7 @@ class SearchResultItem:
     mtime: float = 0.0
     is_pinned: bool = False
     highlight_keyword: str = ""
+    file_pending: bool = False
 
 
 

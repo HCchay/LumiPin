@@ -54,6 +54,12 @@ def _load_user32():
         dll.RegisterHotKey.restype = wintypes.BOOL
         dll.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
         dll.UnregisterHotKey.restype = wintypes.BOOL
+        dll.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, *([ctypes.c_int] * 4), wintypes.UINT]
+        dll.SetWindowPos.restype = wintypes.BOOL
+        dll.GetForegroundWindow.argtypes = []
+        dll.GetForegroundWindow.restype = wintypes.HWND
+        dll.SetForegroundWindow.argtypes = [wintypes.HWND]
+        dll.SetForegroundWindow.restype = wintypes.BOOL
         long_ptr = ctypes.c_ssize_t
         getter = getattr(dll, "GetWindowLongPtrW", None) or dll.GetWindowLongW
         setter = getattr(dll, "SetWindowLongPtrW", None) or dll.SetWindowLongW
@@ -94,6 +100,23 @@ def ensure_no_activate(hwnd: int) -> bool:
     except Exception:
         log.debug("设置 WS_EX_NOACTIVATE 失败 hwnd=0x%X", hwnd, exc_info=True)
         return False
+
+
+def raise_without_activation(hwnd):
+    api = _load_user32()
+    if api is not None:
+        # HWND_TOPMOST，保持位置、大小和当前焦点。
+        return bool(api.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0013))
+    return False
+
+
+def activate_over_graphics_window(hwnd, source):
+    """仅在触发窗口仍是前台时接管焦点，避免截图或绘制期间用户已经切走。"""
+    api = _load_user32()
+    if not api or api.GetForegroundWindow() != source:
+        return False
+    api.SetForegroundWindow(hwnd)
+    return api.GetForegroundWindow() == hwnd
 
 
 class NavigationHotkeys:

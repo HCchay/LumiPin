@@ -39,6 +39,89 @@ class PhotoshopPlaceTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), b'test fixture')
         self.assertEqual(self.app.DoJavaScript.call_count, 2)
 
+    def test_selected_files_place_without_picker_and_preserve_sources(self):
+        png = self.source.with_suffix('.png')
+        png.write_bytes(b'image fixture')
+        self.app.DoJavaScript.return_value = 'placed_files:2'
+        paths = [str(self.source), str(png), str(png)]
+        result = ps._place_files(self.app, self.window, self.native, self.cancel, paths)
+        self.assertIn('2 个智能对象', result)
+        self.assertEqual(self.app.DoJavaScript.call_count, 1)
+        self.assertNotIn('openDialog', self.app.DoJavaScript.call_args.args[0])
+        self.assertEqual(self.source.read_bytes(), b'test fixture')
+        self.assertEqual(png.read_bytes(), b'image fixture')
+
+    def test_selected_files_preflight_rejects_invalid_whole_batch(self):
+        text = self.source.with_suffix('.txt')
+        text.write_text('not an image')
+        for paths in ([], [str(self.source)]*33, [str(self.source), str(text)],
+                      [str(self.source), str(self.source.with_suffix('.missing.png'))],
+                      ['relative.png'], [str(self.source.parent)]):
+            with self.subTest(paths=paths):
+                with self.assertRaises(ValueError):
+                    ps._place_files(self.app, self.window, self.native, self.cancel, paths)
+                self.app.DoJavaScript.assert_not_called()
+
+    def test_selected_files_no_document_errors_and_window_guard(self):
+        for status in ('no_document', 'same_document', 'invalid_source', 'place_failed:bad%20file'):
+            self.app.DoJavaScript.return_value = status
+            with self.assertRaises(ValueError):
+                ps._place_files(self.app, self.window, self.native, self.cancel, [str(self.source)])
+        self.app.reset_mock()
+        self.native.foreground.return_value = 999
+        self.native.valid.return_value = False
+        with self.assertRaisesRegex(ValueError, '窗口已关闭'):
+            ps._place_files(self.app, self.window, self.native, self.cancel, [str(self.source)])
+        self.app.DoJavaScript.assert_not_called()
+
+    def test_selected_files_allow_background_but_reject_modal_dialog(self):
+        self.native.foreground.return_value = 999
+        self.app.DoJavaScript.return_value = 'placed_files:1'
+        result = ps._place_files(self.app, self.window, self.native, self.cancel, [str(self.source)])
+        self.assertIn('1 个智能对象', result)
+        self.app.reset_mock()
+        self.native.enabled.return_value = False
+        with self.assertRaisesRegex(ValueError, '对话框'):
+            ps._place_files(self.app, self.window, self.native, self.cancel, [str(self.source)])
+        self.app.DoJavaScript.assert_not_called()
+
+    def test_selected_batch_javascript_rolls_back_partial_placement(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('Node 未安装')
+        script = ps._place_files_script(['C:/素材/one.png', 'C:/素材/two.psb'])
+        harness = r'''
+const assert=require('assert');
+const source=SCRIPT;
+for(const mode of ['ok','empty','missing','self','fail_second','raster','changed','changed_last','restore_failed']) {
+ let calls=0;
+ const before={name:'original'};
+ let history=before;
+ const doc={id:17,get activeHistoryState(){return history;},
+           set activeHistoryState(state){if(mode==='restore_failed'&&state===before)throw Error('history unavailable');history=state;},fullName:{fsName:mode==='self'?'C:/素材/two.psb':'C:/target.psd'}};
+ const app={documents:mode==='empty'?[]:[doc],activeDocument:doc};
+ function File(p){this.fsName=p;this.exists=!(mode==='missing'&&p.endsWith('two.psb'));}
+ function ActionDescriptor(){this.values={};this.putPath=this.putBoolean=(k,v)=>this.values[k]=v;this.putEnumerated=(k,t,v)=>this.values[k]=v;}
+ const charIDToTypeID=x=>x,stringIDToTypeID=x=>x,DialogModes={NO:0},LayerKind={SMARTOBJECT:'smart'};
+ function executeAction(id,d,dialogs){
+   assert.equal(id,'Plc ');assert.equal(dialogs,0);assert.equal(d.values.linked,false);
+   calls++;doc.activeHistoryState={name:'placed'};
+   if((mode==='fail_second'||mode==='restore_failed')&&calls===2)throw Error('bad file');
+   doc.activeLayer={kind:mode==='raster'?'raster':'smart'};
+   if(mode==='changed'||(mode==='changed_last'&&calls===2))app.activeDocument={id:18};
+ }
+ const result=eval(source);
+ if(['empty','missing','self'].includes(mode)){assert.equal(calls,0);assert.strictEqual(doc.activeHistoryState,before);}
+ else if(mode==='ok'){assert.equal(result,'placed_files:2');assert.equal(calls,2);}
+ else if(mode==='restore_failed'){assert(result.startsWith('place_uncertain:'));assert.notStrictEqual(doc.activeHistoryState,before);}
+ else if(mode==='changed'||mode==='changed_last'){assert(result.startsWith('place_uncertain:'));assert.strictEqual(doc.activeHistoryState,before);}
+ else {assert(result.startsWith('place_failed:'));assert.strictEqual(doc.activeHistoryState,before);}
+}
+console.log('9 batch script scenarios passed');
+'''.replace('SCRIPT', json.dumps(script))
+        result = subprocess.run([node, '-e', harness], capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_existing_files_are_not_filtered_by_extension(self):
         for suffix in ('.png', '.PSB', '.jpg', '.jpeg', '.tiff', '.webp', '.custom'):
             with self.subTest(suffix=suffix):
@@ -137,7 +220,8 @@ function run(mode, sourcePath) {
   const app = {documents:mode==='empty'?[]:[doc],activeDocument:doc};
   function File(path) { this.fsName=path; this.name=path.split('/').pop(); this.exists=mode!=='missing'; }
   function ActionDescriptor() { this.values={}; this.putPath=this.putBoolean=(key,value)=>this.values[key]=value;
-    this.putEnumerated=(key,type,value)=>this.values[key]=value; }
+    this.putEnumerated=(key,type,value)=>this.values[key]=value;
+    if(mode==='changed_before_write')app.activeDocument={id:18}; }
   const charIDToTypeID = value=>value, stringIDToTypeID=value=>value;
   const DialogModes = {NO:0}, LayerKind = {SMARTOBJECT:'smart'};
   function executeAction(id, desc, dialogs) {
@@ -149,7 +233,7 @@ function run(mode, sourcePath) {
   }
   let result;
   try { result=eval(source); } catch(e) { if(mode!=='throw') throw e; result='thrown'; }
-  if(['changed','empty','self','missing'].includes(mode)) assert.equal(calls,0);
+  if(['changed','changed_before_write','empty','self','missing'].includes(mode)) assert.equal(calls,0);
   if(['raster','throw'].includes(mode)) assert.strictEqual(doc.activeHistoryState,previous);
   if(mode==='ok') {
     assert.equal(result,'placed:'+encodeURIComponent('中文素材'));
@@ -160,6 +244,7 @@ function run(mode, sourcePath) {
 }
 for (const sourcePath of Object.keys(sources)) {
 assert.equal(run('changed',sourcePath),'document_changed');
+assert.equal(run('changed_before_write',sourcePath),'document_changed');
 assert.equal(run('empty',sourcePath),'no_document');
 assert.equal(run('self',sourcePath),'same_document');
 assert.equal(run('missing',sourcePath),'invalid_source');
@@ -167,7 +252,7 @@ assert.equal(run('raster',sourcePath),'not_smart_object');
 assert.equal(run('throw',sourcePath),'place_failed:'+encodeURIComponent('place failed'));
 run('ok',sourcePath);
 }
-console.log('42 script scenarios passed');
+console.log('48 script scenarios passed');
 '''.replace('SCRIPTS', json.dumps(scripts))
         result = subprocess.run([node, '-e', harness], capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)

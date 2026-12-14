@@ -7,18 +7,24 @@ LumiPin 标注图元与渲染引擎。
 import copy
 import math
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import List, Optional
 from PyQt5.QtCore import QPointF, QRect, QRectF, Qt
 from PyQt5.QtGui import (
+    QAbstractTextDocumentLayout,
     QBrush,
     QColor,
     QFont,
+    QFontMetricsF,
     QImage,
     QPainter,
     QPainterPath,
     QPainterPathStroker,
+    QPalette,
     QPen,
     QPolygonF,
+    QTextDocument,
+    QTextOption,
 )
 
 
@@ -37,6 +43,8 @@ class AnnotationItem:
     serial_num: int = 1
     mosaic_mode: str = "pixelate"  # "pixelate" | "blur" | "smart_erase"
     zoom_factor: float = 2.5
+    text_background: str = "none"  # none / solid / dark
+    text_width: int = 0  # 文本可用宽度，不含背景和尖角。0 表示按原始文字宽度绘制。
 
     def clone(self) -> "AnnotationItem":
         return AnnotationItem(
@@ -52,7 +60,15 @@ class AnnotationItem:
             serial_num=self.serial_num,
             mosaic_mode=self.mosaic_mode,
             zoom_factor=self.zoom_factor,
+            text_background=self.text_background,
+            text_width=self.text_width,
         )
+
+    def extend_to(self, point: QPointF) -> None:
+        """移动和松开都记录笔迹，避免快速划线丢掉末段或重复记录同一点。"""
+        self.end = point
+        if self.tool in ("pencil", "marker", "mosaic_brush") and (not self.points or self.points[-1] != point):
+            self.points.append(point)
 
     def translate(self, dx: float, dy: float) -> None:
         self.start = QPointF(self.start.x() + dx, self.start.y() + dy)
@@ -76,10 +92,10 @@ class AnnotationItem:
                     return True
             return False
         elif self.tool in ("pencil", "marker", "mosaic_brush"):
-            for p in self.points:
-                if math.hypot(pt.x() - p.x(), pt.y() - p.y()) <= max(margin, self.width * 0.7):
-                    return True
-            return False
+            if len(self.points) == 1:
+                point = self.points[0]
+                return math.hypot(pt.x() - point.x(), pt.y() - point.y()) <= margin
+            return any(_dist_point_to_segment(pt, a, b) <= margin for a, b in pairwise(self.points))
         elif self.tool == "serial":
             r = max(14.0, float(self.width) * 3.0)
             if math.hypot(pt.x() - self.start.x(), pt.y() - self.start.y()) <= r + 4.0:
@@ -91,12 +107,7 @@ class AnnotationItem:
             radius = max(42.0, math.hypot(self.end.x() - self.start.x(), self.end.y() - self.start.y()))
             return math.hypot(pt.x() - self.start.x(), pt.y() - self.start.y()) <= radius + 6.0
         elif self.tool == "text":
-            lines = (self.text or " ").splitlines() or [" "]
-            max_len = max(len(line) for line in lines)
-            w = max(40.0, max_len * self.font_size * 0.95)
-            h = max(24.0, len(lines) * self.font_size * 1.45)
-            rect = QRectF(self.start.x() - 4, self.start.y() - 4, w + 8, h + 8)
-            return rect.contains(pt)
+            return self.bounding_rect().contains(pt)
         elif self.tool == "watermark":
             return False
         return False
@@ -126,12 +137,207 @@ class AnnotationItem:
             radius = max(42.0, math.hypot(self.end.x() - self.start.x(), self.end.y() - self.start.y())) + 4.0
             return QRectF(self.start.x() - radius, self.start.y() - radius, radius * 2, radius * 2)
         elif self.tool == "text":
-            lines = (self.text or " ").splitlines() or [" "]
-            max_len = max(len(line) for line in lines)
-            w = max(44.0, max_len * self.font_size * 0.92)
-            h = max(24.0, len(lines) * self.font_size * 1.42)
-            return QRectF(self.start.x() - 6, self.start.y() - 4, w + 12, h + 8)
+            if self.text_background == "solid":
+                return text_callout_path(text_annotation_rect(self), self.font_size).boundingRect().adjusted(-3, -3, 3, 3)
+            return text_annotation_rect(self).adjusted(-3, -3, 3, 3)
         return QRectF()
+
+
+@dataclass(frozen=True)
+class _AnnotationListEdit:
+    index: int
+    item: AnnotationItem
+    insert: bool
+
+
+@dataclass(frozen=True)
+class _AnnotationUpdate:
+    item: AnnotationItem
+    before: dict
+    after: dict
+
+
+class AnnotationHistory:
+    """按操作记录图元增删、移动与属性修改。更新保留原图元身份和叠放顺序。"""
+
+    def __init__(self, items: List[AnnotationItem]):
+        self.items = items
+        self._undo = [(_AnnotationListEdit(index, item, True),) for index, item in enumerate(items)]
+        self._redo = []
+
+    def clear(self):
+        self.items.clear()
+        self._undo.clear()
+        self._redo.clear()
+
+    def append(self, item):
+        self._record((_AnnotationListEdit(len(self.items), item, True),))
+
+    def remove(self, *items):
+        removed = {id(item) for item in items}
+        edits = tuple(_AnnotationListEdit(index, self.items[index], False)
+                      for index in range(len(self.items) - 1, -1, -1)
+                      if id(self.items[index]) in removed)
+        if edits:
+            self._record(edits)
+        return bool(edits)
+
+    def next_serial(self):
+        return 1 + max((item.serial_num for item in self.items if item.tool == "serial"), default=0)
+
+    def update(self, item, **values):
+        changed = {key: value for key, value in values.items() if getattr(item, key) != value}
+        if changed and any(existing is item for existing in self.items):
+            before = {key: getattr(item, key) for key in changed}
+            self._record((_AnnotationUpdate(item, before, changed),))
+
+    def record_move(self, item, original):
+        # 拖动期间实时移动，松开后才入栈。translate 会替换坐标与路径列表，保留两端快照。
+        if item.start == original.start or not any(existing is item for existing in self.items):
+            return
+        def geometry(mark):
+            return dict(start=mark.start, end=mark.end, points=mark.points)
+        self._record((_AnnotationUpdate(item, geometry(original), geometry(item)),))
+
+    def move(self, item, dx, dy):
+        original = copy.copy(item)
+        item.translate(dx, dy)
+        self.record_move(item, original)
+
+    def _record(self, edits):
+        self._apply(edits, forward=True)
+        self._undo.append(edits)
+        self._redo.clear()
+
+    def _apply(self, edits, forward):
+        restored = None
+        for edit in edits if forward else reversed(edits):
+            if isinstance(edit, _AnnotationUpdate):
+                for key, value in (edit.after if forward else edit.before).items():
+                    setattr(edit.item, key, value)
+                restored = edit.item
+            elif edit.insert == forward:
+                self.items.insert(edit.index, edit.item)
+                restored = edit.item
+            else:
+                self.items.pop(edit.index)
+        return restored
+
+    def undo(self):
+        return self._step(self._undo, self._redo, forward=False)
+
+    def redo(self):
+        return self._step(self._redo, self._undo, forward=True)
+
+    def _step(self, source, destination, forward):
+        if not source:
+            return False, None
+        edits = source.pop()
+        restored = self._apply(edits, forward)
+        destination.append(edits)
+        return True, restored
+
+
+def text_annotation_padding(item):
+    return (item.font_size*.45, item.font_size*.25) if item.text_background != 'none' else (2, 2)
+
+
+def _text_document(item):
+    """沿用输入框的纯文本排版规则，保留用户换行和完整字形。"""
+    document = QTextDocument()
+    document.setUndoRedoEnabled(False)
+    document.setDocumentMargin(0)
+    document.setDefaultFont(QFont("Microsoft YaHei UI", item.font_size, QFont.Bold))
+    option = document.defaultTextOption()
+    option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+    document.setDefaultTextOption(option)
+    document.setPlainText(item.text or ' ')
+    document.setTextWidth(item.text_width or -1)
+    return document
+
+
+def text_annotation_rect(item, document=None):
+    """渲染、选中和拖动共用文字及底色范围。"""
+    document = document or _text_document(item)
+    metrics = QFontMetricsF(document.defaultFont())
+    width = max(1, item.text_width, document.idealWidth())
+    rect = QRectF(item.start.x(), item.start.y() + item.font_size * 1.38 * .8 - metrics.ascent(),
+                  width, document.size().height())
+    pad_x, pad_y = text_annotation_padding(item)
+    return rect.adjusted(-pad_x, -pad_y, pad_x, pad_y)
+
+
+def text_annotation_colors(color, mode):
+    foreground = QColor(color)
+    if mode == 'solid':
+        channels = [c/12.92 if c <= .04045 else ((c+.055)/1.055)**2.4
+                    for c in (foreground.redF(), foreground.greenF(), foreground.blueF())]
+        luminance = sum(c*w for c, w in zip(channels, (.2126, .7152, .0722)))
+        return QColor('black' if luminance > .179 else 'white'), foreground
+    if mode == 'dark':
+        return QColor('white'), QColor(20, 22, 28, 225)
+    return foreground, QColor(Qt.transparent)
+
+
+def default_callout_tip(box: QRectF, font_size: float) -> QPointF:
+    """为单击生成的文字气泡添加默认左下短尖角。"""
+    fs = max(0.2, float(font_size))
+    return QPointF(box.left() - fs * 0.95, box.bottom() + fs * 0.48)
+
+
+def build_callout_bubble_path(box: QRectF, radius: float, tip: QPointF, font_size: float) -> QPainterPath:
+    """用内缩矩形约束尖角根部，将它和圆角气泡框接成一条路径。"""
+    body = QPainterPath()
+    body.addRoundedRect(box, radius, radius)
+    if box.contains(tip):
+        return body
+
+    fs = max(0.2, float(font_size))
+    min_dim = min(box.width(), box.height())
+    inset = min(max(radius, fs * 0.46), min_dim * 0.46)
+    core = box.adjusted(inset, inset, -inset, -inset)
+    ax = min(max(tip.x(), core.left()), core.right())
+    ay = min(max(tip.y(), core.top()), core.bottom())
+    dx = ax - tip.x()
+    dy = ay - tip.y()
+    dist = math.hypot(dx, dy)
+    if dist < 1e-4:
+        return body
+
+    px, py = -dy / dist, dx / dist
+    half_w = inset * 0.84
+    tail = QPainterPath()
+    tail.addPolygon(QPolygonF([
+        tip,
+        QPointF(ax + px * half_w, ay + py * half_w),
+        QPointF(ax - px * half_w, ay - py * half_w),
+    ]))
+    tail.closeSubpath()
+    return body.united(tail)
+
+
+def text_callout_path(box, font_size):
+    radius = min(font_size * .38, min(box.width(), box.height()) * .36)
+    return build_callout_bubble_path(box, radius, default_callout_tip(box, font_size), font_size)
+
+
+def fit_text_annotation(item, size, *, editing=False):
+    """原地排版并移入画面。尖角和内边距计入范围，选中时的虚线外框不参与。"""
+    pad_x, _ = text_annotation_padding(item)
+    tip = item.font_size * .95 if item.text_background == 'solid' else 0
+    limit = math.floor(size.width() - 2 * pad_x - tip)
+    metrics = QFontMetricsF(QFont('Microsoft YaHei UI', item.font_size, QFont.Bold))
+    natural = max(metrics.horizontalAdvance(line) for line in item.text.split('\n'))
+    if editing or item.text_width or natural > limit:
+        # 为输入光标留出空间，贴图沿用相同的边距。
+        item.text_width = max(1, min(limit, math.ceil(natural) + 2))
+    bounds = text_annotation_rect(item)
+    if item.text_background == 'solid':
+        bounds = text_callout_path(bounds, item.font_size).boundingRect()
+    left = max(0, min(bounds.left(), size.width() - bounds.width()))
+    top = max(0, min(bounds.top(), size.height() - bounds.height()))
+    item.translate(left - bounds.left(), top - bounds.top())
+    return bounds.width() <= size.width() + .01 and bounds.height() <= size.height() + .01
 
 
 def apply_shift_constraint(tool: str, start: QPointF, end: QPointF) -> QPointF:
@@ -328,18 +534,26 @@ class AnnotationRenderer:
             if not item.text:
                 return
             painter.save()
-            font = QFont("Microsoft YaHei UI", item.font_size, QFont.Bold)
-            painter.setFont(font)
-            # 先画柔和深色文字投影增强可读性
-            shadow_color = QColor(0, 0, 0, 120)
-            lines = item.text.splitlines()
-            line_h = item.font_size * 1.38
-            for idx, line in enumerate(lines):
-                y_pos = item.start.y() + (idx + 1) * line_h - (line_h * 0.2)
-                painter.setPen(shadow_color)
-                painter.drawText(QPointF(item.start.x() + 1.2, y_pos + 1.2), line)
-                painter.setPen(qcolor)
-                painter.drawText(QPointF(item.start.x(), y_pos), line)
+            document = _text_document(item)
+            box = text_annotation_rect(item, document)
+            foreground, background = text_annotation_colors(item.color, item.text_background)
+            if item.text_background == 'solid':
+                painter.fillPath(text_callout_path(box, item.font_size), background)
+            elif background.alpha():
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(background)
+                radius = max(3.0, item.font_size * .3)
+                painter.drawRoundedRect(box, radius, radius)
+            painter.translate(box.topLeft() + QPointF(*text_annotation_padding(item)))
+            context = QAbstractTextDocumentLayout.PaintContext()
+            if item.text_background == 'none':
+                painter.save()
+                painter.translate(1.2, 1.2)
+                context.palette.setColor(QPalette.Text, QColor(0, 0, 0, 120))
+                document.documentLayout().draw(painter, context)
+                painter.restore()
+            context.palette.setColor(QPalette.Text, foreground)
+            document.documentLayout().draw(painter, context)
             painter.restore()
 
         elif item.tool == "watermark":

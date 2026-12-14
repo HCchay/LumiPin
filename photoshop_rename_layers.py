@@ -5,7 +5,7 @@ from urllib.parse import unquote
 from task_control import check_cancelled
 
 
-_LAYERS = r'''
+LAYER_HELPERS_JS = r'''
     var s = stringIDToTypeID;
     function getLayer(id) {
         var ref = new ActionReference();
@@ -111,7 +111,7 @@ RENAME_LAYER_PLAN_SCRIPT = r'''(function () {
         result.push([layers[i].id, encodeURIComponent(layers[i].name), encodeURIComponent(names[i])].join("\t"));
     }
     return result.join("\n");
-})()'''.replace('LAYER_HELPERS', _LAYERS)
+})()'''.replace('LAYER_HELPERS', LAYER_HELPERS_JS)
 
 
 _APPLY = r'''var lumiPinRenameLayers;
@@ -157,7 +157,7 @@ _APPLY = r'''var lumiPinRenameLayers;
     } finally {
         lumiPinRenameLayers = null;
     }
-})()'''.replace('LAYER_HELPERS', _LAYERS)
+})()'''.replace('LAYER_HELPERS', LAYER_HELPERS_JS)
 
 
 def rename_layers(app, window, native, cancel):
