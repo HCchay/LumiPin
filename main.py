@@ -313,7 +313,8 @@ def _single_instance_gate(argv: List[str]) -> Optional[int]:
     return None
 
 
-if __name__ == "__main__" and "--selftest" not in sys.argv:
+_UPDATE_PROBE = len(sys.argv) == 3 and sys.argv[1] == "--update-probe"
+if __name__ == "__main__" and "--selftest" not in sys.argv and not _UPDATE_PROBE:
     _gate_code = _single_instance_gate(sys.argv)
     if _gate_code is not None:
         sys.exit(_gate_code)
@@ -373,7 +374,7 @@ from actions_bar import MacVectorMenu, paint_vector_icon
 from brand_icon import paint_brand_logo_vector
 from capture_overlay import CaptureOverlay, LongShotDialog
 from clipboard_images import MAX_PENDING_BYTES, clipboard_pin_input
-from config_manager import ConfigManager
+from config_manager import APP_VERSION, ConfigManager
 import app_paths
 import startup_manager
 from pin_window import OcrResultDialog, PinWindow, file_pin_layout
@@ -752,7 +753,7 @@ class ConfigurationWindow(DarkHudDialog):
             side_layout.addWidget(btn)
 
         side_layout.addStretch(1)
-        ver_lbl = QLabel("LumiPin 2.5", sidebar)
+        ver_lbl = QLabel(f"LumiPin {APP_VERSION}", sidebar)
         ver_lbl.setWordWrap(True)
         ver_lbl.setObjectName("brandSub")
         side_layout.addWidget(ver_lbl)
@@ -828,6 +829,11 @@ class ConfigurationWindow(DarkHudDialog):
             self.chk_autostart.setToolTip(f"无法读取启动项：{exc}")
         self._initial_autostart = self.chk_autostart.isChecked()
         self._add_card_row(card_dock_vbox, "开机自动启动", self.chk_autostart, add_divider=True)
+
+        self.chk_updates = MacToggleSwitch("", card_dock)
+        self.chk_updates.setChecked(bool(self.config.get("System.AutoCheckUpdates", True)))
+        self.chk_updates.setToolTip("启动后及每 6 小时检查 GitHub 正式版。仅提醒，点击更新后才下载。")
+        self._add_card_row(card_dock_vbox, "自动检查更新", self.chk_updates, add_divider=True)
 
         self.chk_show_dock = MacToggleSwitch("", card_dock)
         self.chk_show_dock.setChecked(bool(self.config.get("System.ShowFloatingDock", True)))
@@ -1180,6 +1186,7 @@ class ConfigurationWindow(DarkHudDialog):
         self.config.set("Actions", actions_settings, auto_save=False)
         chosen_theme = str(self.cmb_theme_mode.currentData() or "system")
         self.config.set("System.ThemeMode", chosen_theme, auto_save=False)
+        self.config.set("System.AutoCheckUpdates", self.chk_updates.isChecked(), auto_save=False)
         self.config.set("System.ShowFloatingDock", self.chk_show_dock.isChecked(), auto_save=False)
         self.config.set("System.DockCloseAction", self.cmb_dock_close.currentData() or "ask", auto_save=False)
         self.config.set("Hotkeys.Capture", self.ed_cap1.text().strip(), auto_save=False)
@@ -1890,6 +1897,10 @@ class LumiPinController:
         self.tray.setToolTip("LumiPin (流光贴)\nF1/Ctrl+1: 跨屏截图 | F2/Ctrl+2: 贴图")
         self.tray_menu = MacVectorMenu()
         self.tray_history_menu = self.build_history_menu(self.tray_menu)
+        from update_ui import UpdateManager
+        self.updates = UpdateManager(self)
+        self.tray.messageClicked.connect(self.updates.show)
+        self.app.aboutToQuit.connect(self.updates.close)
         self._rebuild_tray_menu()
         self.tray.setContextMenu(self.tray_menu)
         self.tray.activated.connect(self._on_tray_activated)
@@ -2232,6 +2243,12 @@ class LumiPinController:
             icon_color=Theme.HUD_ICON,
         )
         act_cfg.triggered.connect(lambda checked=False: self.open_settings())
+
+        updates = getattr(self, "updates", None)
+        if updates is not None:
+            self.update_action = self.tray_menu.add_vector_action(
+                updates.menu_text(), icon_name="history", icon_color="#007AFF")
+            self.update_action.triggered.connect(updates.show)
 
         act_about = self.tray_menu.add_vector_action(
             "关于 LumiPin (流光贴)",
@@ -2811,7 +2828,7 @@ class LumiPinController:
 
         header_row = QHBoxLayout()
         header_row.setContentsMargins(0, 0, 0, 0)
-        brand_w = SettingsBrandWidget("LumiPin · 流光贴 (v2.5.0)", "截图 · 贴图 · 搜索", dlg)
+        brand_w = SettingsBrandWidget(f"LumiPin · 流光贴 (v{APP_VERSION})", "截图 · 贴图 · 搜索", dlg)
         header_row.addWidget(brand_w, 1)
         close_btn = RecorderVectorButton("", dlg, icon_name="close", radius=7.0)
         close_btn.setFixedSize(S(28), S(28))
@@ -2845,7 +2862,7 @@ class LumiPinController:
 
         dlg.exec_()
 
-    def quit_app(self, *, restart: bool = False) -> None:
+    def quit_app(self, *, restart: bool = False, update=None) -> None:
         if getattr(self, '_quit_pending', False):
             return
 
@@ -2854,9 +2871,14 @@ class LumiPinController:
                 return "截图尚未结束，请完成或取消截图后再重启。"
             if any(pin.is_editing_mark for pin in self.pin_windows):
                 return "贴图正在标注，请保留需要的内容，按空格结束标注后再重启。"
+            if update is not None and self.pin_windows:
+                return "请先保存并关闭桌面贴图，再点击重启并更新。"
             # 截图、选中文字和画布打开的问答窗口有不同的父窗口，统一检查各自的工作状态。
             if QApplication.instance() is not None:
+                from screenshot_ai_dialog import ScreenshotAIDialog
                 for window in QApplication.topLevelWidgets():
+                    if update is not None and isinstance(window, ScreenshotAIDialog) and window.isVisible():
+                        return "请先保留需要的 AI 回答并关闭问答窗口，再重启更新。"
                     check = getattr(window, 'restart_block_reason', None)
                     if check and window.isVisible():
                         reason = check()
@@ -2884,7 +2906,7 @@ class LumiPinController:
 
         def after_image_saves():
             self._quit_pending = False
-            self.quit_app(restart=restart)
+            self.quit_app(restart=restart, update=update)
 
         def finish():
             # 写入画布恢复副本时用户仍能开始新的截图、编辑或录制。
@@ -2897,7 +2919,13 @@ class LumiPinController:
                                           duration_ms=3000)
                 return
             restart_command = None
-            if restart:
+            if update is not None:
+                try:
+                    update.launch()
+                except (OSError, ValueError) as exc:
+                    self.hud_toast.show_toast("未能启动更新", str(exc), duration_ms=4500)
+                    return
+            elif restart:
                 try:
                     restart_command = startup_manager.launch_arguments()
                 except OSError as exc:
@@ -2951,6 +2979,11 @@ def _schedule_stale_recording_cleanup(delay_ms: int = 5000) -> None:
 
     def run() -> None:
         try:
+            from app_updates import cleanup_finished
+            cleanup_finished()
+        except Exception:
+            logging.getLogger(__name__).warning("清理旧升级程序失败", exc_info=True)
+        try:
             from recording_encoded import cleanup_stale_temp_dirs
             removed = cleanup_stale_temp_dirs()
             if removed:
@@ -3003,8 +3036,9 @@ def main() -> None:
         # 在后台线程登记，界面线程直接进入事件循环；旧配置缺少此项时默认开启。
         # 失败时由通知胶囊提示，并把配置改回实际状态（见 _on_autostart_applied）。
         controller.request_autostart(bool(controller.config.get("System.AutoStart", True)))
-        # 异常退出（断电、强制结束）可能留下录屏临时目录；启动稳定后在后台清理一次。
-        _schedule_stale_recording_cleanup()
+        controller.updates.start()
+        # 升级程序会观察新版启动后的前 8 秒，等它退出后再清理，关闭自动检查也能回收空间。
+        _schedule_stale_recording_cleanup(20000 if app_paths.is_frozen() else 5000)
 
     # 若通过 Quicker / 命令行冷启动并附带了动作指令，在事件循环启动后立即执行该动作
     init_cmd = _parse_cli_command(sys.argv)
@@ -3183,5 +3217,13 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if _UPDATE_PROBE:
+        # 升级器已替换程序文件，先验证 Qt 和主模块，禁止调用 IPC、安装钩子或写入个人配置。
+        from update_ui import UpdateManager
+        if not app_paths.is_frozen() or sys.argv[2] != APP_VERSION:
+            sys.exit(2)
+        probe = QApplication([])
+        apply_app_theme(probe)
+        sys.exit(0)
     main()
 

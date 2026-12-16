@@ -425,6 +425,18 @@ def run_pyinstaller(python: Path, spec: Path) -> None:
     report_missing_modules()
 
 
+def build_updater(python: Path, icon: Path) -> None:
+    # 主程序退出后其运行库才能替换，升级程序必须能独立运行。
+    log("  构建独立升级程序 LumiPinUpdate.exe")
+    target = BUILD / "updater"
+    target.mkdir(parents=True, exist_ok=True)
+    run([python, "-m", "PyInstaller", "--noconfirm", "--onefile", "--windowed", "--noupx",
+         "--name", "LumiPinUpdate", "--icon", icon, "--distpath", target / "dist",
+         "--workpath", target / "work", "--specpath", target, REPO / "update_installer.py"],
+        cwd=REPO, timeout=600)
+    shutil.copyfile(target / "dist" / "LumiPinUpdate.exe", INTERNAL / "LumiPinUpdate.exe")
+
+
 def report_missing_modules() -> None:
     """只提示由 LumiPin 自己的模块导入、却没能收集到的模块；第三方库的可选依赖缺失属于正常现象。"""
     warn = BUILD / "pyinstaller" / APP_NAME / f"warn-{APP_NAME}.txt"
@@ -865,6 +877,7 @@ def build(args) -> None:
 
     step(4, "运行 PyInstaller（约几分钟）")
     run_pyinstaller(python, spec)
+    build_updater(python, icon)
 
     step(5, "整理运行库")
     tidy_runtime()

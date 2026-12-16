@@ -167,3 +167,19 @@ def create_brand_icon() -> QIcon:
         icon.addPixmap(pix)
     return icon
 
+
+@lru_cache(maxsize=1)
+def update_tray_icon() -> QIcon:
+    """保留小尺寸的像素对齐，只给托盘图标加上新版本提示。"""
+    icon = QIcon()
+    for size in (*_SMALL_PIXEL_GRID, 40, 48, 64):
+        pix = create_brand_icon().pixmap(size, size)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor('white'), max(1., size / 20)))
+        painter.setBrush(QColor('#FF3B30'))
+        painter.drawEllipse(QRectF(size * .63, size * .035, size * .33, size * .33))
+        painter.end()
+        icon.addPixmap(pix)
+    return icon
+

@@ -19,7 +19,8 @@ from contextlib import suppress
 DEFAULT_CONFIG: Dict[str, Any] = {
     "Actions": DEFAULT_ACTION_SETTINGS,
     "System": {
-        "Version": "2.5.0.0",
+        "Version": "2.6.0.0",
+        "AutoCheckUpdates": True,
         "Language": "zh_CN",
         "ShowTrayIcon": True,
         "AutoStart": True,  # 当前用户登录 Windows 时自动启动
@@ -133,6 +134,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "IdleSeconds": 300,
     },
 }
+
+
+# 使用随程序发布的版本，旧配置里的 System.Version 不能决定是否升级。
+APP_VERSION = DEFAULT_CONFIG["System"]["Version"].rsplit(".", 1)[0]
 
 
 class ConfigManager:
