@@ -19,7 +19,7 @@ from contextlib import suppress
 DEFAULT_CONFIG: Dict[str, Any] = {
     "Actions": DEFAULT_ACTION_SETTINGS,
     "System": {
-        "Version": "2.6.0.0",
+        "Version": "2.6.1.0",
         "AutoCheckUpdates": True,
         "Language": "zh_CN",
         "ShowTrayIcon": True,
