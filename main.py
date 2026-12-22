@@ -375,6 +375,7 @@ from brand_icon import paint_brand_logo_vector
 from capture_overlay import CaptureOverlay, LongShotDialog
 from clipboard_images import MAX_PENDING_BYTES, clipboard_pin_input
 from config_manager import APP_VERSION, ConfigManager
+from desktop_sort_settings import DesktopSortSettings
 import app_paths
 import startup_manager
 from pin_window import OcrResultDialog, PinWindow, file_pin_layout
@@ -705,19 +706,22 @@ class ConfigurationWindow(DarkHudDialog):
     """
 
     def __init__(self, config: ConfigManager, on_saved_callback, parent: Optional[QWidget] = None,
-                 apply_autostart=None):
+                 apply_autostart=None, desktop_sort_settings=None):
         super().__init__(parent, radius=14.0)
         self.config = config
         self.on_saved_callback = on_saved_callback
         # 传入时开机启动项改由后台线程登记（见 LumiPinController.request_autostart）；
         # 不传（自检、单元测试）时保持保存时同步写入。
         self._apply_autostart = apply_autostart
+        self._desktop_sort = desktop_sort_settings or DesktopSortSettings(self)
+        self._initial_desktop_sort = None
         self._initial_theme_mode = str(self.config.get("System.ThemeMode", "system") or "system")
         self._sidebar_w = S(204)
         self._card_rows = []
         self.setWindowTitle("LumiPin (流光贴) · 系统设置")
         pad = self._shadow_pad
-        self.resize(S(760) + pad * 2, S(634) + pad * 2)
+        self._settings_size = QSize(S(760) + pad * 2, S(684) + pad * 2)
+        self.resize(self._settings_size)
 
         root_row = QHBoxLayout(self)
         root_row.setSizeConstraint(QLayout.SetNoConstraint)
@@ -798,7 +802,7 @@ class ConfigurationWindow(DarkHudDialog):
 
         hk_title = QLabel("快捷键与工作台", page_hk)
         hk_title.setObjectName("pageHeaderTitle")
-        hk_desc = QLabel("管理外观深浅色主题风格、灵动胶囊工作台显示状态与全局快捷键。", page_hk)
+        hk_desc = QLabel("设置外观、桌面图标归类、悬浮工作台和全局快捷键。", page_hk)
         hk_desc.setObjectName("pageHeaderDesc")
         hk_desc.setWordWrap(True)
         hk_vbox.addWidget(hk_title)
@@ -834,6 +838,14 @@ class ConfigurationWindow(DarkHudDialog):
         self.chk_updates.setChecked(bool(self.config.get("System.AutoCheckUpdates", True)))
         self.chk_updates.setToolTip("启动后及每 6 小时检查 GitHub 正式版。仅提醒，点击更新后才下载。")
         self._add_card_row(card_dock_vbox, "自动检查更新", self.chk_updates, add_divider=True)
+
+        self.chk_desktop_sort = MacToggleSwitch("", card_dock)
+        self.chk_desktop_sort.setAccessibleName("桌面图标自动归类")
+        self._sort_label = self._add_card_row(card_dock_vbox, "桌面图标自动归类", self.chk_desktop_sort)
+        self._sort_label.setBuddy(self.chk_desktop_sort)
+        self._show_desktop_sort(None, "正在读取")
+        self._sort_connected = False
+        self.finished.connect(self._detach_desktop_sort)
 
         self.chk_show_dock = MacToggleSwitch("", card_dock)
         self.chk_show_dock.setChecked(bool(self.config.get("System.ShowFloatingDock", True)))
@@ -1015,10 +1027,37 @@ class ConfigurationWindow(DarkHudDialog):
             row.setSpacing(S(4 if stacked else 12))
         self.search_page.set_compact_layout(compact)
         self.actions_page.set_compact_layout(compact)
-        pad = self._shadow_pad
-        fit_dialog_to_screen(self, QSize(S(760) + pad * 2, S(590) + pad * 2), area)
+        # 首屏容纳桌面开关及四个快捷键，小屏仍按可用工作区收缩。
+        fit_dialog_to_screen(self, self._settings_size, area)
         QDialog.showEvent(self, event)
+        if not self._sort_connected:
+            self._sort_connected = True
+            self._desktop_sort.state_changed.connect(self._show_desktop_sort)
+            self._show_desktop_sort(None, "正在读取")
+            self._desktop_sort.refresh()
         animate_window_entrance(self, slide_dy=0, duration_ms=195, spring=False)
+
+    def _show_desktop_sort(self, enabled, message):
+        self._initial_desktop_sort = enabled
+        label = "桌面图标自动归类"
+        tip = ("保存后生效。每分钟按类型将新增图标放入对应分区，文件路径不变。"
+               "关闭后保留现有分区和排列。")
+        if enabled is None:
+            status = message if message in ("正在读取", "正在保存") else (
+                "未配置" if "未配置" in message else "不可用")
+            label += f"（{status}）"
+            tip = message
+        self._sort_label.setText(label)
+        self._sort_label.setToolTip(tip)
+        self.chk_desktop_sort.setToolTip(tip)
+        self.chk_desktop_sort.setAccessibleDescription(tip)
+        self.chk_desktop_sort.setChecked(bool(enabled))
+        self.chk_desktop_sort.setEnabled(enabled is not None)
+
+    def _detach_desktop_sort(self, _result):
+        if self._sort_connected:
+            self._desktop_sort.state_changed.disconnect(self._show_desktop_sort)
+            self._sort_connected = False
 
     def apply_theme_styles(self) -> None:
         dark = is_dark_mode()
@@ -1122,7 +1161,7 @@ class ConfigurationWindow(DarkHudDialog):
         p.restore()
         p.end()
 
-    def _add_card_row(self, card_vbox: QVBoxLayout, label_text: str, control: QWidget, add_divider: bool = True) -> None:
+    def _add_card_row(self, card_vbox: QVBoxLayout, label_text: str, control: QWidget, add_divider: bool = True) -> QLabel:
         """向纯矢量 Grouped Inset Card 中添加一行左标题 + 右控件 + 1px 矢量分割线"""
         row_widget = QWidget()
         row_widget.setMinimumHeight(S(44))
@@ -1140,6 +1179,7 @@ class ConfigurationWindow(DarkHudDialog):
 
         if add_divider:
             card_vbox.addWidget(VectorRowDivider(row_widget))
+        return lbl
 
     def _save_all(self) -> None:
         from PyQt5.QtWidgets import QMessageBox
@@ -1213,6 +1253,10 @@ class ConfigurationWindow(DarkHudDialog):
             # 安全软件拦截时注册表写入可能被挂起几十秒：交给后台线程，其他设置已照常保存；
             # 结果由通知胶囊提示，失败时配置会改回实际状态。
             self._apply_autostart(autostart)
+        # 计划任务是唯一状态来源，取消、未改动或配置保存失败时不触碰它。
+        desktop_sort = self.chk_desktop_sort.isChecked()
+        if self._initial_desktop_sort is not None and desktop_sort != self._initial_desktop_sort:
+            self._desktop_sort.save(desktop_sort)
         if self.on_saved_callback:
             self.on_saved_callback()
         self.accept()
@@ -1878,6 +1922,8 @@ class LumiPinController:
         # 1. 创建悬浮工作台与纯矢量灵动通知胶囊（严格遵循配置 System.ShowFloatingDock，若已设为永久隐藏则不显示）
         self.dock = FloatingLauncherDock(self)
         self.hud_toast = HudToastWidget()
+        # 保存后设置窗口可立即关闭，由主控制器接收异步回读结果。
+        self._desktop_sort = DesktopSortSettings(self.app, self.hud_toast.show_toast)
         # 开机启动项在后台线程登记：安全软件拦截注册表写入时可能挂起几十秒，不能卡住界面线程。
         self._autostart_notify_success = False
         self._autostart_bridge = _AutoStartBridge(self._on_autostart_applied)
@@ -2796,6 +2842,7 @@ class LumiPinController:
             on_saved_callback=self._on_settings_saved,
             parent=self.dock,
             apply_autostart=lambda enabled: self.request_autostart(enabled, from_settings=True),
+            desktop_sort_settings=self._desktop_sort,
         )
         dlg.stack.setCurrentIndex(3) if search_page else None
         dlg.stack.setCurrentIndex(4) if action_page else None
