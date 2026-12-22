@@ -633,6 +633,7 @@ class ActionHub(QObject):
                     raise ValueError("无法恢复 Photoshop 窗口，未执行动作")
                 status = {
                     'export_png': '正在导出 PNG…',
+                    'save_layers_psd': '正在将选中图层另存为 PSD…',
                     'place_psd': '请选择要置入的文件…',
                     'convert_smart_object': '正在将选中图层转为智能对象…',
                     'rasterize_layers': '正在栅格化选中图层…',

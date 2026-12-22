@@ -12,7 +12,8 @@ import app_paths
 from ocr_protocol import encode_json, read_json, write_frame, MAX_HEADER_BYTES
 # 协议常量放在独立模块，host 不必导入本文件；这里继续导出 VERSION / UNCERTAIN / ACTIONS 兼容既有导入。
 from photoshop_protocol import (
-    VERSION, UNCERTAIN, ACTIONS, PROBE, BUSY_MESSAGE, TEMPORARY_PREFIX, temporary_name,
+    VERSION, UNCERTAIN, ACTIONS, PROBE, BUSY_MESSAGE, EXPORT_FORMATS, temporary_name,
+    is_export_temporary,
 )
 from task_control import TaskCancelled, check_cancelled
 from worker_process import WorkerProcess
@@ -20,9 +21,9 @@ from worker_process import WorkerProcess
 # 与 main.py 的 error.log 同目录；单文件上限 1 MiB，另保留一份 .1 旧日志。
 LOG_PATH = app_paths.data_dir() / 'photoshop_worker.log'
 # 导出与置入可能处理大文档并包含文件选择框，允许 selecting 阶段且执行阶段放宽到 180 秒；其余动作仍为 60 秒。
-HEAVY_ACTIONS = ('export_png', 'place_psd', 'place_files')
+HEAVY_ACTIONS = (*EXPORT_FORMATS, 'place_psd', 'place_files')
 DIALOG_ACTIONS = HEAVY_ACTIONS + ('rename_layers',)
-# 执行状态未确认后，按这些间隔（秒）复查残留的 PNG 临时文件，累计约 16 分钟。
+# 执行状态未确认后，按这些间隔（秒）复查残留的导出临时文件，累计约 16 分钟。
 CLEANUP_DELAYS = (10, 20, 30, 60, 120, 240, 480)
 # 临时文件的大小和修改时间至少保持这么久不变，才视为 Photoshop 已写完。
 QUIET_SECONDS = 5.0
@@ -30,13 +31,7 @@ CLOSE_WAIT_SECONDS = 0.2
 
 
 def _is_temporary(path):
-    name = path.name
-    if not (name.startswith(TEMPORARY_PREFIX) and name.endswith('.png')):
-        return False
-    try:
-        return temporary_name(name[len(TEMPORARY_PREFIX):-4]) == name
-    except ValueError:
-        return False
+    return any(is_export_temporary(path.name, action) for action in EXPORT_FORMATS)
 
 
 class PhotoshopWorker:
@@ -124,9 +119,9 @@ class PhotoshopWorker:
         if action == 'place_files':
             request['sources'] = list(sources)
         expected = None
-        if action == 'export_png':
+        if action in EXPORT_FORMATS:
             request['temporary'] = uuid.uuid4().hex
-            expected = temporary_name(request['temporary'])
+            expected = temporary_name(request['temporary'], action)
         limits = dict(self.limits, executing=self._execution_limit(action))
         events = queue.Queue(maxsize=8)
         deadline = time.monotonic() + limits['connecting']

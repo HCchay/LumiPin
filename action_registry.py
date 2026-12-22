@@ -64,6 +64,7 @@ ACTIONS = (
     Action("photoshop.remove_black", "图层去黑", "eraser", "photoshop", "remove_black", profile="photoshop", hint="黑底转透明 · 保留原图层 · 可撤销", keywords="quhei heidi touming unmult black to alpha"),
     Action("photoshop.rename_layers", "批量命名", "text", "photoshop", "rename_layers", profile="photoshop", hint="选中图层 · 编号、前后缀和替换 · 可撤销", keywords="piliang mingming chongmingming layer rename"),
     Action("photoshop.export_png", "导出 PNG", "save", "photoshop", "export_png", profile="photoshop", hint="当前画布 · 透明背景 · 自动编号", keywords="daochu png huabu export"),
+    Action("photoshop.save_layers_psd", "图层另存 PSD", "save", "photoshop", "save_layers_psd", profile="photoshop", hint="选中图层和组另存为一份 PSD · 保留画布尺寸", keywords="tuceng lingcun daochu 另存为 导出图层 save selected layers psd"),
     Action("photoshop.place_psd", "置入文件", "paste_pin", "photoshop", "place_psd", profile="photoshop", hint="PSD / PSB / PNG 等 · 嵌入智能对象 · 可撤销", keywords="zhiru wenjian psd psb png jpg jpeg tif tiff zhineng duixiang place smart object"),
     Action("photoshop.import_shortcuts", "导入快捷键预设", "ps_shortcuts_import", "photoshop", "import_shortcuts", profile="photoshop", hint="一键应用软件内置预设 · 自动备份原键位", keywords="kys kuaijiejian daoru yushe shortcut import preset"),
     Action("photoshop.export_shortcuts", "获取快捷键预设", "ps_shortcuts_export", "photoshop", "export_shortcuts", profile="photoshop", hint="提取当前 PS 快捷键 · 更新内置默认预设", keywords="kys kuaijiejian huoqu daochu beifen shortcut export preset"),

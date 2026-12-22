@@ -12,7 +12,8 @@ from xml.sax.saxutils import quoteattr
 
 import app_paths
 from photoshop_rename_layers import LAYER_HELPERS_JS, RENAME_LAYER_PLAN_SCRIPT, rename_layers
-from photoshop_protocol import UNCERTAIN, VerifiedPhotoshopFailure
+from photoshop_save_layers import PSD_DESTINATION_SCRIPT, save_layers_psd
+from photoshop_protocol import ACTIONS, UNCERTAIN, VerifiedPhotoshopFailure
 from task_control import check_cancelled
 
 
@@ -815,7 +816,8 @@ class _ProgressApp:
         self._last_phase = None
 
     def DoJavaScript(self, script):
-        phase = 'selecting' if script in (PNG_DESTINATION_SCRIPT, PSD_SOURCE_SCRIPT, RENAME_LAYER_PLAN_SCRIPT) else 'executing'
+        phase = 'selecting' if script in (PNG_DESTINATION_SCRIPT, PSD_DESTINATION_SCRIPT, PSD_SOURCE_SCRIPT,
+                                          RENAME_LAYER_PLAN_SCRIPT) else 'executing'
         if phase != self._last_phase:
             self._last_phase = phase
             self.progress(phase)
@@ -835,19 +837,7 @@ def _toggle_backdrop_message(result):
 
 
 def run_photoshop_action(action, window, native, cancel, progress=None, temporary_name=None, on_temporary=None, sources=()):
-    if action not in (
-        "clear_guides",
-        "export_png",
-        "place_psd",
-        "place_files",
-        "toggle_backdrop",
-        "remove_black",
-        "rename_layers",
-        "convert_smart_object",
-        "rasterize_layers",
-        "import_shortcuts",
-        "export_shortcuts",
-    ):
+    if action not in ACTIONS:
         raise ValueError("未注册的 Photoshop 动作")
     if window.executable != "photoshop.exe" or not native.valid(window):
         raise ValueError("原 Photoshop 窗口已关闭，请重新唤出轮盘")
@@ -869,11 +859,12 @@ def run_photoshop_action(action, window, native, cancel, progress=None, temporar
         check_cancelled(cancel)
         if not native.valid(window) or (action != 'place_files' and native.foreground() != window.hwnd):
             raise ValueError("窗口已切换，未执行动作；请回到 Photoshop 重新唤出轮盘")
-        if action == 'export_png':
+        if action in ('export_png', 'save_layers_psd'):
             # 仅在调用方提供时才传临时文件参数，保持原有四参数调用不变。
             extra = {key: value for key, value in (('temporary_name', temporary_name), ('on_temporary', on_temporary))
                      if value is not None}
-            return _export_png(app, window, native, cancel, **extra)
+            export = _export_png if action == 'export_png' else save_layers_psd
+            return export(app, window, native, cancel, **extra)
         if action == 'place_psd':
             return _place_psd(app, window, native, cancel)
         if action == 'place_files':
@@ -919,6 +910,8 @@ def run_photoshop_action(action, window, native, cancel, progress=None, temporar
             return _import_shortcuts(app, window, native, cancel)
         if action == 'export_shortcuts':
             return _export_shortcuts(app, window, native, cancel)
+        if action != 'clear_guides':
+            raise ValueError("未实现的 Photoshop 动作")
         result = str(app.DoJavaScript(CLEAR_GUIDES_SCRIPT))
     except pythoncom.com_error as exc:
         raise ValueError("Photoshop 暂时无法执行，请关闭其对话框后重试") from exc

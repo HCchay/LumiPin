@@ -792,6 +792,15 @@ class PanelTests(unittest.TestCase):
             self.hub.run('photoshop.export_png')
             run.assert_not_called()
 
+    def test_photoshop_save_layers_psd_closes_after_export(self):
+        self.show()
+        self.assertIn('photoshop.save_layers_psd', [a.id for a in self.hub.panel.wheel.items])
+        with patch('action_hub.run_photoshop_action', return_value='已另存 PSD：选中图层.psd') as run:
+            self.hub.run('photoshop.save_layers_psd')
+            wait_until(lambda: not self.hub.worker.busy)
+            self.assertEqual(run.call_args.args[0], 'save_layers_psd')
+        self.assertFalse(self.hub.panel.isVisible())
+
     def test_photoshop_place_psd_waits_for_picker_and_closes_after_success(self):
         self.show()
         self.assertIn('photoshop.place_psd', [a.id for a in self.hub.panel.wheel.items])

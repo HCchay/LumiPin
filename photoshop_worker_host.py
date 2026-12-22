@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from ocr_protocol import encode_json, read_json, write_frame, MAX_HEADER_BYTES
 # 只依赖协议常量模块，不把父进程侧的 photoshop_worker 监管代码拉进本进程。
 from photoshop_protocol import (VERSION, ACTIONS, UNCERTAIN, PROBE, VerifiedPhotoshopFailure,
-                                temporary_name, validate_place_sources)
+                                EXPORT_FORMATS, temporary_name, validate_place_sources)
 
 
 class TargetWindow:
@@ -73,9 +73,9 @@ def serve(source, output):
         raise ValueError('Photoshop 来源窗口无效')
     temporary = None
     sources = validate_place_sources(request.get('sources')) if request['action'] == 'place_files' else None
-    if request['action'] == 'export_png' and 'temporary' in request:
+    if request['action'] in EXPORT_FORMATS and 'temporary' in request:
         try:
-            temporary = temporary_name(request['temporary'])
+            temporary = temporary_name(request['temporary'], request['action'])
         except ValueError as exc:
             raise ValueError('Photoshop 请求无效') from exc
 

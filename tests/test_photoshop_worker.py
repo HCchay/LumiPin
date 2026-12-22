@@ -43,7 +43,8 @@ if r['action']=='probe' and mode in ('probe-hang','probe-error'):
  send(type='result',ok=False,message='Photoshop 暂时无法响应'); sys.exit(0)
 if mode in ('export-hang','export-bad'):
  out=base/'out'; out.mkdir(exist_ok=True)
- tmp=out/('.lumipin-png-'+r['temporary']+'.png') if mode=='export-hang' else out/'final.png'
+ ext='psd' if r['action']=='save_layers_psd' else 'png'
+ tmp=out/('.lumipin-'+ext+'-'+r['temporary']+'.'+ext) if mode=='export-hang' else out/'final.png'
  if mode=='export-hang': tmp.write_bytes(b'partial')
  send(type='phase',phase='selecting'); send(type='temporary',path=str(tmp)); send(type='phase',phase='executing')
  time.sleep(60)
@@ -337,6 +338,18 @@ while True:
         worker = self.worker(execution_timeout=.2, heavy_execution_timeout=3)
         self.assertTrue(worker.run('place_psd', WINDOW).isdigit())
         self.timed_out(worker, 'clear_guides')
+
+    def test_unconfirmed_psd_cleans_only_the_work_file(self):
+        out = self.base/'out'
+        out.mkdir()
+        original = out/'原稿.psd'
+        original.write_bytes(b'original')
+        self.mode('export-hang')
+        worker = self.worker(heavy_execution_timeout=.3, cleanup_delays=(1,) + (.3,)*5, quiet_seconds=0)
+        self.timed_out(worker, 'save_layers_psd')
+        temporary, = out.glob('.lumipin-psd-*.psd')
+        wait_for(lambda: not temporary.exists())
+        self.assertEqual(original.read_bytes(), b'original')
 
     def test_unconfirmed_export_temporary_is_cleaned_later_and_others_are_kept(self):
         out = self.base/'out'
@@ -675,6 +688,11 @@ assert.equal(history, 1);
         self.assertEqual((result['ok'], result['message']), (False, 'Photoshop 暂时无法响应'))
 
     def test_export_forwards_parent_named_temporary(self):
+        for action in ('export_png', 'save_layers_psd'):
+            with self.subTest(action=action):
+                self._check_export_temporary(action)
+
+    def _check_export_temporary(self, action):
         import photoshop_worker_host as host
         token = 'c' * 32
         folder = Path(tempfile.gettempdir())
@@ -685,13 +703,13 @@ assert.equal(history, 1);
             progress('executing')
             return 'exported'
 
-        request = dict(version=1, id='e', action='export_png', window=vars(WINDOW), temporary=token)
+        request = dict(version=1, id='e', action=action, window=vars(WINDOW), temporary=token)
         with patch.object(host, 'TargetWindow', return_value=Mock()), \
                 patch('photoshop_actions.run_photoshop_action', side_effect=fake_run) as run:
             messages = self.serve(request)
-        self.assertEqual(run.call_args.kwargs['temporary_name'], temporary_name(token))
+        self.assertEqual(run.call_args.kwargs['temporary_name'], temporary_name(token, action))
         self.assertEqual([m.get('phase') or m['type'] for m in messages], ['selecting', 'temporary', 'executing', 'result'])
-        self.assertEqual(messages[1]['path'], str(folder / temporary_name(token)))
+        self.assertEqual(messages[1]['path'], str(folder / temporary_name(token, action)))
         self.assertTrue(messages[3]['ok'])
 
     def test_malformed_temporary_token_is_rejected_before_touching_desktop(self):

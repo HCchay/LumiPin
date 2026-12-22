@@ -3,12 +3,12 @@ import re
 
 VERSION = 1
 UNCERTAIN = 'Photoshop 执行状态未确认；请先到 Photoshop 检查结果，避免重复操作。停止等待不代表 Photoshop 已停止执行。'
-ACTIONS = ('clear_guides', 'export_png', 'place_psd', 'place_files', 'toggle_backdrop', 'remove_black',
+ACTIONS = ('clear_guides', 'export_png', 'save_layers_psd', 'place_psd', 'place_files', 'toggle_backdrop', 'remove_black',
            'rename_layers', 'convert_smart_object', 'rasterize_layers', 'import_shortcuts', 'export_shortcuts')
 # 只读探测：上次结果未确认时，先确认 Photoshop 已能响应，再执行新的写操作。
 PROBE = 'probe'
 BUSY_MESSAGE = 'Photoshop 可能仍在执行上一次操作，请稍后再试，或先到 Photoshop 检查结果'
-TEMPORARY_PREFIX = '.lumipin-png-'
+EXPORT_FORMATS = {'export_png': 'png', 'save_layers_psd': 'psd'}
 _TOKEN = re.compile(r'[0-9a-f]{32}')
 
 
@@ -26,8 +26,16 @@ def validate_place_sources(sources):
     return tuple(dict.fromkeys(sources))
 
 
-def temporary_name(token):
-    """父进程生成的令牌 → PNG 临时文件名；令牌格式不对时拒绝，避免拼出任意路径。"""
+def temporary_name(token, action='export_png'):
+    """只允许指定导出动作及父进程生成的令牌，不能传任意路径。"""
     if not isinstance(token, str) or not _TOKEN.fullmatch(token):
         raise ValueError('Photoshop 临时文件令牌无效')
-    return f'{TEMPORARY_PREFIX}{token}.png'
+    ext = EXPORT_FORMATS[action]
+    return f'.lumipin-{ext}-{token}.{ext}'
+
+
+def is_export_temporary(name, action):
+    """与工作进程使用同一文件名规则，拒绝路径、错配的后缀和非本次格式。"""
+    ext = EXPORT_FORMATS[action]
+    token = name.removeprefix(f'.lumipin-{ext}-').removesuffix(f'.{ext}')
+    return bool(_TOKEN.fullmatch(token)) and temporary_name(token, action) == name
