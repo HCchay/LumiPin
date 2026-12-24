@@ -23,6 +23,7 @@ TOOL_ACTIONS = (
     ("ocr", "截图识字", "框选屏幕并识别文字 · OCR shizi"),
     ("restore", "恢复最近截图", "将最近截图重新贴到屏幕 · restore huifu"),
     ("history", "搜索截图历史", "按名称、日期或已识别文字查找 · history lishi"),
+    ("video-compress", "压缩视频", "视频压缩 · 画质或体积上限 · 支持多选 · shipin yasuo compress mp4"),
     ("video-merge", "视频拼接", "多段视频首尾无缝拼接 · 左右上下同屏对比 · shipin pinjie hebing hecheng concat merge"),
     ("spine-bake", "Spine 烘焙 / 精简", "物理骨骼烘焙 · 3.8 关键帧精简 · spine bake hongbei jingjian keyframe skel json"),
     ("settings", "打开设置", "快捷键、外观与搜索联动 · settings shezhi"),

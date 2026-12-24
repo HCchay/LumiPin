@@ -107,6 +107,7 @@ CLI_COMMANDS = (
     "reference-board",
     "capture-reference",
     "video-gif",
+    "video-compress",
     "spine-export",
     "spine-bake",
     "restore",
@@ -2151,8 +2152,9 @@ class LumiPinController:
             self.search.show()
         elif low == "actions":
             self.actions.toggle()
-        elif low in ("video-gif", "video-merge", "spine-export", "spine-bake"):
-            self.actions.show_conversion({'video-gif':'gif','video-merge':'merge','spine-export':'spine','spine-bake':'bake'}[low])
+        elif low in ("video-compress", "video-gif", "video-merge", "spine-export", "spine-bake"):
+            self.actions.show_conversion({'video-compress':'compress','video-gif':'gif','video-merge':'merge',
+                                          'spine-export':'spine','spine-bake':'bake'}[low])
         elif low == "history":
             self.search.show(scope="history")
         elif low in ("capture", "shot"):
@@ -2247,7 +2249,8 @@ class LumiPinController:
         )
         act_ocr.triggered.connect(lambda checked=False: self.start_capture_with_delay(auto_ocr=True))
 
-        for label, kind, icon in (("视频转 GIF…", "gif", "gif"), ("视频拼接…", "merge", "video_merge"),
+        for label, kind, icon in (("压缩视频…", "compress", "video_compress"),
+                                  ("视频转 GIF…", "gif", "gif"), ("视频拼接…", "merge", "video_merge"),
                                   ("Spine 单页导出…", "spine", "save"),
                                   ("Spine 烘焙 / 精简…", "bake", "play")):
             conversion_action = self.tray_menu.add_vector_action(label, icon_name=icon, icon_color="#0A84FF")

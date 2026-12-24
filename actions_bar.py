@@ -610,6 +610,22 @@ def paint_vector_icon(p: QPainter, icon_name: str, color_hex: str = ICON_COLOR, 
             arrow.lineTo(13.7, 5.2)
         p.drawPath(arrow)
 
+    elif icon_name == "video_compress":
+        # 上下边线向中间收拢，中心保留播放标识。
+        lines = QPainterPath()
+        for y, sign in ((3, 1), (19, -1)):
+            lines.moveTo(2.5, y + 4 * sign)
+            lines.lineTo(2.5, y)
+            lines.lineTo(19.5, y)
+            lines.lineTo(19.5, y + 4 * sign)
+        p.drawPath(lines)
+        play = QPainterPath()
+        play.moveTo(8, 6.5)
+        play.lineTo(15.5, 11)
+        play.lineTo(8, 15.5)
+        play.closeSubpath()
+        p.fillPath(play, c)
+
     elif icon_name == "video_merge":
         # 视频拼接图标：左右两枚圆角胶片帧由无缝桥接扣相连，左侧带播放三角（奇偶环纯矢量填充）
         frames = QPainterPath()

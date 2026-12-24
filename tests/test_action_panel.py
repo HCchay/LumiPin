@@ -615,14 +615,14 @@ class SelectionTypeTests(unittest.TestCase):
 
     def test_type_entries_sort_after_common_file_entries(self):
         registry = ActionRegistry()
-        types = ['explorer.group', 'explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place', 'explorer.video_gif', 'explorer.video_merge',
+        types = ['explorer.group', 'explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place', 'explorer.video_compress', 'explorer.video_gif', 'explorer.video_merge',
                  'explorer.spine_export', 'explorer.spine_bake']
         self.assertEqual([a.id for a in registry.applicable('explorer')][-(len(self.COMMON)+len(types)):], self.COMMON + types)
         # 收藏只在各自分组内靠前：类型入口始终排在复制路径、文件名和批量重命名之后。
         favorites = ['explorer.photoshop', 'explorer.rename']
         ids = [a.id for a in registry.applicable('explorer', favorites=favorites)][-(len(self.COMMON)+len(types)):]
         self.assertEqual(ids, ['explorer.rename', 'explorer.paths', 'explorer.names', 'explorer.photoshop',
-                               'explorer.group', 'explorer.pin', 'explorer.photoshop_place', 'explorer.video_gif', 'explorer.video_merge',
+                               'explorer.group', 'explorer.pin', 'explorer.photoshop_place', 'explorer.video_compress', 'explorer.video_gif', 'explorer.video_merge',
                                'explorer.spine_export', 'explorer.spine_bake'])
 
 
@@ -2066,8 +2066,10 @@ class PanelTests(unittest.TestCase):
                 self.show()
                 wait_until(lambda: not self.hub._visibility_task.busy)
                 self.assertEqual(gif in {a.id for a in self.hub.panel.wheel.items}, visible)
+                self.assertEqual('explorer.video_compress' in {a.id for a in self.hub.panel.wheel.items}, visible)
                 self.hub.panel.refresh()  # 收藏或排序刷新不能绕过筛选。
                 self.assertEqual(gif in {a.id for a in self.hub.panel.wheel.items}, visible)
+                self.assertEqual('explorer.video_compress' in {a.id for a in self.hub.panel.wheel.items}, visible)
         # 没选视频时直接执行也会被拦下，不去读取选区。
         self.native.selected_files = Mock(return_value=(str(image),))
         self.show()
@@ -2097,12 +2099,12 @@ class PanelTests(unittest.TestCase):
         folder = root/'目录'
         folder.mkdir()
         common = ['explorer.paths', 'explorer.names', 'explorer.rename']
-        everything = common + ['explorer.group', 'explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place', 'explorer.video_gif', 'explorer.video_merge',
+        everything = common + ['explorer.group', 'explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place', 'explorer.video_compress', 'explorer.video_gif', 'explorer.video_merge',
                                'explorer.spine_export', 'explorer.spine_bake']
         cases = (((), [], 1), ((folder,), common, 1),
                  ((png,), common + ['explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place'], 2),
                  ((png, png2), common + ['explorer.group', 'explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place'], 2), ((psd,), common + ['explorer.photoshop', 'explorer.photoshop_place'], 1),
-                 ((mp4,), common + ['explorer.video_gif', 'explorer.video_merge'], 1),
+                 ((mp4,), common + ['explorer.video_compress', 'explorer.video_gif', 'explorer.video_merge'], 2),
                  ((spine,), common + ['explorer.spine_export', 'explorer.spine_bake'], 1),
                  ((skel,), common + ['explorer.spine_bake'], 1), ((txt,), common, 1),
                  ((gif,), common + ['explorer.pin', 'explorer.photoshop', 'explorer.photoshop_place'], 2), (None, everything, 2))
@@ -2112,7 +2114,7 @@ class PanelTests(unittest.TestCase):
                 self.show()
                 wait_until(lambda: not self.hub._visibility_task.busy)
                 ids = [a.id for a in self.hub.panel.wheel.items]
-                # 前 9 个通用动作位置不变；资源管理器入口按选区类型排在后面。
+                # 通用动作位置不变；资源管理器入口按选区类型排在后面。
                 self.assertEqual(ids[GENERAL_ACTION_COUNT:], expected)
                 self.assertEqual(self.hub.panel.wheel.pages, pages)
                 self.hub.panel.refresh()  # 收藏或排序刷新得到同样的顺序。
@@ -2192,7 +2194,7 @@ class PanelTests(unittest.TestCase):
         # 读取超时按未知处理：已显示的入口不动，其余入口追加在后面，共 2 页。
         ids = [a.id for a in self.hub.panel.wheel.items]
         self.assertEqual(ids[:len(before)], before)
-        self.assertEqual(len(ids), GENERAL_ACTION_COUNT + 11)
+        self.assertEqual(len(ids), GENERAL_ACTION_COUNT + 12)
         self.assertEqual(self.hub.panel.wheel.pages, 2)
         gate.set()
         wait_until(finished.is_set)
@@ -2451,7 +2453,7 @@ class PanelTests(unittest.TestCase):
         self.show()  # 测试替身没有选区读取器，入口全部显示。
         panel = self.hub.panel
         ids = [a.id for a in panel.wheel.items]
-        self.assertEqual(len(ids), GENERAL_ACTION_COUNT + 11)
+        self.assertEqual(len(ids), GENERAL_ACTION_COUNT + 12)
         rename, pin = ids.index('explorer.rename'), ids.index('explorer.pin')
         self.assertEqual(ids[rename + 1:pin], ['explorer.group'])
         previous = list(self.hub.settings['order'])
@@ -2541,6 +2543,44 @@ class PanelTests(unittest.TestCase):
                 wait_until(lambda: not dialog.job.busy)
             self.assertTrue(self.hub.prepare_quit())
             self.assertEqual(dialog.table.item(0, 1).text(), '成功')
+
+    def test_compress_first_page_mixed_selection_and_size_controls(self):
+        from video_compress import CompressionResult, CompressionBatch
+        source = Path(self.tmp.name) / '预览.MOV'
+        text = source.with_suffix('.txt')
+        source.touch()
+        text.touch()
+        self.native.window = WindowContext(101, 12345, 'explorer.exe', '素材')
+        self.native.copy_files = (str(source), str(text))
+        self.native.selected_files = lambda window, cancel: self.native.copy_files
+        self.show()
+        wait_until(lambda: not self.hub._visibility_task.busy)
+        self.assertIn('explorer.video_compress', [a.id for a in self.hub.panel.wheel.items[:16]])
+        self.hub.run('explorer.video_compress')
+        wait_until(lambda: 'compress' in self.hub._conversion_dialogs)
+        dialog = self.hub._conversion_dialogs['compress']
+        self.assertEqual(dialog.paths, (str(source),))
+        self.assertEqual(dialog.skipped, (str(text),))
+        self.assertEqual(dialog.quality.currentData(), 23)
+        self.assertTrue(dialog.target_mb.isHidden())
+        dialog.mode.setCurrentIndex(dialog.mode.findData('size'))
+        self.assertTrue(dialog.quality.isHidden())
+        self.assertFalse(dialog.target_mb.isHidden())
+        dialog.target_mb.setValue(15)
+        dialog.keep_audio.setChecked(False)
+        dialog.advanced.click()
+        self.assertFalse(dialog.timeout.isHidden())
+        item = CompressionResult(str(source), 'ok', 'out.mp4', before=30000000, after=14000000)
+        with patch('conversion_dialog.resolve_ffmpeg', return_value='ffmpeg'), \
+                patch('video_compress.compress_batch', return_value=CompressionBatch((item,), dialog.skipped)) as work:
+            QTest.mouseClick(dialog.start_btn, Qt.LeftButton)
+            wait_until(lambda: not dialog.job.busy)
+        selection, options = work.call_args.args[:2]
+        self.assertEqual(selection.videos, dialog.paths)
+        self.assertEqual((options.target_mb, options.keep_audio), (15, False))
+        self.assertFalse(dialog.isVisible())
+        self.assertIn('16.00 MB', dialog.status.text())
+        self.assertEqual(self.config.get('VideoCompress')['mode'], 'size')
 
     def test_video_gif_real_encoding_through_explorer_action_and_ui_click(self):
         from video_gif import resolve_ffmpeg, run_process, verify_gif

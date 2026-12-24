@@ -85,7 +85,7 @@ SPINEBAKE_OMITTED = ("webgpu",)
 # 精简 3.8 工程的 spine_keyopt_project 由 spine_keyopt.run_spine_batch 按需导入，也一并列出。
 HIDDEN_IMPORTS = ("input_hook_host", "ocr_worker_host", "photoshop_worker_host",
                   "spine_keyopt", "spine38_format", "spine_keyopt_engine", "spine_keyopt_project",
-                  "video_merge", "video_merge_dialog")
+                  "video_merge", "video_merge_dialog", "video_compress")
 EXCLUDES = ("pypinyin", "tkinter", "_tkinter", "tests", "pytest", "IPython", "matplotlib")
 
 # 只替换与 System32 同名的 VC 运行库；numpy.libs 等改过名的私有副本互不影响，保持原样。

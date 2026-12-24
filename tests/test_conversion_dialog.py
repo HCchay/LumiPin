@@ -84,7 +84,7 @@ class ConversionDialogTests(unittest.TestCase):
         self.assertIsNone(dialog.job.future)
 
     def test_empty_tray_dialog_can_add_and_append_inputs_without_auto_start(self):
-        for kind, suffix in (('gif', '.mp4'), ('spine', '.spine')):
+        for kind, suffix in (('gif', '.mp4'), ('compress', '.mp4'), ('spine', '.spine')):
             with self.subTest(kind=kind):
                 dialog = self.dialog(kind=kind)
                 source, other = self.file(kind+'-first'+suffix), self.file(kind+'-other'+suffix)

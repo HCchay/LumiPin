@@ -24,7 +24,8 @@ from ui_theme import S
 
 log = logging.getLogger(__name__)
 
-CONVERSIONS = {'video_gif':'gif', 'video_merge':'merge', 'spine_export':'spine', 'spine_bake':'bake'}
+CONVERSIONS = {'video_compress':'compress', 'video_gif':'gif', 'video_merge':'merge',
+               'spine_export':'spine', 'spine_bake':'bake'}
 
 
 def classify_selection(paths, image_suffixes, cancel=None):
