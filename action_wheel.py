@@ -4,9 +4,10 @@
 入口增减（例如资源管理器读到选区类型后补上或撤下入口）在原位置淡入淡出，不直接跳变。"""
 import math
 from PyQt5.QtCore import Qt, QPointF, QRectF, QSize, pyqtSignal, QVariantAnimation, QEasingCurve
-from PyQt5.QtGui import QBrush, QColor, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QLinearGradient
+from PyQt5.QtGui import QBrush, QColor, QFontMetrics, QGradient, QPainter, QPainterPath, QPen, QPixmap, QLinearGradient
 from PyQt5.QtWidgets import QWidget
 from actions_bar import paint_vector_icon
+from action_registry import DEFAULT_ACTION_SETTINGS
 from ui_theme import S, make_font, is_dark_mode
 from wheel_glass import corner_radius, fit_corner
 
@@ -87,9 +88,8 @@ class ActionWheel(QWidget):
         self._background_size = None
         self.background_gaps = True
         self.background_opacity = 1.0
-        # 背景模式：solid 纯色 / image 个人图片 / glass 玻璃材质（由面板在弹出前截取背后画面生成）。
-        self.background_mode = "solid"
-        self.glass_style = "liquid"
+        self.background_mode = DEFAULT_ACTION_SETTINGS["background_mode"]
+        self.glass_style = DEFAULT_ACTION_SETTINGS["glass_style"]
         self._glass = None
         self._glass_brush = None
         self._glass_shadows = ()
@@ -143,6 +143,12 @@ class ActionWheel(QWidget):
     def set_background(self, path):
         """只在更换图片时读取文件，动画期间复用已缩放的位图。"""
         self._background = QPixmap(str(path)) if path else QPixmap()
+        # 面板也可直接传入图片，此时没有设置页替它切换模式。
+        if not self._background.isNull():
+            self.background_mode = "image"
+            self.clear_glass()
+        else:
+            self.background_mode = DEFAULT_ACTION_SETTINGS["background_mode"]
         self._background_scaled = QPixmap()
         self._background_size = None
         self.update()
@@ -192,10 +198,21 @@ class ActionWheel(QWidget):
             self.update()
 
     def _active_glass(self):
-        # 尺寸变化（例如移到另一块屏幕）后快照不再对齐，本次改用纯色。
+        # 尺寸变化（例如移到另一块屏幕）后快照不再对齐，本次用静态玻璃。
         if self.background_mode != "glass" or self._glass_brush is None or self._glass.size() != self.size():
             return None
         return self._glass_brush
+
+    @staticmethod
+    def _static_glass(dark):
+        """未取得快照时保留弧面高光。底色不透明，尊重系统透明效果开关。"""
+        gradient = QLinearGradient(0, 0, .35, 1)
+        gradient.setCoordinateMode(QGradient.ObjectBoundingMode)
+        colors = (("#626b7a", "#3c4351", "#282e3a", "#3a414f") if dark else
+                  ("#ffffff", "#f0f4fa", "#dce4ef", "#edf2f9"))
+        for stop, color in zip((0, .24, .8, 1), colors):
+            gradient.setColorAt(stop, QColor(color))
+        return QBrush(gradient)
 
     def _slot_opacity(self, slot):
         """单个扇区的绘制透明度：空槽更淡，忙碌或禁用时整体变淡；入口淡入淡出时随进度过渡。"""
@@ -580,7 +597,7 @@ class ActionWheel(QWidget):
         painter.drawText(rect, flags, text)
 
     def _paint_item(self, painter, slot, path, action, active, style):
-        """画一个入口：底色（玻璃 / 纯色 / 个人图片）、悬停效果、图标、标题和收藏星标；透明度由调用方设置。"""
+        """绘制玻璃或图片底色、悬停效果、图标、标题和收藏星标。"""
         dark, fg, surface, border, blue, factor, glass, textured = style
         highlight = self.hover_amount(slot) if active else 0.0
         if glass is not None:
@@ -654,12 +671,14 @@ class ActionWheel(QWidget):
         opacity = self.display_opacity() * (1 if self.isEnabled() else .45)
         painter.setOpacity(opacity)
         glass = self._active_glass()
-        textured = glass is None and not self._background.isNull()
+        textured = self.background_mode == "image" and not self._background.isNull()
         if glass is not None:
             painter.setRenderHint(QPainter.SmoothPixmapTransform)
             self._paint_glass_shadows(painter, opacity)
         elif textured:
             self._paint_background(painter, center, outer)
+        else:
+            glass = self._static_glass(dark)
         style = (dark, fg, surface, border, blue, factor, glass, textured)
         for slot in range(self.PAGE_SIZE):
             index = self.page*self.PAGE_SIZE+slot

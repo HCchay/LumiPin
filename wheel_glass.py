@@ -57,7 +57,7 @@ def normalize_style(style):
 
 
 def transparency_enabled():
-    """读取 Windows「透明效果」开关；关闭时轮盘改用纯色。读取失败按开启处理。"""
+    """读取 Windows「透明效果」开关；关闭时轮盘改用静态玻璃。读取失败按开启处理。"""
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
@@ -319,8 +319,8 @@ def prewarm(key, wait=False):
 def _build_worker(key, event):
     try:
         geo = build_geometry(key)
-    except Exception:  # noqa: BLE001  几何生成失败只影响外观，轮盘继续使用纯色
-        log.warning("轮盘玻璃材质的几何缓存生成失败，改用纯色：%s", key, exc_info=True)
+    except Exception:  # noqa: BLE001  几何生成失败只影响外观，轮盘继续使用静态玻璃
+        log.warning("轮盘玻璃材质的几何缓存生成失败，改用静态玻璃：%s", key, exc_info=True)
         with _lock:
             _failed.add(key)
     else:

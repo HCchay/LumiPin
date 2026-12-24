@@ -2680,7 +2680,7 @@ class PanelTests(unittest.TestCase):
         from action_settings import action_settings, background_path
         page = ActionSettingsPage(self.config)
         self.addCleanup(page.deleteLater)
-        self.assertEqual(page.value()["background_mode"], "solid")
+        self.assertEqual(page.value()["background_mode"], "glass")
         source = Path(self.tmp.name) / "个人图片.png"
         sample = QImage(60, 60, QImage.Format_RGB32)
         sample.fill(QColor("#205080"))
@@ -2729,7 +2729,7 @@ class PanelTests(unittest.TestCase):
         self.hub.apply_settings()
         self.assertTrue(self.hub.panel.wheel._background.isNull())
         with tempfile.TemporaryDirectory() as other:
-            self.assertEqual(action_settings(ConfigManager(other))["background_mode"], "solid")
+            self.assertEqual(action_settings(ConfigManager(other))["background_mode"], "glass")
 
     def test_background_save_button_imports_and_refreshes_live_wheel(self):
         source = Path(self.tmp.name) / "背景.png"
@@ -2750,16 +2750,25 @@ class PanelTests(unittest.TestCase):
         self.assertAlmostEqual(self.hub.panel.wheel.background_opacity, .35)
         self.assertFalse(self.hub.panel.wheel._background.isNull())
 
-    def test_background_legacy_migration_preserves_image_and_explicit_solid(self):
+    def test_background_migration_preserves_legacy_images_and_upgrades_solid(self):
         from action_settings import action_settings
         legacy = Path(self.tmp.name) / "Assets" / "action-wheel-background.png"
         legacy.parent.mkdir()
         sample = QImage(40, 40, QImage.Format_RGB32)
         sample.fill(Qt.white)
         sample.save(str(legacy))
-        self.assertEqual(action_settings(self.config)["background_mode"], "image")
-        self.config.set("Actions.background_mode", "solid")
-        self.assertEqual(action_settings(self.config)["background_mode"], "solid")
+        for prior in ({}, {"background_mode": None}):
+            self.config.set("Actions", prior)
+            migrated = action_settings(ConfigManager(self.tmp.name))
+            self.assertEqual(migrated["background_mode"], "image")
+            self.assertEqual(migrated["background_image"], "Assets/action-wheel-background.png")
+        self.config.set("Actions", dict(background_mode="solid", mouse_button="x2",
+                                        background_image="Assets/saved.png"))
+        upgraded = ConfigManager(self.tmp.name)
+        self.assertEqual(upgraded.get("Actions.background_mode"), "glass")
+        self.assertEqual(upgraded.get("Actions.mouse_button"), "x2")
+        self.assertEqual(upgraded.get("Actions.background_image"), "Assets/saved.png")
+        self.assertEqual(action_settings(self.config)["background_mode"], "glass")
 
     def test_cancel_and_invalid_settings_do_not_import_selected_background(self):
         source = Path(self.tmp.name) / "待选图片.png"
@@ -2796,9 +2805,9 @@ class PanelTests(unittest.TestCase):
         rows = ("glass_style", "glass_note", "background_gaps", "background_opacity")
         page = ActionSettingsPage(self.config)
         self.addCleanup(page.deleteLater)
-        self.assertEqual(page.value()["background_mode"], "solid")
-        self.assertEqual([shown(page, name) for name in rows], [False] * 4)
-        page.background_mode.setCurrentIndex(page.background_mode.findData("glass"))
+        self.assertEqual(page.value()["background_mode"], "glass")
+        self.assertEqual([page.background_mode.itemData(i) for i in range(page.background_mode.count())],
+                         ["glass", "image"])
         self.assertEqual([shown(page, name) for name in rows], [True, True, False, False])
         self.assertEqual(page.background_name.text(), "使用玻璃材质")
         self.assertEqual([page.glass_style.itemText(i) for i in range(page.glass_style.count())],
@@ -2819,9 +2828,9 @@ class PanelTests(unittest.TestCase):
         again.background_mode.setCurrentIndex(again.background_mode.findData("image"))
         self.assertEqual([shown(again, name) for name in rows], [False, False, True, True])
         # 配置被手动改坏时回到默认外观，列表等不可哈希的值也不会报错。
-        for mode, style, expected in (("chrome", "frosted", ("solid", "frosted")),
+        for mode, style, expected in (("chrome", "frosted", ("glass", "frosted")),
                                       ("glass", "neon", ("glass", "liquid")),
-                                      (["glass"], 3, ("solid", "liquid"))):
+                                      (["glass"], 3, ("glass", "liquid"))):
             self.config.set("Actions.background_mode", mode)
             self.config.set("Actions.glass_style", style)
             settings = action_settings(self.config)
@@ -2875,7 +2884,7 @@ class PanelTests(unittest.TestCase):
         # 内外圈之间的缝隙露出背后的桌面，只有很淡的投影。
         self.assertLess(pixel(QPointF(0, -outer * .59)).alpha(), 150)
 
-    def test_glass_without_cached_geometry_opens_solid_and_prewarms(self):
+    def test_glass_without_cached_geometry_opens_static_and_prewarms(self):
         import wheel_glass
         self._glass_settings()
         wheel = self.hub.panel.wheel
@@ -2884,13 +2893,13 @@ class PanelTests(unittest.TestCase):
                 patch.object(wheel_glass, "prewarm") as prewarm, \
                 patch.object(wheel_glass, "capture") as capture:
             self.show()
-        # 几何缓存还没生成时本次用纯色，不截图，并在后台补上当前尺寸的缓存。
+        # 几何缓存还没生成时本次用静态玻璃，不截图，并在后台补上当前尺寸的缓存。
         capture.assert_not_called()
         self.assertIsNone(wheel._active_glass())
         prewarm.assert_called_once_with(wheel_glass.geometry_key(
             wheel.width(), wheel.height(), ui_theme.S(8), ui_theme.S(5), "liquid"))
 
-    def test_glass_falls_back_to_solid_when_transparency_off_or_capture_fails(self):
+    def test_glass_falls_back_to_static_when_transparency_off_or_capture_fails(self):
         import wheel_glass
         self._glass_settings()
         panel, wheel = self.hub.panel, self.hub.panel.wheel
@@ -2905,13 +2914,21 @@ class PanelTests(unittest.TestCase):
         # 系统「透明效果」关闭：不截图，旧快照也不再使用。
         capture.assert_not_called()
         self.assertIsNone(wheel._glass_brush)
+        for dark in (True, False):
+            brush = wheel._static_glass(dark)
+            stops = brush.gradient().stops()
+            self.assertTrue(all(color.alpha() == 255 for _, color in stops))
+            self.assertGreater(stops[0][1].lightness(), stops[2][1].lightness())
+        with patch.object(wheel, "_static_glass", wraps=wheel._static_glass) as fallback:
+            wheel.grab()
+            self.assertTrue(fallback.called)
         for first in (True, False):
             panel.hide()
             wheel.set_glass(stale)
             with patch.object(wheel_glass, "cached_geometry", return_value=geo), \
                     patch.object(wheel_glass, "transparency_enabled", return_value=True), \
                     patch.object(wheel_glass, "capture", side_effect=OSError("截图失败")) as capture:
-                # 截图失败照常弹出纯色轮盘；第一次写 WARNING，之后降为 DEBUG，不刷屏。
+                # 截图失败照常弹出静态玻璃轮盘；第一次写 WARNING，之后降为 DEBUG，不刷屏。
                 with (self.assertLogs("action_panel", "WARNING") if first
                       else self.assertNoLogs("action_panel", "WARNING")):
                     self.show()
@@ -2949,7 +2966,8 @@ class PanelTests(unittest.TestCase):
         wheel = self.hub.panel.wheel
         with patch.object(wheel_glass, "prewarm") as prewarm:
             self.hub.apply_settings()
-        prewarm.assert_not_called()
+        self.assertTrue(prewarm.called)
+        self.assertEqual((wheel.background_mode, wheel.glass_style), ("glass", "liquid"))
         image = QImage(64, 64, QImage.Format_RGB32)
         image.fill(Qt.red)
         wheel.set_glass(image)
@@ -2964,11 +2982,11 @@ class PanelTests(unittest.TestCase):
         for key in keys:
             self.assertEqual(key[0], key[1])
             self.assertEqual(key[2:], (ui_theme.S(8), ui_theme.S(5), "frosted"))
-        self.config.set("Actions.background_mode", "solid")
+        self.config.set("Actions.background_mode", "image")
         with patch.object(wheel_glass, "prewarm") as prewarm:
             self.hub.apply_settings()
         prewarm.assert_not_called()
-        self.assertEqual(wheel.background_mode, "solid")
+        self.assertEqual(wheel.background_mode, "image")
 
     def test_panel_bounds_render_and_warm_open_timings(self):
         old = ui_theme._scale_cache

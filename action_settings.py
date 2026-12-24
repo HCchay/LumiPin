@@ -19,16 +19,8 @@ def action_settings(config):
     for key in ("order", "favorites"):
         settings[key] = list(dict.fromkeys("translate.capture" if item == "translate.clipboard" else item
                                            for item in settings[key]))
-    # 兼容此前固定文件的个人背景；新安装没有个人图片，默认使用纯色。
-    if settings["background_mode"] is None:
-        base = getattr(config, "base_dir", None)
-        legacy = Path(base) / "Assets" / "action-wheel-background.png" if base else None
-        settings["background_mode"] = "image" if legacy and legacy.is_file() else "solid"
-        if settings["background_mode"] == "image":
-            settings["background_image"] = "Assets/action-wheel-background.png"
-    # 配置被手动改坏时回到默认外观。
-    if settings["background_mode"] not in ("solid", "image", "glass"):
-        settings["background_mode"] = "solid"
+    if settings["background_mode"] not in ("image", "glass"):
+        settings["background_mode"] = DEFAULT_ACTION_SETTINGS["background_mode"]
     if settings["glass_style"] not in tuple(key for key, _ in GLASS_STYLES):
         settings["glass_style"] = DEFAULT_ACTION_SETTINGS["glass_style"]
     try:
@@ -68,9 +60,8 @@ class ActionSettingsPage(QWidget):
         look.setContentsMargins(S(16), S(14), S(16), S(14))
         look.setVerticalSpacing(S(12))
         self.background_mode = RecorderVectorComboBox(appearance)
-        self.background_mode.addItem("纯色（默认）", "solid")
+        self.background_mode.addItem("玻璃材质（默认）", "glass")
         self.background_mode.addItem("个人图片", "image")
-        self.background_mode.addItem("玻璃材质", "glass")
         self.background_mode.setCurrentIndex(max(0, self.background_mode.findData(self.original["background_mode"])))
         look.addRow("轮盘背景", self.background_mode)
         self.glass_style = RecorderVectorComboBox(appearance)
@@ -79,7 +70,7 @@ class ActionSettingsPage(QWidget):
         self.glass_style.setCurrentIndex(max(0, self.glass_style.findData(self.original["glass_style"])))
         self.glass_style.setToolTip("液态玻璃：边缘折射明显，带很淡的彩边\n折中：折射较轻，模糊更多\n经典毛玻璃：只模糊、不折射")
         look.addRow("玻璃风格", self.glass_style)
-        self.glass_note = QLabel("弹出时截取背后的画面生成，打开期间不随背景变化；系统「透明效果」关闭时自动改用纯色。", appearance)
+        self.glass_note = QLabel("玻璃在轮盘弹出时生成。关闭系统透明效果后使用不透明的静态玻璃。", appearance)
         self.glass_note.setWordWrap(True)
         self.glass_note.setObjectName("pageHeaderDesc")
         look.addRow(self.glass_note)
@@ -106,7 +97,7 @@ class ActionSettingsPage(QWidget):
         self.background_opacity.setValue(self.original["background_opacity"])
         self.background_opacity.setToolTip("数值越低，图片越透明；文字和图标保持清晰。")
         look.addRow("图片不透明度", self.background_opacity)
-        local_note = QLabel("仅保存到本机；保存后立即生效。切换纯色可恢复默认外观。", appearance)
+        local_note = QLabel("图片仅保存在本机，切回玻璃材质后仍可再次使用。", appearance)
         local_note.setWordWrap(True)
         local_note.setObjectName("pageHeaderDesc")
         look.addRow(local_note)
@@ -211,7 +202,7 @@ class ActionSettingsPage(QWidget):
             self.background_preview.setPixmap(pixmap.scaled(S(62), S(62), Qt.KeepAspectRatio, Qt.SmoothTransformation))
         self.background_preview.setVisible(enabled)
         self.background_name.setText(("已选择图片" if self._image_path else "尚未选择图片") if enabled
-                                     else "使用玻璃材质" if mode == "glass" else "使用主题纯色")
+                                     else "使用玻璃材质")
         self.background_name.setToolTip(str(self._image_path) if self._image_path else "")
 
     def persist_background(self, values):

@@ -53,7 +53,7 @@ class ActionPanel(QDialog):
         self._hidden_at = float("-inf")
         self._glass_warned = False
         self._glass_logs = 0
-        # 最近一次玻璃材质的耗时（毫秒）：(等待合成, 截图, 合成) 与总计；改用纯色时保留上次的值。
+        # 最近一次玻璃材质的耗时（毫秒）：(等待合成, 截图, 合成) 与总计；改用静态玻璃时保留上次的值。
         self.last_glass_timing = None
         self.last_glass_ms = 0.0
         self.setWindowTitle("LumiPin · 快捷轮盘")
@@ -222,7 +222,7 @@ class ActionPanel(QDialog):
             wheel_glass.prewarm(wheel_glass.geometry_key(side, side, S(8), S(5), wheel.glass_style))
 
     def _prepare_glass(self, pos, recent):
-        """显示前截取轮盘背后的画面合成玻璃；条件不满足或任一步失败都改用纯色，不影响弹出。"""
+        """显示前截取轮盘背后的画面合成玻璃；条件不满足或任一步失败都改用静态玻璃，不影响弹出。"""
         wheel = self.wheel
         wheel.clear_glass()
         if wheel.background_mode != "glass" or self.devicePixelRatioF() != 1:
@@ -232,7 +232,7 @@ class ActionPanel(QDialog):
         key = wheel_glass.geometry_key(wheel.width(), wheel.height(), S(8), S(5), wheel.glass_style)
         geo = wheel_glass.cached_geometry(key)
         if geo is None:
-            # 几何缓存还没生成（刚切换风格或换到不同尺寸的屏幕）：本次用纯色，后台生成后下次即可使用。
+            # 几何缓存还没生成（刚切换风格或换到不同尺寸的屏幕）：本次用静态玻璃，后台生成后下次即可使用。
             wheel_glass.prewarm(key)
             return
         dark = is_dark_mode()
@@ -248,10 +248,10 @@ class ActionPanel(QDialog):
             captured = time.perf_counter()
             image = wheel_glass.render(shot, geo, dark)
             done = time.perf_counter()
-        except Exception:  # noqa: BLE001  截图或合成失败只影响外观，本次改用纯色
+        except Exception:  # noqa: BLE001  截图或合成失败只影响外观，本次改用静态玻璃
             level = logging.DEBUG if self._glass_warned else logging.WARNING
             self._glass_warned = True
-            log.log(level, "轮盘玻璃材质生成失败，本次改用纯色", exc_info=True)
+            log.log(level, "轮盘玻璃材质生成失败，本次改用静态玻璃", exc_info=True)
             return
         wheel.set_glass(image, geo.shadows, wheel_glass.SHADOW_STRENGTH[dark])
         self.last_glass_timing = tuple(round((b-a)*1000, 2) for a, b in

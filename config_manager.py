@@ -19,7 +19,7 @@ from contextlib import suppress
 DEFAULT_CONFIG: Dict[str, Any] = {
     "Actions": DEFAULT_ACTION_SETTINGS,
     "System": {
-        "Version": "2.6.1.0",
+        "Version": "2.6.2.0",
         "AutoCheckUpdates": True,
         "Language": "zh_CN",
         "ShowTrayIcon": True,
@@ -170,6 +170,14 @@ class ConfigManager:
                 if not isinstance(loaded, dict):
                     raise ValueError("配置根节点需要是对象")
                 migrate_brand_defaults(loaded)
+                # 在合并默认值前识别旧版固定背景。显式选择过玻璃或纯色时，不重新启用旧图片。
+                actions = loaded.setdefault("Actions", {})
+                if isinstance(actions, dict):
+                    legacy = "Assets/action-wheel-background.png"
+                    if actions.get("background_mode") is None and (self.base_dir / legacy).is_file():
+                        actions.update(background_mode="image", background_image=legacy)
+                    elif actions.get("background_mode") not in ("glass", "image"):
+                        actions["background_mode"] = DEFAULT_ACTION_SETTINGS["background_mode"]
                 self._deep_Merge(self.data, loaded)
                 if source != self.config_path:
                     self.save()
